@@ -53,6 +53,48 @@ is in ``zarr_vectors.__all__`` and ``'internal'`` otherwise. A name that
 does not exist raises ``KeyError``. :func:`zarr_vectors.require_api` checks an
 API version range or feature names from :data:`zarr_vectors.FEATURES`.
 
+Names frozen until 1.0
+----------------------
+
+These names will not change signature before 1.0, so a library that
+pins ``zarr-vectors>=X,<1`` can rely on them. A function or method keeps
+its positional parameters and keyword names, and may gain optional
+keyword arguments. A property or field keeps its name and meaning. For
+``Level.select``, which takes ``**kw``, the promise covers the
+``Selection`` field names it accepts (``bbox``, ``objects`` and the
+rest).
+
+- ``zarr_vectors.open``
+- ``zarr_vectors.create``
+- ``zarr_vectors.Schema``
+- ``zarr_vectors.Layout``
+- ``zarr_vectors.Axis``
+- ``zarr_vectors.Dataset.kind_of``
+- ``zarr_vectors.Dataset.level``
+- ``zarr_vectors.Dataset.headers``
+- ``zarr_vectors.Dataset.metadata``
+- ``zarr_vectors.Level.vertex_count``
+- ``zarr_vectors.Level.objects``
+- ``zarr_vectors.Level.groups``
+- ``zarr_vectors.Level.select``
+- ``zarr_vectors.ObjectCatalog.__getitem__``
+- ``zarr_vectors.ObjectCatalog.count``
+- ``zarr_vectors.ObjectCatalog.ids``
+- ``zarr_vectors.api.groups.GroupCatalog``
+- ``zarr_vectors.api.groups.GroupCatalog.name_rows``
+- ``zarr_vectors.api.groups.ObjectGroup.members``
+- ``zarr_vectors.ReadResult.positions``
+- ``zarr_vectors.ReadResult.parts``
+- ``zarr_vectors.ReadResult.part_objects``
+- ``zarr_vectors.ReadResult.attributes``
+- ``zarr_vectors.ReadResult.errors``
+- ``zarr_vectors.headers.HeaderRegistry.get``
+- ``zarr_vectors.headers.HeaderRegistry.add``
+
+Other names in the supported modules are supported, so they change only
+with a deprecation path, but they are not frozen. The list is also
+``zarr_vectors._stability.FROZEN``.
+
 Pages
 -----
 

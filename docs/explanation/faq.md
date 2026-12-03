@@ -24,7 +24,9 @@ attributes, to recognise a store in a folder.
 `zarr_vectors.api` (re-exported from `zarr_vectors`), `zarr_vectors.building`,
 `constants`, `exceptions`, `typing` and `headers` are supported. Other modules
 can change between releases; `zv.stability("zarr_vectors.<module>")` reports a
-module's tier. See the {doc}`API reference <../api/index>`.
+module's tier. Within them, a list of names will not change signature
+before 1.0, so pinning `zarr-vectors>=X,<1` keeps them working. See the
+{doc}`API reference <../api/index>`, which lists both.
 
 ### Will a newer version read my store?
 

@@ -112,6 +112,46 @@ UNDECIDED: dict[str, str] = {
     ),
 }
 
+#: Names inside the supported modules whose signatures will not change
+#: before 1.0.  A function or method keeps its positional parameters and
+#: keyword names; it may gain optional keyword arguments.  A property or
+#: field keeps its name and meaning.  For ``Level.select``, whose
+#: signature is ``**kw``, the promise covers the ``Selection`` field names
+#: it accepts.  Pinning ``zarr-vectors>=X,<1`` therefore means these keep
+#: working.  Names in a supported module but not listed here are supported
+#: (they change only with a deprecation path) but not frozen.
+#:
+#: ``tests/test_frozen_api.py`` pins each signature and checks that the
+#: list in ``docs/api/index.rst`` matches this one.
+FROZEN: tuple[str, ...] = (
+    "zarr_vectors.open",
+    "zarr_vectors.create",
+    "zarr_vectors.Schema",
+    "zarr_vectors.Layout",
+    "zarr_vectors.Axis",
+    "zarr_vectors.Dataset.kind_of",
+    "zarr_vectors.Dataset.level",
+    "zarr_vectors.Dataset.headers",
+    "zarr_vectors.Dataset.metadata",
+    "zarr_vectors.Level.vertex_count",
+    "zarr_vectors.Level.objects",
+    "zarr_vectors.Level.groups",
+    "zarr_vectors.Level.select",
+    "zarr_vectors.ObjectCatalog.__getitem__",
+    "zarr_vectors.ObjectCatalog.count",
+    "zarr_vectors.ObjectCatalog.ids",
+    "zarr_vectors.api.groups.GroupCatalog",
+    "zarr_vectors.api.groups.GroupCatalog.name_rows",
+    "zarr_vectors.api.groups.ObjectGroup.members",
+    "zarr_vectors.ReadResult.positions",
+    "zarr_vectors.ReadResult.parts",
+    "zarr_vectors.ReadResult.part_objects",
+    "zarr_vectors.ReadResult.attributes",
+    "zarr_vectors.ReadResult.errors",
+    "zarr_vectors.headers.HeaderRegistry.get",
+    "zarr_vectors.headers.HeaderRegistry.add",
+)
+
 _TIERS: tuple[tuple[str, Tier], ...] = (
     *((m, "supported") for m in SUPPORTED),
     *((m, "internal") for m in INTERNAL),
