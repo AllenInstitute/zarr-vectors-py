@@ -38,7 +38,9 @@ from zarr_vectors.core.arrays import (
     create_object_index_array,
     create_vertices_array,
     list_link_deltas,
+    read_group_attribute_present_mask,
     read_groupings_attributes,
+    read_object_attribute_present_mask,
     read_object_attributes,
     read_object_vertices,
     vertices_dtype,
@@ -377,12 +379,18 @@ def rechunk(
     for name in _names(src_level, OBJECT_ATTRIBUTES):
         data = np.asarray(read_object_attributes(src_level, name))
         create_object_attributes_array(out_level, name, dtype=str(data.dtype))
-        write_object_attributes(out_level, name, data)
+        write_object_attributes(
+            out_level, name, data,
+            present_mask=read_object_attribute_present_mask(src_level, name),
+        )
 
     for name in _names(src_level, GROUP_ATTRIBUTES):
         data = np.asarray(read_groupings_attributes(src_level, name))
         create_groupings_attributes_array(out_level, name, dtype=str(data.dtype))
-        write_groupings_attributes(out_level, name, data)
+        write_groupings_attributes(
+            out_level, name, data,
+            present_mask=read_group_attribute_present_mask(src_level, name),
+        )
 
     if groupings:
         from zarr_vectors.core.arrays import (

@@ -70,7 +70,12 @@ An absent row holds `fill_value` in every column. Default sentinels:
 | Signed integer | The dtype's minimum (`-2147483648` for `int32`) |
 | Unsigned integer | The dtype's maximum |
 
-Other dtypes, such as `bool`, need an explicit `fill_value=`. Unwritten
+A `bool` column has no spare value for a sentinel, so it is stored as
+`int8`: `0` for `False`, `1` for `True` and `-1` for absent rows (another
+`int8` value can be given as `fill_value=`, but not `0` or `1`). Its
+`zarr_vectors` keys add `original_dtype: "bool"`, and readers return
+`bool` again, absent rows as `False`; the present mask tells them apart.
+Other dtypes, such as strings, need an explicit `fill_value=`. Unwritten
 chunks read as absent. A real value equal to the sentinel reads as
 absent.
 
@@ -126,7 +131,7 @@ absent (see [Object sparsity](../multiscale/sparsity.md)).
 | Array | Shape | Contents | `zarr_vectors` keys |
 |-------|-------|----------|------------|
 | `groups` | `[num_groups]`, `variable_length_bytes` | cell `g`: group `g`'s object ids as `int64` | `kind: "groups"`, `num_groups`, optional `group_ranges` |
-| `group_attributes/<name>` | `[num_groups]` | one value per group | `kind: "group_attribute"` (in-memory tag `groupings_attribute`), `name`, `dtype`, `shape` |
+| `group_attributes/<name>` | `[num_groups]` | one value per group | `kind: "group_attribute"` (in-memory tag `groupings_attribute`), `name`, `dtype`, `shape`; with absent rows, `fill_sentinel_meaning: "absent"`; from `bool`, `original_dtype: "bool"` |
 
 Group ids run from `0` with no gaps; a missing id is an empty group. A
 group given as a `range` (step 1) is stored as `[start, stop)` under its
@@ -136,7 +141,18 @@ size costs the same.
 Writers take `groups={0: [0, 1, 2], 1: range(3, 5)}` and
 `group_attributes={name: array}`. `read_all_groupings`,
 `read_group_object_ids(level_group, g)` and
-`read_groupings_attributes(level_group, name)` read them. The `read_*`
+`read_groupings_attributes(level_group, name)` read them.
+
+A group can have no value for an attribute.
+`write_groupings_attributes(level_group, name, data, *,
+present_mask=None, fill_value=None)` stores the rows marked `0` as the
+sentinel, with the defaults of object attributes, and marks the column
+`fill_sentinel_meaning: "absent"`;
+`read_group_attribute_present_mask(level_group, name)` returns the mask.
+A column written without a mask has every row present, whatever its
+values, and the mask reader returns `None` for it. The writers also take a
+`numpy.ma` masked array in `group_attributes=`. `bool` columns are stored
+as for object attributes. The `read_*`
 functions take `group_ids=[…]` to select the objects of some groups.
 
 ### Validation

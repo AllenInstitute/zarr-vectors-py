@@ -31,7 +31,7 @@ from __future__ import annotations
 #: Version of the Python API surface.  Bump the minor when a supported
 #: name is added, the major when one is removed or changes meaning.
 #: Independent of both ``__version__`` and the on-disk format.
-__api_version__ = (1, 7)
+__api_version__ = (1, 8)
 
 #: Capabilities a caller may branch on, each True only when usable.
 FEATURES: frozenset[str] = frozenset({
@@ -176,6 +176,17 @@ FEATURES: frozenset[str] = frozenset({
     # kept for its life, every write into it range-checked (ArrayError,
     # never a wrapped value); readers return int64 either way.
     "manifest-block-dtype",
+    # Dataset.polyline_writer(): polylines appended in batches of flat
+    # positions + lengths, spooled to disk, written on close; the store is
+    # the one add_polylines writes from the same polylines.
+    "polyline-writer",
+    # bool object and group attributes stored as int8 (-1 absent, with
+    # original_dtype "bool") and read back as bool.
+    "bool-attributes",
+    # write_groupings_attributes(present_mask=, fill_value=) and
+    # read_group_attribute_present_mask; numpy.ma masked arrays accepted
+    # for object_attributes= / group_attributes= in the polyline writers.
+    "group-attribute-absence",
 })
 
 
