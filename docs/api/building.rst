@@ -347,6 +347,8 @@ Named sets of object ids and their names.
 
 .. autofunction:: zarr_vectors.building.read_groupings_attributes
 
+.. autofunction:: zarr_vectors.building.read_group_attribute_present_mask
+
 .. autofunction:: zarr_vectors.building.write_groupings
 
 .. autofunction:: zarr_vectors.building.write_groupings_attributes

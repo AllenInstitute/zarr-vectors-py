@@ -81,6 +81,53 @@ first = np.concatenate(result["polylines"][0])     # join the runs
 print(len(result["polylines"][0]), np.array_equal(first, polylines[0]))   # 3 True
 ```
 
+#### Dtypes
+
+Positions may be any NumPy floating type, `float16` included: `dtype=`
+sets the type stored, and a read returns it. Vertex and object
+attributes keep the dtype they are given: any signed or unsigned
+integer, `float16`, `float32`, `float64` or `bool`. Stores with any of
+these pass every validation level. Object and group attributes given as
+`bool` are stored as `int8`, so that `-1` can mark an absent row, and
+read back as `bool` (see
+[Absent values](../object_model/object_attributes.md#absent-values)).
+In `object_attributes=` and `group_attributes=`, a `numpy.ma` masked
+array marks absent rows: a row masked throughout is stored as absent.
+
+#### Writing in batches
+
+`write_polylines` takes every polyline at once. For data too large for
+that, `Dataset.polyline_writer()` takes whole polylines in batches, as
+flat arrays: `positions` `(N, D)` and `lengths` `(P,)`, the layout TRX
+uses. Each batch is spooled to a scratch directory (`spool_dir=`, the
+system temporary directory by default), and level 0 is written when the
+writer closes. The store is the one `add_polylines` writes from the same
+polylines, whatever the batch sizes.
+
+```python
+import zarr_vectors as zv
+
+ds = zv.create("tracts.zarrvectors", schema=zv.Schema(
+    bounds=([0, 0, 0], [200, 240, 200]), kind="streamline",
+))
+with ds.polyline_writer(streamlines=True) as w:
+    for positions, lengths, fa, length_mm in batches:
+        w.append(positions, lengths,
+                 vertex_attributes={"fa": fa},
+                 object_attributes={"length": length_mm})
+    w.set_groups({0: [0, 1, 2]})
+```
+
+The bounds come from the schema, so no pass over the data is needed to
+find them, and a position outside them raises. Every batch carries the
+same attribute names and dtypes. While appending, memory holds one
+batch; on close, one chunk's vertices at a time, plus the fragment index
+(a few integers per run) and the object attributes. The spool holds
+about one copy of the data. Leaving the `with` block on
+an exception discards the batches and leaves the store as it was.
+`chunk_by_attribute=` and fragment attributes are not supported in
+batches. The writer is experimental: its methods may still change.
+
 An empty `polylines` list raises `ArrayError`, as does
 `out_of_bounds="ignore"`, since dropping vertices would break a path.
 `groups=` takes integer group IDs. Through the dataset API,

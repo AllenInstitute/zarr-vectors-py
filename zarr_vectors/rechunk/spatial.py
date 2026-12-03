@@ -497,7 +497,9 @@ def rechunk_spatial(
         create_vertices_array,
         list_link_deltas,
         read_all_groupings,
+        read_group_attribute_present_mask,
         read_groupings_attributes,
+        read_object_attribute_present_mask,
         read_object_attributes,
         write_groupings,
         write_groupings_attributes,
@@ -619,7 +621,10 @@ def rechunk_spatial(
         for name in _list_names(src_g, OBJECT_ATTRIBUTES):
             data = np.asarray(read_object_attributes(src_g, name))
             create_object_attributes_array(out_g, name, dtype=str(data.dtype))
-            write_object_attributes(out_g, name, data)
+            write_object_attributes(
+                out_g, name, data,
+                present_mask=read_object_attribute_present_mask(src_g, name),
+            )
             n_attr += 1
         gr = (read_all_groupings(src_g)
               if GROUPS in src_g.children() else None)
@@ -629,7 +634,10 @@ def rechunk_spatial(
         for gn in _list_names(src_g, GROUP_ATTRIBUTES):
             data = np.asarray(read_groupings_attributes(src_g, gn))
             create_groupings_attributes_array(out_g, gn, dtype=str(data.dtype))
-            write_groupings_attributes(out_g, gn, data)
+            write_groupings_attributes(
+                out_g, gn, data,
+                present_mask=read_group_attribute_present_mask(src_g, gn),
+            )
 
         report.append({"level": lvl,
                        "objects": sum(1 for m in lv.manifests if m),

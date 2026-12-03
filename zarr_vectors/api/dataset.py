@@ -322,6 +322,75 @@ class Dataset:
             layout=layout, out_of_bounds=on_out_of_bounds,
         )
 
+    def polyline_writer(
+        self,
+        *,
+        streamlines: bool = False,
+        layout: Layout | None = None,
+        spool_dir: Any = None,
+    ) -> Any:
+        """Write polylines in batches, for data too large to pass at once.
+
+        Takes what :meth:`add_polylines` takes, in batches of whole
+        polylines given as flat arrays: ``positions`` ``(N, D)`` plus
+        ``lengths`` ``(P,)``, the layout TRX already uses.  Each batch is
+        spooled to ``spool_dir`` (default: the system temporary
+        directory, which needs room for about one copy of the data), and
+        level 0 is written on close.  The store is the one
+        :meth:`add_polylines` writes from the same polylines::
+
+            with ds.polyline_writer(streamlines=True) as w:
+                for positions, lengths in batches:
+                    w.append(positions, lengths)
+
+        Positions must lie inside the store's bounds.  Leaving the
+        ``with`` block on an exception discards the batches and leaves
+        the store as it was.
+
+        Experimental: the writer's methods may still change.
+
+        Returns:
+            A :class:`~zarr_vectors.types.polyline_writer.PolylineWriter`.
+        """
+        from zarr_vectors.constants import GEOM_STREAMLINE
+        from zarr_vectors.types.polyline_writer import PolylineWriter
+
+        schema = Schema.from_store(self._root_meta)
+        self._refuse_overwrite()
+        effective = (
+            schema.layout if layout is None
+            else _inherit_grid(layout, schema.layout)
+        )
+        resolved = effective.resolve(schema, store_kind=self._store_kind())
+        if layout is not None:
+            _check_layout_matches_store(self.url, schema, resolved)
+        names: dict[str, set[str]] = {"vertex_attributes": set(), "object_attributes": set()}
+
+        def check(batch: Mapping[str, Any]) -> None:
+            _check_declared(schema, batch)
+            for kwarg, columns in batch.items():
+                names[kwarg].update(columns)
+
+        def on_close(_summary: dict[str, Any]) -> None:
+            self._meta = None
+            self._levels.clear()
+            _stamp_declared(
+                self, schema, {k: dict.fromkeys(v) for k, v in names.items()},
+            )
+
+        return PolylineWriter(
+            self._group,
+            chunk_shape=resolved.chunk_shape,
+            bin_shape=resolved.bin_shape,
+            shard_shape=resolved.shard_shape,
+            compressor=resolved.compressor,
+            dtype=self._position_dtype(),
+            geometry_type=GEOM_STREAMLINE if streamlines else GEOM_POLYLINE,
+            spool_dir=spool_dir,
+            check=check,
+            on_close=on_close,
+        )
+
     def add_lines(
         self,
         endpoints: npt.ArrayLike,

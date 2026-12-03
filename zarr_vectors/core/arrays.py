@@ -439,6 +439,48 @@ def _default_fill_value_for_dtype(dtype: np.dtype) -> Any:
     )
 
 
+#: How a boolean object or group attribute is stored.  Zarr v3 has a
+#: ``bool`` type, but its two values leave nothing to mark an absent row
+#: with, so such a column is stored as ``int8`` (``0`` / ``1``) with ``-1``
+#: for absent rows, and its metadata records ``original_dtype: "bool"`` so
+#: readers return booleans again.
+BOOL_STORAGE_DTYPE = np.dtype(np.int8)
+BOOL_ABSENT = -1
+ORIGINAL_DTYPE_KEY = "original_dtype"
+
+
+def _store_bool(data: npt.NDArray, fill_value: Any) -> tuple[npt.NDArray, Any]:
+    """``data`` as its stored ``int8`` and the absent sentinel to use.
+
+    ``fill_value`` overrides ``-1``, but not with ``0`` or ``1``: those are
+    the stored values of ``False`` and ``True``.
+    """
+    if fill_value is None:
+        fill_value = BOOL_ABSENT
+    elif isinstance(fill_value, (bool, np.bool_)) or int(fill_value) in (0, 1):
+        raise ArrayError(
+            f"fill_value={fill_value!r} cannot mark absent rows of a boolean "
+            f"attribute: it is stored as int8 0/1, so the sentinel must be "
+            f"another int8 value (the default is {BOOL_ABSENT})"
+        )
+    return data.astype(BOOL_STORAGE_DTYPE), int(fill_value)
+
+
+def _restore_bool(
+    level_group: Group, full_name: str, out: npt.NDArray,
+) -> npt.NDArray:
+    """``out`` as booleans when the column was stored from booleans.
+
+    Absent rows read as ``False``; their presence is answered by the
+    sentinel, through :func:`read_object_attribute_present_mask` or
+    :func:`read_group_attribute_present_mask`.
+    """
+    meta = level_group.read_array_meta(full_name) or {}
+    if meta.get(ORIGINAL_DTYPE_KEY) != "bool":
+        return out
+    return np.asarray(out) == 1
+
+
 _UNSET = object()
 
 
@@ -3206,7 +3248,9 @@ def write_object_attributes(
             floats, dtype-min for signed ints, dtype-max for unsigned
             ints (see :func:`_default_fill_value_for_dtype`).  Used both
             as the in-array sentinel for masked rows and as the array's
-            persisted ``fill_value``.
+            persisted ``fill_value``.  Boolean ``data`` is stored as
+            ``int8`` with ``-1`` for absent rows and read back as
+            booleans (see :data:`BOOL_STORAGE_DTYPE`).
         mode: ``"replace"`` (default) writes ``data`` as the full array.
             ``"append"`` reads the existing array, concatenates ``data``
             along axis 0, writes back.  Existing dtype wins on dtype
@@ -3269,6 +3313,9 @@ def write_object_attributes(
 
     data = np.asarray(data)
     full_name = f"{OBJECT_ATTRIBUTES}/{attr_name}"
+    from_bool = data.dtype == np.bool_
+    if from_bool:
+        data, fill_value = _store_bool(data, fill_value)
 
     appending = (
         mode == "append"
@@ -3280,6 +3327,10 @@ def write_object_attributes(
         # of the new ones — the check is O(1) information and the read is the
         # whole column, paid once per appending caller.
         meta = level_group.read_array_meta(full_name) or {}
+        # Appending to a column first written from booleans keeps it one.
+        from_bool = from_bool or meta.get(ORIGINAL_DTYPE_KEY) == "bool"
+        if from_bool and fill_value is None:
+            fill_value = BOOL_ABSENT
         existing_shape = tuple(meta.get("shape") or ())
         existing_dtype = np.dtype(meta["dtype"]) if meta.get("dtype") else None
         if not existing_shape or existing_dtype is None:
@@ -3324,13 +3375,16 @@ def write_object_attributes(
         new_rows[~mask_arr] = fill_value
 
     def _attrs(shape) -> dict:
-        return {
+        attrs = {
             "zv_array": "object_attribute",
             "name": attr_name,
             "dtype": str(target_dtype),
             "shape": list(shape),
             "fill_sentinel_meaning": "absent",
         }
+        if from_bool:
+            attrs[ORIGINAL_DTYPE_KEY] = "bool"
+        return attrs
 
     def _gap(n: int) -> npt.NDArray:
         """``n`` absent rows — the sentinel, at the column's row shape."""
@@ -3489,7 +3543,34 @@ def read_object_attribute_present_mask(
     full_name = f"{OBJECT_ATTRIBUTES}/{attr_name}"
     if not level_group.standalone_array_exists(full_name):
         return None
+    return _sentinel_present_mask(level_group, full_name)
 
+
+def read_group_attribute_present_mask(
+    level_group: Group,
+    attr_name: str,
+) -> npt.NDArray[np.uint8] | None:
+    """The ``(G,)`` byte present-mask of a group attribute.
+
+    As :func:`read_object_attribute_present_mask`, for a column written
+    with :func:`write_groupings_attributes`' ``present_mask``.  A column
+    written without one (``fill_sentinel_meaning`` absent from its
+    metadata) has every row present, whatever its fill value, so this
+    returns ``None`` for it.
+    """
+    full_name = f"{GROUP_ATTRIBUTES}/{attr_name}"
+    if not level_group.standalone_array_exists(full_name):
+        return None
+    meta = level_group.read_array_meta(full_name) or {}
+    if meta.get("fill_sentinel_meaning") != "absent":
+        return None
+    return _sentinel_present_mask(level_group, full_name)
+
+
+def _sentinel_present_mask(
+    level_group: Group, full_name: str,
+) -> npt.NDArray[np.uint8] | None:
+    """Rows of ``full_name`` that are not the stored fill, or ``None``."""
     data = level_group.read_array(full_name)
     fill = level_group.read_array_fill_value(full_name)
 
@@ -3575,30 +3656,60 @@ def write_groupings_attributes(
     level_group: Group,
     attr_name: str,
     data: npt.NDArray,
+    *,
+    present_mask: npt.NDArray | None = None,
+    fill_value: Any = None,
 ) -> None:
     """Write dense G×C groupings attribute data as a single Zarr v3 array.
 
     Stored at ``group_attributes/<attr_name>`` as a standard chunked
-    Zarr v3 array.  Unlike :func:`write_object_attributes`, no
-    sentinel / present-mask handling — groupings attributes are always
-    fully populated.
+    Zarr v3 array.
 
     Args:
         level_group: Resolution level group.
         attr_name: Attribute name.
         data: ``(G,)`` or ``(G, C)`` array.
+        present_mask: Optional ``(G,)`` mask of the groups that carry a
+            value, as for :func:`write_object_attributes`: absent rows
+            are stored as ``fill_value``, the column is marked
+            ``fill_sentinel_meaning: "absent"``, and
+            :func:`read_group_attribute_present_mask` recovers the mask.
+            Without one every row is present, as before.
+        fill_value: Sentinel for absent rows; the defaults of
+            :func:`write_object_attributes`.  Used only with
+            ``present_mask`` or boolean ``data``.
+
+    Boolean ``data`` is stored as ``int8`` with ``-1`` for absent rows
+    and read back as booleans, as for object attributes.
     """
     data = np.asarray(data)
     full_name = f"{GROUP_ATTRIBUTES}/{attr_name}"
-    level_group.write_array(
-        full_name, data,
-        attributes={
-            "zv_array": "groupings_attribute",
-            "name": attr_name,
-            "dtype": str(data.dtype),
-            "shape": list(data.shape),
-        },
-    )
+    attrs: dict[str, Any] = {
+        "zv_array": "groupings_attribute",
+        "name": attr_name,
+    }
+    from_bool = data.dtype == np.bool_
+    if from_bool:
+        data, fill_value = _store_bool(data, fill_value)
+        attrs[ORIGINAL_DTYPE_KEY] = "bool"
+    sentinel = present_mask is not None or from_bool
+    if sentinel:
+        if fill_value is None:
+            fill_value = _default_fill_value_for_dtype(data.dtype)
+        attrs["fill_sentinel_meaning"] = "absent"
+    if present_mask is not None:
+        mask = np.asarray(present_mask, dtype=bool).reshape(-1)
+        if mask.shape[0] != data.shape[0]:
+            raise ArrayError(
+                f"present_mask length {mask.shape[0]} != data row "
+                f"count {data.shape[0]}"
+            )
+        data = data.copy()
+        data[~mask] = fill_value
+    attrs["dtype"] = str(data.dtype)
+    attrs["shape"] = list(data.shape)
+    kwargs: dict[str, Any] = {"fill_value": fill_value} if sentinel else {}
+    level_group.write_array(full_name, data, attributes=attrs, **kwargs)
 
 
 @dataclass
@@ -7538,7 +7649,8 @@ def read_object_attributes(
     """Read dense O×C object attribute data.
 
     Returns the raw array values, including any sentinel positions for
-    absent rows.  Use :func:`read_object_attribute_present_mask` to
+    absent rows; a column written from booleans is returned as booleans,
+    absent rows as ``False``.  Use :func:`read_object_attribute_present_mask` to
     reconstruct a 0/1 mask, or compare directly against
     ``level_group.read_array_fill_value(...)``.
 
@@ -7551,7 +7663,7 @@ def read_object_attributes(
         Array of shape ``(O,)`` or ``(O, C)``.
     """
     full_name = f"{OBJECT_ATTRIBUTES}/{attr_name}"
-    out = level_group.read_array(full_name)
+    out = _restore_bool(level_group, full_name, level_group.read_array(full_name))
     if dtype is not None:
         out = out.astype(np.dtype(dtype), copy=False)
     return out
@@ -7615,9 +7727,13 @@ def read_groupings_attributes(
     attr_name: str,
     dtype: np.dtype | str | None = None,
 ) -> npt.NDArray:
-    """Read dense G×C groupings attribute data."""
+    """Read dense G×C groupings attribute data.
+
+    A column written from booleans is returned as booleans, absent rows
+    as ``False`` (see :func:`read_group_attribute_present_mask`).
+    """
     full_name = f"{GROUP_ATTRIBUTES}/{attr_name}"
-    out = level_group.read_array(full_name)
+    out = _restore_bool(level_group, full_name, level_group.read_array(full_name))
     if dtype is not None:
         out = out.astype(np.dtype(dtype), copy=False)
     return out

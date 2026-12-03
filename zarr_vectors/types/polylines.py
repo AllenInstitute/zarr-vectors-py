@@ -14,6 +14,7 @@ the segment-to-segment bridges are ever stored.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import numpy as np
@@ -100,6 +101,7 @@ from zarr_vectors.typing import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from zarr_vectors.core.group import Group
     from zarr_vectors.core.store import ReadSource, WriteTarget
 
 
@@ -257,6 +259,9 @@ def write_polylines(
             fragment ordering this writer produces for that chunk.
         groups: Group memberships ``{group_id: [polyline_indices]}``.
         group_attributes: Per-group attributes ``{name: (G,) or (G,C)}``.
+            Here and in ``object_attributes``, a ``numpy.ma`` masked array
+            marks absent rows: a row whose every element is masked is
+            stored as the column's absent sentinel.
         dtype: Numpy dtype for positions.
         geometry_type: ``"streamline"`` or ``"polyline"``.
         manifest_layout: ``"dense"`` for a fixed-width object index
@@ -376,8 +381,135 @@ def write_polylines(
         axis=1,
     )
 
+    return _write_polyline_level(
+        root,
+        ndim=ndim,
+        axes=axes,
+        dtype=dtype,
+        total_vertices=total_vertices,
+        n_polylines=n_polylines,
+        chunks=_planned_chunks(plan, chunk_verts, flat_attrs),
+        n_chunks=len(plan.chunk_keys),
+        seg_key=plan.seg_key,
+        seg_frag=plan.frag,
+        manifest_offsets=_manifest_offsets(plan.seg_poly, n_polylines),
+        bridge_chunks=bridge_chunks,
+        bridge_rows=bridge_rows,
+        vertex_attr_dtypes={
+            name: np.asarray(attr_list[0]).dtype
+            for name, attr_list in (vertex_attributes or {}).items()
+        },
+        object_attributes=object_attributes,
+        fragment_attributes=fragment_attributes,
+        groups=groups,
+        group_attributes=group_attributes,
+        chunk_by_attribute=chunk_by_attribute,
+        attr_bin_values=attr_bin_values,
+        idx_ndim=ndim + 1 if attr_bins is not None else ndim,
+        compressor=compressor,
+        shard_shape=shard_shape,
+        bounds_list=bounds_list,
+        chunk_shape=chunk_shape,
+    )
+
+
+def _chunk_order(keys: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:
+    """Order that writes chunks ``keys`` as :func:`_plan_fragments` does:
+    lexicographic, first column most significant."""
+    if len(keys) == 0:
+        return np.zeros(0, dtype=np.int64)
+    return np.lexsort(keys.T[::-1])
+
+
+def _masked_rows(data: Any) -> tuple[npt.NDArray, npt.NDArray[np.bool_] | None]:
+    """An attribute column's values, and which rows are present.
+
+    A row of a ``numpy.ma`` masked array is absent when every element of
+    it is masked; it is stored as the column's absent sentinel.  Any
+    other input has every row present (``None``).
+    """
+    if not np.ma.isMaskedArray(data):
+        return np.asarray(data), None
+    values = np.asarray(np.ma.getdata(data))
+    masked = np.ma.getmaskarray(data).reshape(len(values), -1).all(axis=1)
+    return values, (~masked if masked.any() else None)
+
+
+def _manifest_offsets(
+    seg_poly: npt.NDArray[np.int64], n_polylines: int,
+) -> npt.NDArray[np.int64]:
+    """CSR offsets of each polyline's fragments, in polyline order."""
+    offsets = np.zeros(n_polylines + 1, dtype=np.int64)
+    np.cumsum(np.bincount(seg_poly, minlength=n_polylines), out=offsets[1:])
+    return offsets
+
+
+def _planned_chunks(
+    plan: _FragmentPlan,
+    chunk_verts: npt.NDArray,
+    flat_attrs: dict[str, npt.NDArray],
+) -> Iterator[tuple[ChunkCoords, npt.NDArray, npt.NDArray, dict[str, npt.NDArray]]]:
+    """Each chunk of an in-memory plan: its key, vertex rows, fragment
+    run lengths and vertex attribute rows, in the plan's chunk order."""
+    chunk_rows = plan.chunk_rows.tolist()
+    chunk_frags = plan.chunk_frags.tolist()
+    for c, key in enumerate(plan.chunk_keys.tolist()):
+        r0, r1 = chunk_rows[c], chunk_rows[c + 1]
+        yield (
+            tuple(key),
+            chunk_verts[r0:r1],
+            plan.sorted_len[chunk_frags[c]:chunk_frags[c + 1]],
+            {name: rows[r0:r1] for name, rows in flat_attrs.items()},
+        )
+
+
+def _write_polyline_level(
+    root: Group,
+    *,
+    ndim: int,
+    axes: Any,
+    dtype: str,
+    total_vertices: int,
+    n_polylines: int,
+    chunks: Iterable[
+        tuple[ChunkCoords, npt.NDArray, npt.NDArray, dict[str, npt.NDArray]]
+    ],
+    n_chunks: int,
+    seg_key: npt.NDArray[np.int64],
+    seg_frag: npt.NDArray[np.int64],
+    manifest_offsets: npt.NDArray[np.int64],
+    bridge_chunks: npt.NDArray[np.int64],
+    bridge_rows: npt.NDArray[np.int64],
+    vertex_attr_dtypes: dict[str, np.dtype],
+    object_attributes: dict[str, npt.NDArray] | None,
+    fragment_attributes: dict[str, dict[ChunkCoords, npt.NDArray]] | None,
+    groups: dict[int, list[int]] | None,
+    group_attributes: dict[str, npt.NDArray] | None,
+    chunk_by_attribute: str | None,
+    attr_bin_values: list[Any] | None,
+    idx_ndim: int,
+    compressor: Any,
+    shard_shape: int | tuple[int, ...] | None | Literal["inherit"],
+    bounds_list: tuple[list[float], list[float]],
+    chunk_shape: ChunkShape,
+) -> dict[str, Any]:
+    """Write level 0 of a polyline store from its planned pieces.
+
+    Shared by :func:`write_polylines`, which plans every polyline in
+    memory, and :class:`~zarr_vectors.types.polyline_writer.PolylineWriter`,
+    which plans batch by batch and spools the chunks to disk.  Given the
+    same pieces in the same order, the two write the same bytes.
+
+    ``chunks`` yields ``(chunk_coords, vertex_rows, fragment_run_lengths,
+    {attribute: rows})`` once per chunk, in write order.  ``seg_key`` and
+    ``seg_frag`` list every fragment in polyline order, and
+    ``manifest_offsets`` splits them per polyline.  ``bridge_chunks`` and
+    ``bridge_rows`` are the cross-chunk links joining a polyline's
+    consecutive fragments.
+    """
+    np_dtype = np.dtype(dtype)
     arrays_present = [VERTICES, VERTEX_FRAGMENTS, "object_index"]
-    if vertex_attributes:
+    if vertex_attr_dtypes:
         arrays_present.append(VERTEX_ATTRIBUTES)
     if fragment_attributes:
         arrays_present.append(FRAGMENT_ATTRIBUTES)
@@ -387,7 +519,7 @@ def write_polylines(
         arrays_present.append("groups")
     if group_attributes:
         arrays_present.append("group_attributes")
-    if len(bridge):
+    if len(bridge_rows):
         arrays_present.append("links")
     level_chunk_dims: list[str] | None = None
     if chunk_by_attribute is not None:
@@ -405,7 +537,6 @@ def write_polylines(
     )
     level_group = create_resolution_level(root, 0, level_meta)
 
-    idx_ndim = ndim + 1 if attr_bins is not None else ndim
     # Collapse all per-array zarr.json + per-chunk byte writes into one
     # asyncio.gather (mirrors points.py:300).  ``shard_shape`` also
     # activates native ``sharding_indexed`` for per-chunk arrays.
@@ -413,7 +544,7 @@ def write_polylines(
     # chunk_by_attribute prepends a leading attr-bin axis to every chunk
     # key; size the vlen array grid to match that rank.
     session_bin_count = (
-        len(attr_bin_values) if attr_bins is not None else None
+        len(attr_bin_values) if chunk_by_attribute is not None else None
     )
     with open_write_session(
         level_group, compressor=compressor, shard_shape=shard_shape,
@@ -426,13 +557,11 @@ def write_polylines(
         # is implicit_sequential, so the all-zero (intra-chunk) offsets
         # array would never hold a row.  ``write_links`` below creates
         # exactly the non-zero-offset arrays the bridges land in.
-        if vertex_attributes:
-            for attr_name, attr_list in vertex_attributes.items():
-                sample = attr_list[0]
-                create_attribute_array(
-                    level_group, attr_name,
-                    dtype=str(sample.dtype),
-                )
+        for attr_name, attr_dtype in vertex_attr_dtypes.items():
+            create_attribute_array(
+                level_group, attr_name,
+                dtype=str(attr_dtype),
+            )
         if object_attributes:
             for name in object_attributes:
                 create_object_attributes_array(level_group, name)
@@ -455,24 +584,19 @@ def write_polylines(
                     channel_names=channel_names,
                 )
 
-        chunk_rows = plan.chunk_rows.tolist()
-        chunk_frags = plan.chunk_frags.tolist()
-        for c, key in enumerate(plan.chunk_keys.tolist()):
-            chunk_coords = tuple(key)
-            r0, r1 = chunk_rows[c], chunk_rows[c + 1]
+        for chunk_coords, verts, run_lengths, attr_rows_of in chunks:
             write_chunk_vertex_runs(
-                level_group, chunk_coords, chunk_verts[r0:r1],
-                plan.sorted_len[chunk_frags[c]:chunk_frags[c + 1]],
+                level_group, chunk_coords, verts, run_lengths,
                 dtype=np_dtype,
             )
-            for attr_name, attr_rows in flat_attrs.items():
+            for attr_name, attr_rows in attr_rows_of.items():
                 write_chunk_attributes(
-                    level_group, attr_name, chunk_coords, [attr_rows[r0:r1]],
+                    level_group, attr_name, chunk_coords, [attr_rows],
                     dtype=attr_rows.dtype,
                 )
 
             if fragment_attributes:
-                num_fragments = chunk_frags[c + 1] - chunk_frags[c]
+                num_fragments = len(run_lengths)
                 for fname, per_chunk in fragment_attributes.items():
                     if chunk_coords not in per_chunk:
                         continue
@@ -490,20 +614,15 @@ def write_polylines(
 
         # Write object index — chunk coords gain a leading dim when
         # attribute-chunked, so widen sid_ndim accordingly.
-        manifest_offsets = np.zeros(n_polylines + 1, dtype=np.int64)
-        np.cumsum(
-            np.bincount(plan.seg_poly, minlength=n_polylines),
-            out=manifest_offsets[1:],
-        )
         write_object_index_arrays(
-            level_group, manifest_offsets, plan.seg_key, plan.frag,
+            level_group, manifest_offsets, seg_key, seg_frag,
             sid_ndim=idx_ndim,
         )
 
         # Write the segment-to-segment bridges.  ``write_links`` routes
         # each one to the offsets array naming where its far endpoint sits
         # relative to the near one.
-        if len(bridge):
+        if len(bridge_rows):
             write_links(
                 level_group, [], idx_ndim, delta=0, link_width=2,
                 _arrays=(bridge_chunks, bridge_rows),
@@ -512,7 +631,10 @@ def write_polylines(
         # Write object attributes
         if object_attributes:
             for name, data in object_attributes.items():
-                write_object_attributes(level_group, name, np.asarray(data))
+                values, present = _masked_rows(data)
+                write_object_attributes(
+                    level_group, name, values, present_mask=present,
+                )
 
         # Write groupings
         if groups:
@@ -522,7 +644,10 @@ def write_polylines(
         if group_attributes:
             for name, data in group_attributes.items():
                 create_groupings_attributes_array(level_group, name)
-                write_groupings_attributes(level_group, name, np.asarray(data))
+                values, present = _masked_rows(data)
+                write_groupings_attributes(
+                    level_group, name, values, present_mask=present,
+                )
 
     n_groups = len(groups) if groups else 0
 
@@ -535,11 +660,11 @@ def write_polylines(
     return {
         "polyline_count": n_polylines,
         "vertex_count": total_vertices,
-        "chunk_count": len(plan.chunk_keys),
+        "chunk_count": n_chunks,
         # Every record is boundary-crossing by construction — one is
         # appended only where consecutive fragments landed in different
         # chunks, which is exactly the non-``is_intra`` offsets case.
-        "cross_chunk_link_count": len(bridge),
+        "cross_chunk_link_count": len(bridge_rows),
         "group_count": n_groups,
     }
 

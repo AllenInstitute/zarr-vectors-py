@@ -52,6 +52,7 @@ from zarr_vectors.core.arrays import (
     list_chunk_keys,
     read_chunk_vertices,
     read_link_arrays,
+    read_object_attribute_present_mask,
     read_object_attributes,
     read_object_manifest_rows,
     vertices_dtype,
@@ -705,6 +706,12 @@ def _per_object_coarsen(
                 out_data[keep_arr] = src_data[keep_arr]
             mask = np.zeros(n_src_objects, dtype=np.uint8)
             mask[np.asarray(keep_oids, dtype=np.int64)] = 1
+            # A row absent at the source stays absent: a boolean column
+            # reads it as False, which is a value, not the sentinel.
+            src_mask = read_object_attribute_present_mask(src_group, attr_name)
+            if src_mask is not None:
+                k = min(len(src_mask), len(mask))
+                mask[:k] &= src_mask[:k]
             create_object_attributes_array(level_group, attr_name)
             write_object_attributes(level_group, attr_name, out_data, present_mask=mask)
 

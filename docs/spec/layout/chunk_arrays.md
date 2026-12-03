@@ -215,9 +215,9 @@ These are ordinary arrays indexed by object or group, not by chunk. See
 | `object_index/manifest_spans` | dense layout: `[num_objects, 2]`, `int64` | none |
 | `object_index/manifest_blocks` | dense layout: `[n_blocks, sid_ndim + 1]`, `int64` or `int32` | none |
 | `object_index/object_ids` | `[num_objects]`, `int64`; chunk `[16384]`, `zstd` | none |
-| `object_attributes/<name>/` | `[num_objects]` or `[num_objects, K]`, the attribute's `dtype`; chunk `[65536]`; fill `NaN` for floats | `kind` `"object_attribute"`, `name`, `dtype`, `shape`, `fill_sentinel_meaning` `"absent"` |
+| `object_attributes/<name>/` | `[num_objects]` or `[num_objects, K]`, the attribute's `dtype`; chunk `[65536]`; fill `NaN` for floats | `kind` `"object_attribute"`, `name`, `dtype`, `shape`, `fill_sentinel_meaning` `"absent"`; `original_dtype` `"bool"` for a column stored from `bool` |
 | `groups` | `[num_groups]`, `variable_length_bytes`; cell `g` holds group `g`'s object IDs as `int64` | `kind` `"groups"`, `num_groups`, optional `group_ranges` |
-| `group_attributes/<name>/` | `[num_groups]` | `kind` `"group_attribute"`, `name`, `dtype`, `shape` |
+| `group_attributes/<name>/` | `[num_groups]` | `kind` `"group_attribute"`, `name`, `dtype`, `shape`; `fill_sentinel_meaning` `"absent"` when it has absent rows; `original_dtype` `"bool"` for a column stored from `bool` |
 
 ### Validation
 

@@ -32,6 +32,9 @@ Polylines and streamlines
    :undoc-members:
    :show-inheritance:
 
+.. automodule:: zarr_vectors.types.polyline_writer
+   :members: PolylineWriter
+
 Graphs and skeletons
 --------------------
 

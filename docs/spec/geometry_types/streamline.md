@@ -21,7 +21,9 @@ provenance (step size, seeding, algorithm) can go in a namespace of the
 root `user_metadata` attribute through `Dataset.metadata`, for example
 `zv.open(path, mode="r+").metadata["my_tractography"].update(step_size=0.5)`;
 no reader or validator interprets it. Through the dataset API, write with
-`ds.add_polylines(streamlines, streamlines=True)`.
+`ds.add_polylines(streamlines, streamlines=True)`, or in batches with
+`ds.polyline_writer(streamlines=True)` (see
+[Writing in batches](polyline.md#writing-in-batches)).
 
 TRK, TCK and TRX converters are in
 [zarr-vectors-tools](https://zarr-vectors-tools.readthedocs.io/en/latest/convert/streamlines.html).
