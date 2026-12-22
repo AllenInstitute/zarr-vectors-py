@@ -60,12 +60,11 @@ class TestMeshObjectSelection:
         assert len(got.faces) == 30
         assert np.array_equal(got.object_ids, np.zeros(60, dtype=np.int64))
 
-    def test_an_absent_object_reads_nothing(self, mesh_store):
+    def test_an_unknown_object_is_refused(self, mesh_store):
         """Not the whole level -- the failure mode the old refusal guarded."""
         level = zv.open(mesh_store).level(0)
-        got = level.select(objects=[5]).read()
-        assert got.vertex_count == 0
-        assert len(got.faces) == 0
+        with pytest.raises(ZVError, match="no object id"):
+            level.select(objects=[5]).read()
         assert level.read().vertex_count == 60
 
 
@@ -100,9 +99,10 @@ class TestGraphObjectSelection:
         assert len(got.edges) == len(full.edges)
         assert np.array_equal(got.object_ids, np.zeros(60, dtype=np.int64))
 
-    def test_an_absent_object_reads_nothing(self, graph_store):
+    def test_an_unknown_object_is_refused(self, graph_store):
         level = zv.open(graph_store).level(0)
-        assert level.select(objects=[5]).read().vertex_count == 0
+        with pytest.raises(ZVError, match="no object id"):
+            level.select(objects=[5]).read()
 
 
 class TestWriterParametersReachTheFacade:
