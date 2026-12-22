@@ -28,8 +28,10 @@ that is set picks the backend:
 | URL scheme | Backend |
 |------------|---------|
 | none, `file` | local |
-| `s3`, `gs`, `gcs`, `az`, `azure`, `abfs`, `http`, `https` | obstore if installed, otherwise fsspec |
-| any other, such as `sftp` | local; set `backend="fsspec"` instead |
+| `s3`, `s3a`, `gs`, `gcs`, `az`, `adl`, `azure`, `abfs`, `abfss`, `http`, `https` | obstore if installed, otherwise fsspec |
+| `memory` | fsspec; the store lasts as long as the process |
+| any other fsspec protocol, such as `sftp` | fsspec |
+| anything else, such as `r2` or `wasbs` | `StoreError` |
 
 ## Pass credentials
 

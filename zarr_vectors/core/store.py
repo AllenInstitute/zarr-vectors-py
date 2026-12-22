@@ -131,7 +131,10 @@ def _make_obstore_zarr_store(
             "obstore is not installed. Install: pip install zarr-vectors[obstore]"
         ) from e
 
-    obs = obstore.store.from_url(str(url), **(storage_options or {}))
+    url = str(url)
+    if url.lower().startswith("gcs://"):  # obstore spells it gs://
+        url = "gs://" + url[len("gcs://"):]
+    obs = obstore.store.from_url(url, **(storage_options or {}))
     return ObjectStore(obs, read_only=(mode == "r")), None
 
 
@@ -153,6 +156,9 @@ def _make_fsspec_zarr_store(
         raise StoreError(
             f"backend='fsspec' requires zarr>=3 (have {zarr.__version__})"
         ) from e
+    if _detect_scheme(url) in ("", "file"):
+        # fsspec does not create parent directories unless asked to.
+        storage_options = {"auto_mkdir": True, **(storage_options or {})}
     return (
         FsspecStore.from_url(
             str(url),
@@ -275,6 +281,12 @@ def _make_zarr_store_with_session(
         # argument with no parameter to land in was collected by
         # ``**backend_kwargs``, carried this far, and discarded.
         _reject_unused_backend_kwargs(backend_kwargs, backend="local")
+        scheme = _detect_scheme(path)
+        if scheme not in ("", "file"):
+            raise StoreError(
+                f"the local backend cannot open {path!r}: it has the scheme "
+                f"{scheme!r}, not a filesystem path"
+            )
         return LocalStore(_resolve_local_path(path)), None
     if name == "obstore":
         return _make_obstore_zarr_store(str(path), mode=mode, storage_options=opts)
