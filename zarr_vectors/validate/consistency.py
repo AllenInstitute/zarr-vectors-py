@@ -7,13 +7,26 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from zarr_vectors.constants import (
+    ENCODING_DRACO,
+    ENCODING_RAW,
+    GROUPS,
+    OBJECT_ATTRIBUTES,
+    OBJECT_INDEX,
+    VERTEX_ATTRIBUTES,
+    VERTEX_FRAGMENTS,
+    VERTICES,
+)
 from zarr_vectors.core.arrays import (
+    _partition_rows,
     chunk_fragments_tile,
     chunk_link_fragments_aligned,
     list_chunk_keys,
-    read_chunk_vertex_buffer,
     read_chunk_vertices,
+    read_object_id_table,
     read_object_manifest_rows,
+    read_vertex_fragment_index,
+    vertices_dtype,
 )
 from zarr_vectors.core.store import (
     get_resolution_level,
@@ -59,6 +72,9 @@ def validate_consistency(store_path: str | Path | Group) -> ValidationResult:
 
     ndim = meta.sid_ndim
     levels = list_resolution_levels(root)
+    report = _Report(result)
+    level_rows: dict[int, dict] = {}
+    link_families: list[tuple] = []
 
     for li in levels:
         prefix = f"resolution_{li}"
@@ -81,8 +97,10 @@ def validate_consistency(store_path: str | Path | Group) -> ValidationResult:
             result.add_warning(f"{prefix}: no chunk data")
             continue
 
-        total_verts = 0
         chunk_fragment_counts: dict[tuple, int] = {}
+        rows: dict[tuple, int] = {}
+        extents: dict[tuple, int] = {}
+        level_rows[li] = rows
 
         # Resolve per-level chunk_shape (v0.7 may override root).
         from zarr_vectors.core.metadata import get_level_chunk_shape
@@ -139,110 +157,37 @@ def validate_consistency(store_path: str | Path | Group) -> ValidationResult:
             has_object_index = False
 
         check_bin_layout = is_point_cloud_only and not has_object_index
-        chunks_checked_for_bin_bounds = 0
-
-        # A level claiming ``fragments_tile`` is telling readers they may
-        # return a chunk's whole buffer without consulting its fragment
-        # index.  A claim that does not hold is a silent wrong answer --
-        # rows nothing references come back -- so it is worth confirming
-        # against what is actually stored.
-        claims_tiling = bool(
-            getattr(level_meta_obj, "fragments_tile", False),
-        )
-        # Likewise ``link_fragments_aligned``: an object read takes only
-        # its own link fragments, so a misfiled record is a face that
-        # silently goes missing.
+        # A level claiming ``fragments_tile`` or ``link_fragments_aligned``
+        # lets a reader skip the fragment index, so a claim that does not
+        # hold is a silently wrong answer.
+        claims_tiling = bool(getattr(level_meta_obj, "fragments_tile", False))
         claims_alignment = bool(
             getattr(level_meta_obj, "link_fragments_aligned", False),
         )
 
-        for ck in chunk_keys:
-            try:
-                groups = read_chunk_vertices(lg, ck, ndim=ndim)
-            except Exception as e:
-                result.add_error(f"{prefix}: chunk {ck} decode failed: {e}")
-                continue
-
-            chunk_fragment_counts[ck] = len(groups)
-
-            if claims_tiling:
-                # Against the BUFFER's row count, not the fragments' total.
-                # Those two differ exactly when rows go unreferenced, which
-                # is the case the claim must not be allowed to hide.
-                buf = read_chunk_vertex_buffer(lg, ck, ndim=ndim, default=None)
-                n_rows = 0 if buf is None else len(buf)
-                if not chunk_fragments_tile(lg, ck, n_rows):
-                    result.add_error(
-                        f"{prefix}: fragments_tile is set but chunk {ck} "
-                        f"does not tile its buffer"
-                    )
-                    claims_tiling = False   # one report per level is enough
-
-            if claims_alignment and not chunk_link_fragments_aligned(lg, ck):
-                result.add_error(
-                    f"{prefix}: link_fragments_aligned is set but chunk {ck}'s "
-                    f"intra-chunk links are not filed by vertex fragment"
-                )
-                claims_alignment = False
-
-            # Check fragment count doesn't exceed bins_per_chunk
-            # (only for undifferentiated point clouds with explicit bins)
-            has_bins = any(b > 1 for b in level_bins_per_chunk)
-            if check_bin_layout and has_bins and len(groups) > max_fragments:
-                result.add_error(
-                    f"{prefix}: chunk {ck} has {len(groups)} fragments, "
-                    f"exceeds bins_per_chunk product {max_fragments}"
-                )
-
-            for vi, fragment in enumerate(groups):
-                if fragment.ndim != 2 or fragment.shape[1] != ndim:
-                    result.add_error(f"{prefix}: chunk {ck} fragment[{vi}] shape {fragment.shape}")
-                if len(fragment) > 0 and np.any(~np.isfinite(fragment)):
-                    result.add_warning(f"{prefix}: chunk {ck} fragment[{vi}] NaN/Inf")
-                total_verts += len(fragment)
-
-            # Spot-check bin bounds for point clouds only
-            if check_bin_layout and has_bins and chunks_checked_for_bin_bounds < 3:
-                from zarr_vectors.spatial.chunking import fragment_index_to_bin
-                chunks_checked_for_bin_bounds += 1
-                for vi, fragment in enumerate(groups):
-                    if len(fragment) == 0:
-                        continue
-                    try:
-                        bin_coords = fragment_index_to_bin(vi, ck, level_bins_per_chunk)
-                    except Exception:
-                        continue
-                    bin_lo = np.array(
-                        [bc * bs for bc, bs in zip(bin_coords, level_bin_shape)],
-                        dtype=np.float64,
-                    )
-                    bin_hi = bin_lo + np.array(level_bin_shape, dtype=np.float64)
-                    # Allow small tolerance for float rounding
-                    tol = 1e-4
-                    out_of_bin = np.any(
-                        (fragment < bin_lo - tol) | (fragment >= bin_hi + tol),
-                        axis=1,
-                    )
-                    n_out = int(np.sum(out_of_bin))
-                    if n_out > 0:
-                        result.add_warning(
-                            f"{prefix}: chunk {ck} fragment[{vi}] has {n_out} points "
-                            f"outside bin {bin_coords} bounds"
-                        )
+        _check_chunks(
+            lg, ndim, prefix, report,
+            chunk_keys=chunk_keys,
+            chunk_shape=level_chunk_shape,
+            bounds=meta.bounds,
+            bins=(level_bins_per_chunk, level_bin_shape, max_fragments, check_bin_layout),
+            claims_tiling=claims_tiling,
+            claims_alignment=claims_alignment,
+            fragment_counts=chunk_fragment_counts,
+            rows=rows,
+            extents=extents,
+        )
 
         result.add_pass(
-            f"{prefix}: {len(chunk_keys)} chunks decoded, {total_verts} vertices"
+            f"{prefix}: {len(chunk_keys)} chunks decoded, {sum(rows.values())} vertices"
         )
 
         try:
             evc = level_fields(root, li, lg).get("vertex_count")
             if evc is not None:
-                # Stored rows, not summed fragment lengths: fragments may
-                # share rows.
-                from zarr_vectors.core.arrays import chunk_vertex_count
-                n_rows = sum(
-                    chunk_vertex_count(lg, ck) for ck in chunk_fragment_counts
-                )
+                # The fragments' extent, not their summed lengths:
+                # fragments may share rows.
+                n_rows = sum(extents.values())
                 if evc == 0 and n_rows:
                     # 0 is a placeholder some build paths never refresh.
                     result.add_warning(
@@ -267,16 +212,23 @@ def validate_consistency(store_path: str | Path | Group) -> ValidationResult:
             for oid, mf in zip(ids.tolist(), manifests):
                 for cc, fragment_index in mf:
                     if cc not in chunk_fragment_counts:
-                        result.add_error(f"{prefix}: obj {oid} refs non-existent chunk {cc}")
+                        report.error(
+                            "manifest-chunk",
+                            f"{prefix}: obj {oid} refs non-existent chunk {cc}",
+                        )
                     elif fragment_index >= chunk_fragment_counts[cc]:
-                        result.add_error(
+                        report.error(
+                            "manifest-fragment",
                             f"{prefix}: obj {oid} refs "
                             f"fragment_idx={fragment_index} >= "
-                            f"{chunk_fragment_counts[cc]}"
+                            f"{chunk_fragment_counts[cc]}",
                         )
             result.add_pass(f"{prefix}: object_index validated ({len(manifests)} objects)")
-        except Exception:
-            pass
+        except Exception as e:
+            if "object_index" in lg:
+                result.add_error(f"{prefix}: object_index cannot be read: {e}")
+
+        _check_objects(lg, prefix, result)
 
         # Walk every links/<delta>/ family.  Two passes:
         #
@@ -290,11 +242,7 @@ def validate_consistency(store_path: str | Path | Group) -> ValidationResult:
         #     source.  For delta=0 every endpoint must exist in this
         #     level's chunk grid; for delta != 0 only endpoint 0 is
         #     constrained here.
-        from zarr_vectors.core.arrays import (
-            list_link_deltas,
-            list_link_offsets,
-            read_links,
-        )
+        from zarr_vectors.core.arrays import list_link_deltas, list_link_offsets
         from zarr_vectors.core.paths import links_group_path, parse_offsets
         for d in list_link_deltas(lg):
             family = links_group_path(d)
@@ -352,50 +300,477 @@ def validate_consistency(store_path: str | Path | Group) -> ValidationResult:
                             f"canonical-sort invariant"
                         )
 
-            try:
-                links = read_links(lg, delta=d)
-            except Exception:
-                links = []
+            link_families.append((li, d, lg, family_meta, len(segments)))
 
-            # read_links returns one row per on-disk record (physical, so
-            # duplicated copies are counted); it must match the family's
-            # recorded num_physical_records.
-            if "num_physical_records" in family_meta:
-                expected_phys = int(family_meta["num_physical_records"])
-                if expected_phys != len(links):
-                    result.add_error(
-                        f"{prefix}: links[delta={d}] num_physical_records="
-                        f"{expected_phys} != {len(links)} rows on disk"
-                    )
-            for record in links:
-                # record is a tuple of (chunk_coords, vi) endpoints
-                # in input order; endpoint 0 is the owning-level
-                # source side.
-                src_chunk = record[0][0]
-                if src_chunk not in chunk_fragment_counts:
-                    result.add_error(
-                        f"{prefix}: links[delta={d}] refs non-existent "
-                        f"source chunk {src_chunk}"
-                    )
-                if d == 0:
-                    for ep_chunk, _ in record[1:]:
-                        if ep_chunk not in chunk_fragment_counts:
-                            result.add_error(
-                                f"{prefix}: links[delta=0] refs "
-                                f"non-existent chunk {ep_chunk}"
+    for li, d, lg, family_meta, n_segments in link_families:
+        _check_link_ends(
+            lg, li, d, family_meta, n_segments, level_rows, f"resolution_{li}", report,
+        )
+
+    report.flush()
+    return result
+
+
+class _Report:
+    """Errors and warnings of one kind, capped: the first few in full, then a count."""
+
+    LIMIT = 5
+
+    def __init__(self, result: ValidationResult) -> None:
+        self.result = result
+        self.counts: dict[tuple[str, str], int] = {}
+
+    def _add(self, add: Any, kind: str, msg: str) -> None:
+        key = (msg.split(":", 1)[0], kind)
+        n = self.counts[key] = self.counts.get(key, 0) + 1
+        if n <= self.LIMIT:
+            add(msg)
+
+    def error(self, kind: str, msg: str) -> None:
+        self._add(self.result.add_error, kind, msg)
+
+    def warning(self, kind: str, msg: str) -> None:
+        self._add(self.result.add_warning, kind, msg)
+
+    def flush(self) -> None:
+        for (prefix, kind), n in self.counts.items():
+            if n > self.LIMIT:
+                self.result.add_warning(
+                    f"{prefix}: {n - self.LIMIT} more {kind} problems not listed"
+                )
+
+
+#: Chunks whose cells are prefetched together.
+_PREFETCH_CHUNKS = 64
+
+
+def _check_chunks(
+    lg: Any,
+    ndim: int,
+    prefix: str,
+    report: _Report,
+    *,
+    chunk_keys: list,
+    chunk_shape: tuple,
+    bounds: Any,
+    bins: tuple,
+    claims_tiling: bool,
+    claims_alignment: bool,
+    fragment_counts: dict,
+    rows: dict,
+    extents: dict,
+) -> None:
+    """Every cell of a uniform level: vertex rows against the fragment index,
+    attribute rows against vertex rows, positions against the chunk's box.
+
+    Fills ``fragment_counts``, ``rows`` (stored vertex rows per chunk) and
+    ``extents`` (rows the fragments cover).
+    """
+    bins_per_chunk, bin_shape, max_fragments, check_bin_layout = bins
+    has_bins = any(b > 1 for b in bins_per_chunk)
+    bin_checks_left = 3
+
+    dtype = vertices_dtype(lg)
+    try:
+        encoding = lg.read_array_meta(VERTICES).get("encoding", ENCODING_RAW)
+    except Exception:
+        encoding = ENCODING_RAW
+    draco = encoding == ENCODING_DRACO
+    eps = float(np.finfo(dtype).eps) if dtype.kind == "f" else 0.0
+    size = np.asarray(chunk_shape, dtype=np.float64)
+
+    attributes = _vertex_attribute_layouts(lg, prefix, report)
+    # Row width of an attribute that records none: the first cell's.
+    widths: dict[str, int] = {name: w for name, (_, w) in attributes.items() if w}
+    outside: list[tuple[tuple, int, int]] = []
+
+    keys = [".".join(str(c) for c in ck) for ck in chunk_keys]
+    paths = [VERTICES, VERTEX_FRAGMENTS, *(f"{VERTEX_ATTRIBUTES}/{a}" for a in attributes)]
+
+    for start in range(0, len(chunk_keys), _PREFETCH_CHUNKS):
+        block = keys[start : start + _PREFETCH_CHUNKS]
+        with lg.batched_reads([(p, block) for p in paths], tolerant=True):
+            for ck, key in zip(chunk_keys[start : start + _PREFETCH_CHUNKS], block):
+                try:
+                    raw = lg.read_bytes(VERTICES, key)
+                    fi = read_vertex_fragment_index(lg, ck)
+                    n = fi.vertex_extent
+                    if draco:
+                        positions = None
+                        _decode_draco_positions(raw)
+                        stored = n
+                    else:
+                        if len(raw) % (dtype.itemsize * ndim):
+                            raise ValueError(
+                                f"{len(raw)} bytes is not a whole number of "
+                                f"{ndim}-column {dtype} rows"
                             )
-            result.add_pass(
-                f"{prefix}: links[delta={d}] validated "
-                f"({len(links)} links across {len(segments)} offset arrays)"
+                        positions = np.frombuffer(raw, dtype=dtype).reshape(-1, ndim)
+                        stored = len(positions)
+                except Exception as e:
+                    report.error("decode", f"{prefix}: chunk {ck} decode failed: {e}")
+                    continue
+
+                fragment_counts[ck] = fi.num_fragments
+                rows[ck] = stored
+                extents[ck] = n
+
+                if stored != n:
+                    msg = (
+                        f"{prefix}: chunk {ck} holds {stored} vertex rows but its "
+                        f"fragments cover {n}"
+                    )
+                    # Unindexed rows past the last fragment are readable, but
+                    # only without per-vertex attributes, which are sized by
+                    # the fragment extent.
+                    if stored > n and not attributes:
+                        report.warning("vertex-rows", msg)
+                    else:
+                        report.error("vertex-rows", msg)
+
+                for name, (attr_dtype, _) in attributes.items():
+                    try:
+                        cell = lg.read_bytes(f"{VERTEX_ATTRIBUTES}/{name}", key)
+                    except Exception as e:
+                        report.error(
+                            "attribute",
+                            f"{prefix}: attribute {name!r} chunk {ck} cannot be read: {e}",
+                        )
+                        continue
+                    if not cell:
+                        if n:
+                            report.error(
+                                "attribute",
+                                f"{prefix}: attribute {name!r} has no cell for chunk {ck}, "
+                                f"which holds {n} vertices",
+                            )
+                        continue
+                    if not n:
+                        continue
+                    row = attr_dtype.itemsize * widths.get(name, 0)
+                    if not row and len(cell) % (n * attr_dtype.itemsize) == 0:
+                        widths[name] = len(cell) // (n * attr_dtype.itemsize)
+                        row = attr_dtype.itemsize * widths[name]
+                    if not row or len(cell) != n * row:
+                        report.error(
+                            "attribute",
+                            f"{prefix}: attribute {name!r} chunk {ck} holds {len(cell)} "
+                            f"bytes, not {n} rows of its {attr_dtype} width",
+                        )
+
+                if claims_tiling and not chunk_fragments_tile(lg, ck, stored):
+                    # Rows nothing references are exactly what this claim
+                    # would make a reader return.
+                    report.result.add_error(
+                        f"{prefix}: fragments_tile is set but chunk {ck} "
+                        f"does not tile its buffer"
+                    )
+                    claims_tiling = False   # one report per level is enough
+
+                if claims_alignment and not chunk_link_fragments_aligned(lg, ck):
+                    report.result.add_error(
+                        f"{prefix}: link_fragments_aligned is set but chunk {ck}'s "
+                        f"intra-chunk links are not filed by vertex fragment"
+                    )
+                    claims_alignment = False
+
+                # Undifferentiated point clouds with explicit bins only.
+                if check_bin_layout and has_bins and fi.num_fragments > max_fragments:
+                    report.error(
+                        "bins",
+                        f"{prefix}: chunk {ck} has {fi.num_fragments} fragments, "
+                        f"exceeds bins_per_chunk product {max_fragments}",
+                    )
+
+                if positions is None or not len(positions):
+                    continue
+
+                finite = np.isfinite(positions)
+                if not finite.all():
+                    report.warning(
+                        "NaN/Inf",
+                        f"{prefix}: chunk {ck} has "
+                        f"{int((~finite.all(axis=1)).sum())} vertices with NaN/Inf",
+                    )
+                lo = np.asarray(ck[-ndim:], dtype=np.float64) * size
+                hi = lo + size
+                tol = 4 * eps * np.maximum(np.maximum(np.abs(lo), np.abs(hi)), size)
+                out = ((positions < lo - tol) | (positions > hi + tol)).any(axis=1)
+                if out.any():
+                    n_out = int(out.sum())
+                    outside.append((ck, n_out, len(positions)))
+                    report.warning(
+                        "outside-chunk",
+                        f"{prefix}: chunk {ck} has {n_out} vertices outside its box",
+                    )
+
+                if check_bin_layout and has_bins and bin_checks_left and stored == n:
+                    bin_checks_left -= 1
+                    _check_bins(
+                        _partition_rows(positions, fi), ck, bins_per_chunk,
+                        bin_shape, prefix, report,
+                    )
+
+    _check_grid(lg, ndim, size, bounds, outside, prefix, report)
+
+
+def _check_grid(
+    lg: Any,
+    ndim: int,
+    size: np.ndarray,
+    bounds: Any,
+    outside: list,
+    prefix: str,
+    report: _Report,
+) -> None:
+    """The chunk_shape the metadata records must be the one the cells were
+    written with.  Vertices outside their boxes are only warnings on their
+    own; together with a cell grid too small for the store's bounds, or with
+    whole chunks outside, they mean the chunk_shape is wrong."""
+    if not outside:
+        return
+    grid = lg.chunk_grid_bounds(VERTICES)
+    short = False
+    if grid is not None and bounds:
+        origin, shape = grid
+        origin = np.asarray(origin or (0,) * len(shape))[-ndim:]
+        end = origin + np.asarray(shape)[-ndim:]
+        first = np.floor(np.asarray(bounds[0], dtype=np.float64) / size)
+        last = np.floor(np.asarray(bounds[1], dtype=np.float64) / size)
+        short = bool((first < origin).any() or (last >= end).any())
+    whole = [ck for ck, n_out, n in outside if n_out == n and n > 1]
+    if short or whole:
+        why = (
+            "the vertices array's cell grid does not span the store bounds"
+            if short else f"every vertex of chunk {whole[0]} is outside its box"
+        )
+        report.result.add_error(
+            f"{prefix}: chunk_shape {tuple(size.tolist())} does not match the "
+            f"stored chunks: {why}"
+        )
+
+
+def _check_bins(
+    fragments: list,
+    ck: tuple,
+    bins_per_chunk: tuple,
+    bin_shape: tuple,
+    prefix: str,
+    report: _Report,
+) -> None:
+    """Spot-check that each bin fragment's points lie in its bin."""
+    from zarr_vectors.spatial.chunking import fragment_index_to_bin
+
+    for vi, fragment in enumerate(fragments):
+        if len(fragment) == 0:
+            continue
+        try:
+            bin_coords = fragment_index_to_bin(vi, ck, bins_per_chunk)
+        except Exception:
+            continue
+        bin_lo = np.array(
+            [bc * bs for bc, bs in zip(bin_coords, bin_shape)], dtype=np.float64,
+        )
+        bin_hi = bin_lo + np.array(bin_shape, dtype=np.float64)
+        tol = 1e-4   # float rounding
+        n_out = int(np.any(
+            (fragment < bin_lo - tol) | (fragment >= bin_hi + tol), axis=1,
+        ).sum())
+        if n_out:
+            report.warning(
+                "outside-bin",
+                f"{prefix}: chunk {ck} fragment[{vi}] has {n_out} points "
+                f"outside bin {bin_coords} bounds",
             )
 
-    return result
+
+def _decode_draco_positions(raw: bytes) -> None:
+    """Raise when a Draco vertex cell does not decode."""
+    from zarr_vectors.encoding.draco import (
+        draco_backend_available,
+        draco_decode_mesh,
+        draco_decode_point_cloud,
+    )
+
+    if not draco_backend_available():
+        return
+    try:
+        draco_decode_mesh(raw)
+    except Exception:
+        draco_decode_point_cloud(raw)
+
+
+def _vertex_attribute_layouts(
+    lg: Any, prefix: str, report: _Report,
+) -> dict[str, tuple[np.dtype, int]]:
+    """``{name: (dtype, ncols)}`` for every vertex attribute array; ``ncols``
+    is 0 when the array records no row shape."""
+    if VERTEX_ATTRIBUTES not in lg:
+        return {}
+    out: dict[str, tuple[np.dtype, int]] = {}
+    for name in sorted(lg[VERTEX_ATTRIBUTES].children()):
+        path = f"{VERTEX_ATTRIBUTES}/{name}"
+        if not lg.standalone_array_exists(path):
+            continue
+        try:
+            stamp = lg.read_array_meta(path)
+            row_shape = stamp.get("row_shape")
+            names = stamp.get("channel_names")
+            if row_shape is not None:
+                width = int(np.prod(row_shape, dtype=np.int64))
+            else:
+                width = len(names) if names else 0
+            out[name] = (np.dtype(stamp.get("dtype") or "float32"), width)
+        except Exception as e:
+            report.result.add_error(f"{prefix}: attribute {name!r} metadata: {e}")
+    return out
+
+
+def _check_link_ends(
+    lg: Any,
+    li: int,
+    delta: int,
+    family_meta: dict,
+    n_segments: int,
+    level_rows: dict[int, dict],
+    prefix: str,
+    report: _Report,
+) -> None:
+    """Every endpoint of every record names a stored chunk and a row in it."""
+    from zarr_vectors.core.arrays import read_link_arrays
+
+    what = f"{prefix}: links[delta={delta}]"
+    try:
+        chunks, vi = read_link_arrays(lg, delta=delta)
+    except Exception as e:
+        report.result.add_error(f"{what} cannot be read: {e}")
+        return
+
+    # One row per on-disk record (duplicated copies counted), which must
+    # match the family's recorded count.
+    if "num_physical_records" in family_meta:
+        expected = int(family_meta["num_physical_records"])
+        if expected != len(vi):
+            report.result.add_error(
+                f"{what} num_physical_records={expected} != {len(vi)} rows on disk"
+            )
+
+    for end in range(vi.shape[1] if len(vi) else 0):
+        # Endpoint 0 is the owning level's; the others are ``delta`` away.
+        rows = level_rows.get(li if end == 0 else li + delta)
+        if rows is None:
+            continue   # that level is absent or checked as an octree
+        # Chunk coords packed to one integer each: unique over rows is far slower.
+        coords = chunks[:, end, :]
+        low = coords.min(axis=0)
+        dims = coords.max(axis=0) - low + 1
+        packed, inverse = np.unique(
+            np.ravel_multi_index(tuple((coords - low).T), dims), return_inverse=True,
+        )
+        inverse = inverse.reshape(-1)
+        keys = [
+            tuple(k) for k in (np.stack(np.unravel_index(packed, dims), 1) + low).tolist()
+        ]
+        limit = np.array([rows.get(k, -1) for k in keys], dtype=np.int64)[inverse]
+        for k in [k for k in keys if k not in rows]:
+            source = "source " if end == 0 else ""
+            report.error(
+                "link-chunk", f"{what} refs non-existent {source}chunk {k}",
+            )
+        bad = np.flatnonzero((limit >= 0) & ((vi[:, end] < 0) | (vi[:, end] >= limit)))
+        if len(bad):
+            r = int(bad[0])
+            report.result.add_error(
+                f"{what}: {len(bad)} records name a vertex row outside their chunk "
+                f"(endpoint {end}), e.g. row {int(vi[r, end])} of chunk "
+                f"{keys[inverse[r]]}, which holds {int(limit[r])}"
+            )
+    report.result.add_pass(
+        f"{what} validated ({len(vi)} links across {n_segments} offset arrays)"
+    )
+
+
+def _check_objects(lg: Any, prefix: str, result: ValidationResult) -> None:
+    """Object counts, object attribute lengths and group members against the
+    object index."""
+    from zarr_vectors.core import dense_manifests as dense
+
+    if not lg.array_exists(OBJECT_INDEX):
+        return
+    try:
+        meta = lg.read_array_meta(OBJECT_INDEX)
+        if "num_objects" not in meta:
+            return
+        num_objects = int(meta["num_objects"])
+        if dense.is_dense(lg, meta):
+            present = dense.present_mask(lg)
+        elif lg.array_exists(f"{OBJECT_INDEX}/manifests"):
+            _, manifests = read_object_manifest_rows(lg)
+            present = np.fromiter((len(m) > 0 for m in manifests), bool, len(manifests))
+        else:
+            return
+        table = read_object_id_table(lg)
+    except Exception as e:
+        result.add_error(f"{prefix}: object_index cannot be read: {e}")
+        return
+
+    if len(present) != num_objects:
+        result.add_error(
+            f"{prefix}: object_index num_objects={num_objects} but it holds "
+            f"{len(present)} manifest rows"
+        )
+    elif table is not None and len(table) != num_objects:
+        result.add_error(
+            f"{prefix}: object_index num_objects={num_objects} but object_ids "
+            f"holds {len(table)} rows"
+        )
+    if "num_present" in meta:
+        actual = int(present[:num_objects].sum())
+        if int(meta["num_present"]) != actual:
+            result.add_error(
+                f"{prefix}: object_index num_present={meta['num_present']} but "
+                f"{actual} manifests are non-empty"
+            )
+
+    if OBJECT_ATTRIBUTES in lg:
+        for name in sorted(lg[OBJECT_ATTRIBUTES].children()):
+            path = f"{OBJECT_ATTRIBUTES}/{name}"
+            if not lg.standalone_array_exists(path):
+                continue
+            length = int(lg.zarr_group[path].shape[0])
+            if length != num_objects:
+                result.add_error(
+                    f"{prefix}: object attribute {name!r} has {length} rows for "
+                    f"{num_objects} objects"
+                )
+
+    if not lg.array_exists(GROUPS):
+        return
+    try:
+        ranges = lg.read_array_meta(GROUPS).get("group_ranges") or {}
+        blobs = lg.read_vlen_array(GROUPS)
+    except Exception as e:
+        result.add_error(f"{prefix}: groups cannot be read: {e}")
+        return
+    ids = np.arange(num_objects) if table is None else table[:num_objects]
+    ids = np.sort(ids)
+    for gid, blob in enumerate(blobs):
+        if str(gid) in ranges:
+            lo, hi = ranges[str(gid)]
+            missing = (hi - lo) - int(np.searchsorted(ids, hi) - np.searchsorted(ids, lo))
+        else:
+            members = np.frombuffer(blob, dtype=np.int64)
+            missing = int((~np.isin(members, ids)).sum())
+        if missing:
+            result.add_error(
+                f"{prefix}: group {gid} has {missing} members that are not "
+                f"objects of this level ({num_objects} objects)"
+            )
 
 
 def _validate_octree_level(lg: Any, ndim: int, prefix: str, result: ValidationResult) -> None:
     """Level 3 checks for a level with octree chunks, in place of the uniform ones
     (see ``docs/spec/chunking/octree_chunks.md``, Compatibility)."""
-    from zarr_vectors.constants import VERTEX_FRAGMENTS, VERTICES
     from zarr_vectors.core.arrays import list_link_deltas
     from zarr_vectors.encoding.octree_marker import OCTREE_MARKER_CODEC, has_marker
     from zarr_vectors.octree_chunks.convert import cell_table, leaf_table, read_octree_link_cells
@@ -476,6 +851,8 @@ def _validate_octree_level(lg: Any, ndim: int, prefix: str, result: ValidationRe
             elif not 0 <= int(f) < frags[n]:
                 result.add_error(f"{prefix}: obj {oid} refs fragment_idx={f} of leaf {n}, "
                                  f"which has {int(frags[n])}")
+
+    _check_objects(lg, prefix, result)
 
     n_links = 0
     for d in list_link_deltas(lg):
