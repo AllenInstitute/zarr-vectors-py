@@ -27,7 +27,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from zarr_vectors.constants import GEOM_POINT_CLOUD, VALID_GEOMETRY_TYPES
+from zarr_vectors.constants import (
+    GEOM_GRAPH,
+    GEOM_MESH,
+    GEOM_POINT_CLOUD,
+    GEOM_SKELETON,
+    VALID_GEOMETRY_TYPES,
+)
 from zarr_vectors.exceptions import MetadataError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -64,6 +70,12 @@ _DEFAULT_CELLS = 1
 # ``Grid.capacity``'s target, so a layout this module chooses is a layout
 # that object reports as fitting.
 _TARGET_CELL_BYTES = 64 << 20
+
+# A sharding_indexed shard stores a 16-byte index entry for every cell it
+# covers, in every array, and a linked geometry has up to 27 link arrays.
+# Automatic layouts keep those shards small; zarr-octree shards need no cap.
+_LINKED_KINDS = frozenset({GEOM_MESH, GEOM_GRAPH, GEOM_SKELETON})
+_MAX_LINKED_SHARD_CELLS = 8
 
 
 class SchemaConflict(MetadataError):
@@ -216,7 +228,8 @@ class Layout:
     ``pack="auto"``
         On for object stores, off for local ones.
     ``shard_cells="auto"``
-        Derived from ``pack``.  Set it to take the decision directly —
+        Derived from ``pack``; for meshes, graphs and skeletons at most 8
+        cells per axis unless ``octree`` is set.  Set it to take the decision directly —
         an explicit value wins over ``pack``, and ``None`` forces one
         object per cell.  :meth:`Schema.from_store` fills it in from what
         a store declared, so re-resolving a layout against an existing
@@ -279,6 +292,12 @@ class Layout:
                 self._shard_shape(extent, chunk_shape, schema) if pack
                 else None
             )
+            if shard_shape is not None and not wants_octree and schema.kind in _LINKED_KINDS:
+                sides = (
+                    (shard_shape,) * len(chunk_shape)
+                    if isinstance(shard_shape, int) else shard_shape
+                )
+                shard_shape = tuple(min(s, _MAX_LINKED_SHARD_CELLS) for s in sides)
         compressor = self.compression
         if self.compression == "auto":
             # "auto" resolved to *no* compression unless an environment

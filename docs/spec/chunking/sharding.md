@@ -64,6 +64,13 @@ creates. Each array's `zarr.json` says how that array is actually packed.
 Compression (`compressor=`: `"zstd"`, `"blosc"` or a codec list) is
 separate from sharding and defaults to none.
 
+Every array carries a 16-byte index entry per cell of each shard it
+touches, and meshes and graphs have many link arrays, so large shards can
+make such a store several times bigger (a 1M-vertex mesh went from 18 MB to
+57 MB at 32 cells per axis). Keep their shards at 8 cells per axis or fewer,
+or use [octree shards](#octree-shards). Layouts chosen automatically by
+`zarr_vectors.create` do this.
+
 The shard is the unit of storage: writing one cell rewrites its shard.
 Parallel workers that write cells of the same shard can lose each other's
 updates, so give each worker whole shards, or write unsharded and run
