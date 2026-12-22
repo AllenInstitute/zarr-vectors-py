@@ -395,11 +395,11 @@ def test_constant_set_matches_schema_enum(schema, enum_name, members):
 # ===================================================================
 
 
-def test_format_version_is_0_10_0():
-    """The current ZV writer stamps 0.10.0; bump tests here when bumping."""
+def test_format_version_is_0_11_0():
+    """The current ZV writer stamps 0.11.0; bump tests here when bumping."""
     from zarr_vectors.constants import FORMAT_VERSION
 
-    assert FORMAT_VERSION == "0.10.0", (
+    assert FORMAT_VERSION == "0.11.0", (
         f"FORMAT_VERSION drifted to {FORMAT_VERSION!r}; if intentional "
         f"update this test and the version-cutoff check in "
         f"zarr_vectors.core.metadata.RootMetadata.validate()."

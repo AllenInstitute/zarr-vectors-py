@@ -198,7 +198,7 @@ from zarr_vectors.core.metadata import (
     validate_bin_shape_divides_chunk,
     validate_level_chunk_shape_against_root,
 )
-from zarr_vectors.core.migrate import migrate_metadata_0_10
+from zarr_vectors.core.migrate import migrate_0_11, migrate_metadata_0_10
 from zarr_vectors.core.multiscale import (
     get_level_scale,
     get_level_translation,
@@ -1319,6 +1319,7 @@ def end_presence_deferral(
 
 __all__ = [
     "MeshChunkInfo",
+    "migrate_0_11",
     "migrate_metadata_0_10",
     "MeshReader",
     "CAP_FRAGMENT_INDEX",

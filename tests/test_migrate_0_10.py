@@ -73,18 +73,22 @@ print(json.dumps(out, sort_keys=True))
 """
 
 
-@pytest.fixture(scope="module")
-def old_tree(tmp_path_factory):
+def extract_package(commit: str, tree: Path) -> Path:
+    """The package as of ``commit``, for a subprocess's PYTHONPATH."""
     try:
-        subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{OLD_COMMIT}^{{commit}}"],
+        subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{commit}^{{commit}}"],
                        check=True, capture_output=True)
     except (OSError, subprocess.CalledProcessError):
-        pytest.skip(f"commit {OLD_COMMIT} is not in this checkout")
-    tree = tmp_path_factory.mktemp("old")
-    archive = subprocess.run(["git", "-C", str(REPO), "archive", OLD_COMMIT, "zarr_vectors"],
+        pytest.skip(f"commit {commit} is not in this checkout")
+    archive = subprocess.run(["git", "-C", str(REPO), "archive", commit, "zarr_vectors"],
                              check=True, capture_output=True).stdout
     subprocess.run(["tar", "-x", "-C", str(tree)], input=archive, check=True)
     return tree
+
+
+@pytest.fixture(scope="module")
+def old_tree(tmp_path_factory):
+    return extract_package(OLD_COMMIT, tmp_path_factory.mktemp("old"))
 
 
 def _run(script: str, *args: str, pythonpath: Path | None, cwd: Path) -> str:

@@ -376,8 +376,8 @@ def check_root_layout(zv: Any) -> None:
         raise UnsupportedFormatVersionError(
             f"store zv_version is {version}, written before the 0.10.0 "
             f"metadata layout; this package reads {FORMAT_VERSION}. "
-            "Migrate it in place (metadata only, no data is rewritten) with "
-            "zarr_vectors.building.migrate_metadata_0_10(path)."
+            "Migrate it in place with zarr_vectors.building.migrate_0_11(path), "
+            "or metadata only, to 0.10.0, with migrate_metadata_0_10(path)."
         )
     if kind != "root":
         raise MetadataError(
@@ -392,6 +392,22 @@ def check_root_layout(zv: Any) -> None:
         raise UnsupportedFormatVersionError(
             f"store zv_version is {version}, newer than this package's "
             f"{FORMAT_VERSION}; upgrade zarr-vectors to read it"
+        )
+
+
+def check_writable_version(zv: Any) -> None:
+    """Refuse to write a store of an older format than this package's.
+
+    Formats back to 0.10.0 are read as they are.  Writing one would leave it
+    part old and part new, readable by neither version.
+    """
+    version = str(zv.get("zv_version", "?")) if isinstance(zv, dict) else "?"
+    found = _version_tuple(version)[:2]
+    if found and found < _version_tuple(FORMAT_VERSION)[:2]:
+        raise UnsupportedFormatVersionError(
+            f"store zv_version is {version}, which this package reads but does not "
+            f"write; it writes {FORMAT_VERSION}. Migrate the store in place with "
+            f"zarr_vectors.building.migrate_0_11(path), or open it with mode='r'."
         )
 
 
@@ -558,8 +574,8 @@ class RootMetadata:
         if (major, minor, patch) < (0, 10, 0):
             raise MetadataError(
                 f"store zv_version is {self.zv_version}; this build "
-                f"reads {FORMAT_VERSION}.  A 0.9.x store migrates in place "
-                f"with zarr_vectors.building.migrate_metadata_0_10(path); "
+                f"reads 0.10.0 to {FORMAT_VERSION}.  A 0.9.x store migrates in "
+                f"place with zarr_vectors.building.migrate_0_11(path); "
                 f"an older store cannot be read and must be rewritten "
                 f"from source."
             )

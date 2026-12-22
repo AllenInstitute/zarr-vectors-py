@@ -280,7 +280,7 @@ def test_default_zv_version_is_09():
     md = _minimal_root_md()
     md.validate()
     assert md.zv_version == FORMAT_VERSION
-    assert FORMAT_VERSION.startswith("0.10")
+    assert FORMAT_VERSION.startswith("0.11")
 
 
 def test_pre_05_zv_version_rejected():

@@ -58,6 +58,7 @@ from zarr_vectors.core.metadata import (
     ParametricTypeDef,
     RootMetadata,
     axes_with_unit,
+    check_writable_version,
     deserialise_parametric_types,
     normalise_shard_shape,
     serialise_parametric_types,
@@ -1270,12 +1271,36 @@ def open_store(
     Raises:
         StoreError: If the store does not exist or is structurally invalid.
         MetadataError: If root metadata cannot be parsed.
+        UnsupportedFormatVersionError: If the store's format cannot be read,
+            or, for any ``mode`` but ``"r"``, is older than the one this
+            package writes.
     """
     # Pass-through for an already-opened Group handle, matching
     # ``_create_or_open_store``.  Checked first so none of the path
     # sniffing below ever sees a Group.
     if isinstance(path, Group):
         return path
+    root = _open_store(
+        path, mode, backend=backend, storage_options=storage_options,
+        require_zv=require_zv, **backend_kwargs,
+    )
+    if mode != "r":
+        check_writable_version(root.attrs.get("zarr_vectors"))
+    return root
+
+
+def _open_store(
+    path: StoreLike,
+    mode: str = "r",
+    *,
+    backend: str | None = None,
+    storage_options: dict[str, Any] | None = None,
+    require_zv: bool = True,
+    check_layout: bool = True,
+    **backend_kwargs: Any,
+) -> Group:
+    """:func:`open_store` without the refusal to write an older format; with
+    ``check_layout=False``, without the refusal to read one either."""
 
     # Local-FS existence check; transactional backends (icechunk) verify
     # repository existence inside their own session factory.  Pre-built
@@ -1344,7 +1369,8 @@ def open_store(
         )
     # Permissive parse: a freshly-warmed store has no dims/bounds/chunk_
     # _shape yet.  The required `format_version` key is still enforced.
-    RootMetadata.from_dict(attrs, strict=False)
+    if check_layout:
+        RootMetadata.from_dict(attrs, strict=False)
     return root
 
 
@@ -1816,8 +1842,9 @@ def get_resolution_level(root: Group, level: int) -> Group:
     if isinstance(block, dict) and block.get(SWAPPING_KEY):
         raise StoreError(
             f"level {level} was interrupted while replacing {block[SWAPPING_KEY]}; "
-            f"run shard_store, unshard_store, reshard, set_octree or rebin_level "
-            f"on the store again to finish it"
+            f"run shard_store, unshard_store, reshard, set_octree, rebin_level or, "
+            f"if the store was being migrated, building.migrate_0_11 again to "
+            f"finish it"
         )
     return group
 

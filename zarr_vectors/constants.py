@@ -9,8 +9,33 @@ everywhere in the package.
 # Format version
 # ---------------------------------------------------------------------------
 
-FORMAT_VERSION: str = "0.10.0"
+FORMAT_VERSION: str = "0.11.0"
 """Current ZV specification version.
+
+0.11.0: links of one level delta are one array, and long presence lists are
+compressed.  Stores of 0.10.x are read as they are; writing one needs
+:func:`zarr_vectors.building.migrate_0_11`, in place.  A 0.10.x reader cannot
+read a 0.11.0 store.
+
+* ``links/<delta>`` and ``link_attributes/<name>/<delta>`` were groups holding
+  one array per neighbour offset, 14 for a graph with links to every
+  neighbouring chunk and up to 171 for a triangle mesh.  Each is now one array
+  whose cells hold every offset's records, with a directory at the end of the
+  cell (``encoding: "link_segments_v1"``, :mod:`zarr_vectors.core.link_cells`).
+  The records keep their bytes.  The array's metadata carries what the group's
+  did (``link_width``, ``sid_ndim``, ``directed``, ``store``, the counts), and
+  ``segments``: the offsets in use, each with what differs from the array.  The
+  kinds ``links_family`` and ``link_attribute_family`` are gone.
+* ``nonempty_chunks`` is a sorted list up to 256 chunks and beyond that an
+  object, ``{"encoding": "ravel_delta_zlib", "count", "origin", "shape",
+  "dtype", "data"}`` (:mod:`zarr_vectors.core.presence`).
+* ``required_capabilities`` on the root is enforced: a reader refuses a store
+  that lists a capability it does not know.
+* A level being written may carry ``incomplete``, naming the operation that has
+  not finished, or ``swapping``, the arrays being replaced; readers refuse it.
+* A coarsened level records how it was made in ``coarsen_request``.
+* A Draco array whose encoder kept the vertex order is marked
+  ``vertex_order: "preserved"``.
 
 0.10.0: the metadata moves onto the Zarr Vectors convention
 (https://github.com/Andrew-Keenlyside/zarr-vectors, v0.1.0).
