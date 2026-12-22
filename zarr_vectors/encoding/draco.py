@@ -1,7 +1,8 @@
 """Draco mesh/point cloud compression wrapper.
 
-Tries DracoPy first; falls back to subprocess calls to
-``draco_encoder`` / ``draco_decoder`` CLI tools.
+Encoding needs DracoPy: vertex order must be kept, because links and
+per-vertex attributes are aligned with it.  Decoding also works through the
+``draco_decoder`` CLI tool.
 """
 
 from __future__ import annotations
@@ -30,11 +31,20 @@ def _check_dracopy() -> bool:
 
 
 def draco_backend_available() -> bool:
-    """True when DracoPy imports or a ``draco_encoder`` CLI is on PATH."""
-    if _check_dracopy():
-        return True
-    import shutil
-    return shutil.which("draco_encoder") is not None
+    """True when encoding is possible, which needs DracoPy.
+
+    The ``draco_encoder`` CLI merges duplicate points on the way in, so it
+    cannot promise to keep vertex order.
+    """
+    return _check_dracopy()
+
+
+def _require_dracopy() -> None:
+    if not _check_dracopy():
+        raise DracoError(
+            "Draco encoding needs DracoPy (the draco_encoder CLI cannot keep "
+            "vertex order). Install with: pip install DracoPy"
+        )
 
 
 def draco_encode_mesh(
@@ -44,7 +54,7 @@ def draco_encode_mesh(
     quantization_bits: int = 11,
     compression_level: int = 7,
 ) -> bytes:
-    """Encode a mesh to a Draco bitstream.
+    """Encode a mesh to a Draco bitstream, keeping vertex and face order.
 
     Args:
         positions: ``(V, 3)`` float vertex positions.
@@ -61,10 +71,8 @@ def draco_encode_mesh(
     positions = np.ascontiguousarray(positions, dtype=np.float32)
     faces = np.ascontiguousarray(faces, dtype=np.uint32)
 
-    if _check_dracopy():
-        return _encode_mesh_dracopy(positions, faces, quantization_bits, compression_level)
-
-    return _encode_mesh_cli(positions, faces, quantization_bits, compression_level)
+    _require_dracopy()
+    return _encode_mesh_dracopy(positions, faces, quantization_bits, compression_level)
 
 
 def draco_decode_mesh(data: bytes) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int64]]:
@@ -97,10 +105,27 @@ def draco_encode_point_cloud(
     """
     positions = np.ascontiguousarray(positions, dtype=np.float32)
 
-    if _check_dracopy():
-        return _encode_pc_dracopy(positions, quantization_bits)
+    _require_dracopy()
+    return _encode_pc_dracopy(positions, quantization_bits)
 
-    return _encode_pc_cli(positions, quantization_bits)
+
+def draco_decode_cell(
+    data: bytes,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int64]]:
+    """Decode a mesh or point-cloud bitstream to ``(V, 3)`` positions and
+    ``(F, 3)`` faces (``F`` is 0 for a point cloud)."""
+    if not _check_dracopy():
+        return _decode_mesh_cli(data)
+    try:
+        import DracoPy
+
+        decoded = DracoPy.decode(data)
+        positions = np.array(decoded.points, dtype=np.float32).reshape(-1, 3)
+        faces = getattr(decoded, "faces", None)
+        faces = np.array([] if faces is None else faces, dtype=np.int64)
+    except Exception as e:
+        raise DracoError(f"DracoPy decode failed: {e}") from e
+    return positions, faces.reshape(-1, 3)
 
 
 def draco_decode_point_cloud(data: bytes) -> npt.NDArray[np.float32]:
@@ -129,6 +154,7 @@ def _encode_mesh_dracopy(
             faces.flatten().tolist(),
             quantization_bits=qbits,
             compression_level=clevel,
+            preserve_order=True,
         )
     except Exception as e:
         raise DracoError(f"DracoPy mesh encode failed: {e}") from e
@@ -151,6 +177,7 @@ def _encode_pc_dracopy(positions: npt.NDArray, qbits: int) -> bytes:
         return DracoPy.encode(
             positions.flatten().tolist(),
             quantization_bits=qbits,
+            preserve_order=True,
         )
     except Exception as e:
         raise DracoError(f"DracoPy point cloud encode failed: {e}") from e
@@ -168,31 +195,6 @@ def _decode_pc_dracopy(data: bytes) -> npt.NDArray:
 # ===================================================================
 # CLI fallback implementations
 # ===================================================================
-
-def _encode_mesh_cli(
-    positions: npt.NDArray, faces: npt.NDArray,
-    qbits: int, clevel: int,
-) -> bytes:
-    """Encode via draco_encoder CLI by writing a temporary PLY."""
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            ply_path = Path(td) / "input.ply"
-            drc_path = Path(td) / "output.drc"
-            _write_temp_ply(ply_path, positions, faces)
-            subprocess.run(
-                ["draco_encoder", "-i", str(ply_path), "-o", str(drc_path),
-                 "-qp", str(qbits), "-cl", str(clevel)],
-                check=True, capture_output=True,
-            )
-            return drc_path.read_bytes()
-    except FileNotFoundError:
-        raise DracoError(
-            "Neither DracoPy nor draco_encoder CLI found. "
-            "Install with: pip install DracoPy"
-        )
-    except subprocess.CalledProcessError as e:
-        raise DracoError(f"draco_encoder failed: {e.stderr.decode()}") from e
-
 
 def _decode_mesh_cli(data: bytes) -> tuple[npt.NDArray, npt.NDArray]:
     try:
@@ -214,35 +216,9 @@ def _decode_mesh_cli(data: bytes) -> tuple[npt.NDArray, npt.NDArray]:
         raise DracoError(f"draco_decoder failed: {e.stderr.decode()}") from e
 
 
-def _encode_pc_cli(positions: npt.NDArray, qbits: int) -> bytes:
-    # Encode as mesh with no faces (point cloud mode)
-    return _encode_mesh_cli(positions, np.zeros((0, 3), dtype=np.uint32), qbits, 7)
-
-
 def _decode_pc_cli(data: bytes) -> npt.NDArray:
     positions, _ = _decode_mesh_cli(data)
     return positions
-
-
-def _write_temp_ply(path: Path, positions: npt.NDArray, faces: npt.NDArray) -> None:
-    """Write a minimal binary PLY for Draco CLI input."""
-    n_verts = len(positions)
-    n_faces = len(faces)
-    header = (
-        "ply\n"
-        "format binary_little_endian 1.0\n"
-        f"element vertex {n_verts}\n"
-        "property float x\nproperty float y\nproperty float z\n"
-        f"element face {n_faces}\n"
-        "property list uchar int vertex_indices\n"
-        "end_header\n"
-    )
-    with open(path, "wb") as f:
-        f.write(header.encode("ascii"))
-        f.write(positions.astype(np.float32).tobytes())
-        for face in faces:
-            f.write(np.uint8(len(face)).tobytes())
-            f.write(face.astype(np.int32).tobytes())
 
 
 def _read_temp_ply(path: Path) -> tuple[npt.NDArray, npt.NDArray]:

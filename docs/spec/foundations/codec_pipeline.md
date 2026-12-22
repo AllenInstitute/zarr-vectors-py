@@ -112,14 +112,23 @@ cross chunks stay in `links/`.
 - Draco applies only to 3-D triangle meshes. A store of another
   dimensionality is written `"raw"`; faces that are not triangles raise
   `ArrayError`.
+- Vertex and face order are kept (Draco sequential order), because
+  boundary faces and vertex attributes name vertices by row. The array
+  says so with `"vertex_order": "preserved"`. zarr-vectors 0.10 and earlier
+  let Draco reorder vertices and wrote no such key: the boundary faces and
+  vertex attributes of those stores refer to the wrong vertices, readers
+  warn, and the store has to be written again from the source.
 - Positions are quantised to `draco_quantization_bits` (default 11)
   relative to the chunk's bounding box, so they are lossy. The Draco
   compression level is fixed at 7.
 - A chunk is a single fragment shared by all its objects, so
   `read_mesh(object_ids=...)` raises `ArrayError`.
-- Encoding needs `DracoPy` (extra `zarr-vectors[draco]`) or the
-  `draco_encoder` and `draco_decoder` tools; with neither, `DracoError`
-  is raised.
+- Encoding needs `DracoPy` (extra `zarr-vectors[draco]`); without it
+  `DracoError` is raised. The `draco_encoder` tool is not used, since it
+  merges duplicate points. Decoding takes `DracoPy` or `draco_decoder`.
+- `read_mesh`, `Dataset` mesh reads and `validate` decode the cells. Code
+  that reads vertex rows chunk by chunk (`read_chunk_vertices`, `cells()`,
+  `build_pyramid`, edits) raises `ArrayError` on a Draco level.
 
 See [Mesh](../geometry_types/mesh.md).
 

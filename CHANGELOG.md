@@ -26,6 +26,8 @@ Versioning is described in
   indexes between queries.
 - `ZARR_VECTORS_CONCURRENCY` (default 256) bounds the requests in flight.
 - `exceptions.DamagedDataError`, raised when cells disagree with each other.
+- `building.consolidate()` writes consolidated metadata.
+- `abfss`, `s3a`, `adl` and other fsspec URL schemes, and `memory://`.
 - `py.typed`, so type checkers use the package's annotations.
 - A reader-support table in the codec pipeline docs, a performance page, a
   versioning page and a contributing guide.
@@ -39,6 +41,16 @@ Versioning is described in
   200,000 vertices this halves the files and the space on disk, and a box read
   makes half the requests. Presence lists of more than 256 chunks are stored
   compressed. Stores name v0.2.0 of the Zarr Vectors convention.
+- **Creating a store never deletes one.** `create`, `create_store`,
+  `open_or_create` and the `write_*` functions create only where nothing exists,
+  on every backend. `overwrite=True` deletes what is there first.
+- **A second `write_*` into a level that holds vertices raises.** It used to mix
+  the two datasets. Pass `overwrite=True` to replace the store.
+- The `write_*` functions raise `ArrayError`, before creating anything, on
+  out-of-range or fractional indices and ids, positions that are not finite, and
+  wrong shapes. Writing zero rows works when bounds are given.
+- `write_parametric_objects` appends, as documented; it replaced every object.
+- An unknown URL scheme raises instead of writing to a local folder of that name.
 - A 0.10 store opened for writing raises and names `migrate_0_11`.
 - Decoding packed links on a GPU is not supported yet: `decode="auto"` decodes
   them on the host and `"device"` raises.
@@ -72,6 +84,15 @@ Versioning is described in
 
 ### Fixed
 
+- A network error while opening a store no longer leads to it being overwritten.
+- Writing to a store with consolidated metadata removes the stale copy first;
+  before, chunks could vanish from presence lists and new levels stay hidden.
+- A write that was killed leaves its level marked incomplete. Reads raise,
+  `validate` reports it, and writing again starts the level over.
+- Draco meshes keep their vertex order, so links and attributes match, and
+  `read_mesh` decodes them. Reading a Draco mesh from 0.10 warns: its faces
+  across chunks and its attributes refer to the wrong vertices.
+- `required_capabilities` is checked on every open.
 - `read(limit=n)` returns the first `n` vertices of the whole read, and fetches
   only what it needs: `limit=10` on two million points reads 0.3 MB, not 79 MB.
 - A box read of points no longer fetches every object manifest.
@@ -93,8 +114,6 @@ Versioning is described in
 - `validate(level=3)` no longer fails every Draco mesh.
 - The docs no longer say that any Zarr reader can decode a store; only
   zarr-python reads the geometry arrays.
-
-### Removed
 
 ### Migration
 

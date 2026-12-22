@@ -158,14 +158,11 @@ def test_write_points_shard_shape_declares_it_on_the_store(tmp_path):
     assert read_root_metadata(open_store(path, mode="r")).shard_shape == 2
 
 
-def test_a_second_write_inherits_rather_than_unsharding(tmp_path):
+def test_an_unsaid_shard_shape_inherits_rather_than_unsharding(tmp_path):
     """``shard_shape`` unsaid must not read as ``shard_shape=None``."""
     path = str(tmp_path / "s.zarrvectors")
     rng = np.random.default_rng(0)
-    write_points(
-        path, rng.uniform(0, 64, (20, 3)).astype("float32"),
-        bounds=_BOUNDS, chunk_shape=_CHUNK, shard_shape=2,
-    )
+    create_store(path, bounds=_BOUNDS, chunk_shape=_CHUNK, shard_shape=2)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

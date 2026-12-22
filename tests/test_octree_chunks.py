@@ -42,7 +42,7 @@ import pytest
 
 import zarr_vectors as zv
 from zarr_vectors.api.level import Level
-from zarr_vectors.constants import CAP_OCTREE_CHUNKS
+from zarr_vectors.constants import CAP_OCTREE_CHUNKS, CAP_PRESERVED_OBJECT_IDS
 from zarr_vectors.core.arrays import (
     _parse_chunk_key,
     create_fragment_attribute_array,
@@ -1274,17 +1274,17 @@ def _require(path, caps):
 def test_required_capabilities_keep_other_entries(tmp_path):
     path = tmp_path / "g.zv"
     _small_graph(path, lambda n: np.arange(n) // 40)
-    _require(path, ["additive_levels"])
+    _require(path, [CAP_PRESERVED_OBJECT_IDS])
     root_json = (path / "zarr.json").read_bytes()
-    assert read_root_metadata(open_store(path)).required_capabilities == ["additive_levels"]
+    assert read_root_metadata(open_store(path)).required_capabilities == [CAP_PRESERVED_OBJECT_IDS]
     to_octree(path, target=150)
-    assert _required(path) == ["additive_levels", CAP_OCTREE_CHUNKS]
+    assert _required(path) == [CAP_PRESERVED_OBJECT_IDS, CAP_OCTREE_CHUNKS]
     assert read_root_metadata(open_store(path)).required_capabilities == [
-        "additive_levels",
+        CAP_PRESERVED_OBJECT_IDS,
         CAP_OCTREE_CHUNKS,
     ]
     to_uniform(path)
-    assert _required(path) == ["additive_levels"]
+    assert _required(path) == [CAP_PRESERVED_OBJECT_IDS]
     assert (path / "zarr.json").read_bytes() == root_json
 
 
@@ -1294,11 +1294,12 @@ def test_root_metadata_round_trips_required_capabilities():
                               "axes": [{"name": "x", "type": "space"}],
                               "chunk_shape": [1.0], "bounds": [[0.0], [1.0]],
                               "geometry_types": ["point_cloud"],
-                              "required_capabilities": ["additive_levels", CAP_OCTREE_CHUNKS]}}
+                              "required_capabilities": [CAP_PRESERVED_OBJECT_IDS,
+                                                        CAP_OCTREE_CHUNKS]}}
     meta = RootMetadata.from_dict(attrs)
-    assert meta.required_capabilities == ["additive_levels", CAP_OCTREE_CHUNKS]
+    assert meta.required_capabilities == [CAP_PRESERVED_OBJECT_IDS, CAP_OCTREE_CHUNKS]
     assert meta.to_dict()["zarr_vectors"]["required_capabilities"] == [
-        "additive_levels",
+        CAP_PRESERVED_OBJECT_IDS,
         CAP_OCTREE_CHUNKS,
     ]
     meta.required_capabilities = []
@@ -1330,9 +1331,9 @@ def test_rewrites_of_the_root_keep_required_capabilities(tmp_path, rewrite):
         _small_graph(
             path, lambda n: np.arange(n) // 40, shard=None if rewrite == "shard_store" else 4
         )
-    _require(path, ["additive_levels"])
+    _require(path, [CAP_PRESERVED_OBJECT_IDS])
     to_octree(path, target=150)
-    want = ["additive_levels", CAP_OCTREE_CHUNKS]
+    want = [CAP_PRESERVED_OBJECT_IDS, CAP_OCTREE_CHUNKS]
     assert _required(path) == want
     if rewrite == "shard_store":
         sharding.shard_store(str(path), shard_shape=4)
@@ -1347,7 +1348,7 @@ def test_rewrites_of_the_root_keep_required_capabilities(tmp_path, rewrite):
     assert _required(path) == want
     assert read_root_metadata(open_store(path)).required_capabilities == want
     to_uniform(path)
-    assert _required(path) == ["additive_levels"]
+    assert _required(path) == [CAP_PRESERVED_OBJECT_IDS]
 
 
 @pytest.mark.slow
@@ -1357,7 +1358,7 @@ def test_validate_warns_on_a_missing_or_stale_octree_capability(tmp_path):
 
     path = tmp_path / "g.zv"
     _small_graph(path, lambda n: np.arange(n) // 40)
-    _require(path, ["additive_levels"])
+    _require(path, [CAP_PRESERVED_OBJECT_IDS])
     root_json = (path / "zarr.json").read_bytes()
     to_octree(path, target=150)
     result = validate(path, level=3)
@@ -1365,28 +1366,28 @@ def test_validate_warns_on_a_missing_or_stale_octree_capability(tmp_path):
     assert not refresh_capabilities(path)
 
     # Converted before the list was written: a warning saying how to fix it.
-    _require(path, ["additive_levels"])
+    _require(path, [CAP_PRESERVED_OBJECT_IDS])
     result = validate(path, level=3)
     assert result.ok, result.errors
     assert any("required_capabilities lacks 'octree_chunks'" in w and "refresh_capabilities" in w
                for w in result.warnings), result.warnings
     assert refresh_capabilities(path)
-    assert _required(path) == ["additive_levels", CAP_OCTREE_CHUNKS]
+    assert _required(path) == [CAP_PRESERVED_OBJECT_IDS, CAP_OCTREE_CHUNKS]
     assert not validate(path, level=3).warnings
 
     # Listed with no octree level left (a to_uniform killed before the root).
     to_uniform(path)
-    _require(path, ["additive_levels", CAP_OCTREE_CHUNKS])
+    _require(path, [CAP_PRESERVED_OBJECT_IDS, CAP_OCTREE_CHUNKS])
     result = validate(path, level=3)
     assert result.ok, result.errors
     assert any("lists 'octree_chunks' but no level" in w for w in result.warnings), result.warnings
     assert refresh_capabilities(path)
-    assert _required(path) == ["additive_levels"]
+    assert _required(path) == [CAP_PRESERVED_OBJECT_IDS]
     assert (path / "zarr.json").read_bytes() == root_json
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("value", [7, True, "additive_levels", {"a": 1}])
+@pytest.mark.parametrize("value", [7, True, CAP_PRESERVED_OBJECT_IDS, {"a": 1}])
 def test_a_required_capabilities_that_is_not_a_list_is_left_alone(tmp_path, value):
     """Malformed, so not ours to rewrite: the store still opens, reads and
     validates, and a conversion and back leaves the root as it was."""

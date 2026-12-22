@@ -28,8 +28,10 @@ that is set picks the backend:
 | URL scheme | Backend |
 |------------|---------|
 | none, `file` | local |
-| `s3`, `gs`, `gcs`, `az`, `azure`, `abfs`, `http`, `https` | obstore if installed, otherwise fsspec |
-| any other, such as `sftp` | local; set `backend="fsspec"` instead |
+| `s3`, `s3a`, `gs`, `gcs`, `az`, `adl`, `azure`, `abfs`, `abfss`, `http`, `https` | obstore if installed, otherwise fsspec |
+| `memory` | fsspec; the store lasts as long as the process |
+| any other fsspec protocol, such as `sftp` | fsspec |
+| anything else, such as `r2` or `wasbs` | `StoreError` |
 
 ## Pass credentials
 
@@ -58,6 +60,15 @@ Settings you leave out, such as credentials from the environment, are up to
 the backend library. A `Dataset` keeps the options it was opened with; to
 change them, open the URL again. The builder functions `open_store` and
 `create_store` take `backend=` and `storage_options=` instead.
+
+## What creating a store refuses
+
+`zv.create`, `create_store` and the `write_*` functions first look for any key
+under the target's prefix, on every backend. `zv.create` and `create_store`
+raise `StoreError` when there is one. `write_*` writes into an empty ZV store
+that is there and raises for anything else: a populated level, a store of an
+older format, or keys that are not a ZV store. `overwrite=True` deletes what
+is under the prefix first.
 
 ## Write a store to a bucket
 
@@ -163,23 +174,20 @@ os.environ["ZARR_VECTORS_CONCURRENCY"] = "64"
 ## Consolidate the metadata
 
 Opening a store reads one `zarr.json` per group and array. Consolidating
-copies them into the root `zarr.json`, so they are read in one request. Call
-Zarr on the store's group:
+copies them into the root `zarr.json`, so they are read in one request. Do it
+when writing is finished:
 
 ```python
-import warnings
+from zarr_vectors.building import consolidate
 
-import zarr
-import zarr_vectors as zv
-
-ds = zv.open("scan.zarrvectors", mode="r+")
-with warnings.catch_warnings():
-    warnings.simplefilter("ignore")      # not part of the Zarr v3 spec
-    zarr.consolidate_metadata(ds.store.zarr_group.store)
+consolidate("scan.zarrvectors")
 ```
 
-Other Zarr implementations may ignore consolidated metadata. Consolidate
-again after adding a level or an attribute array.
+A read-only open uses the copy. The next write through this package removes
+it, and handles opened for writing never read it, so consolidate again after
+writing. A handle that was already writing when another handle consolidated
+does not remove the copy. Other Zarr implementations may ignore consolidated
+metadata, and writing with them does not update or remove it.
 
 ## Write links from parallel workers
 

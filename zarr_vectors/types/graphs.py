@@ -77,6 +77,7 @@ from zarr_vectors.core.store import (
     _create_or_open_store,
     _ensure_root_metadata_for_write,
     _finalize_write,
+    clear_incomplete,
     create_resolution_level,
     get_resolution_level,
     open_store,
@@ -101,6 +102,12 @@ from zarr_vectors.types._cells import (
     vertex_rows,
 )
 from zarr_vectors.types._edge_values import edge_columns
+from zarr_vectors.types._validate import (
+    declared_bounds,
+    id_array,
+    index_array,
+    positions_array,
+)
 from zarr_vectors.types.meshes import _bbox_filter, read_object_links
 from zarr_vectors.typing import (
     BinShape,
@@ -137,6 +144,7 @@ def write_graph(
     chunk_by_attribute: str | None = None,
     out_of_bounds: str = DEFAULT_OOB_POLICY,
     compressor: Any = None,
+    overwrite: bool = False,
     shard_shape: int | tuple[int, ...] | None | Literal["inherit"] = "inherit",
     # Deprecated aliases (will be removed):
     is_tree: bool | None = None,
@@ -169,6 +177,8 @@ def write_graph(
         object_ids: ``(N,)`` array assigning nodes to objects.  If None,
             all nodes belong to object 0.
         dtype: Numpy dtype for positions.
+        overwrite: Delete whatever is at ``store_path`` first.  A level
+            that already holds geometry is otherwise an error.
 
     Returns:
         Summary dict.
@@ -220,13 +230,14 @@ def write_graph(
     edge_attributes = link_attributes
 
     np_dtype = np.dtype(dtype)
-    positions = np.asarray(positions, dtype=np_dtype)
-    edges = np.asarray(edges, dtype=np.int64)
+    positions = positions_array(positions, "positions", np_dtype)
     n_nodes, ndim = positions.shape
+    edges = index_array(edges, "edges", n_nodes, width=2, root_parent=is_tree)
     n_edges = len(edges)
-
-    if edges.ndim != 2 or edges.shape[1] != 2:
-        raise ArrayError(f"edges must be (M, 2), got shape {edges.shape}")
+    if object_ids is not None:
+        object_ids = id_array(object_ids, "object_ids", n_nodes)
+    if bounds is None and not n_nodes:
+        bounds = declared_bounds(store_path, backend)
 
     # When attribute-chunking, each node defaults to its own object so
     # the per-object uniformity check below is trivially satisfied and
@@ -290,6 +301,7 @@ def write_graph(
     root = _create_or_open_store(
         store_path,
         backend=backend,
+        overwrite=overwrite,
         bounds=bounds_list,
         chunk_shape=tuple(chunk_shape),
         ndim=ndim,
@@ -485,7 +497,7 @@ def write_graph(
         chunk_attribute_name=chunk_by_attribute,
         chunk_attribute_values=attr_bin_values,
     )
-    level_group = create_resolution_level(root, 0, level_meta)
+    level_group = create_resolution_level(root, 0, level_meta, incomplete="write_graph")
 
     # Records stay in edge order, which the partitioner preserves within
     # each cell — that is what lets the per-edge attribute rows below be
@@ -654,6 +666,7 @@ def write_graph(
     # index.  Verified against what is on disk, and stamped after
     # the chunk writes -- see stamp_fragments_tile.
     stamp_fragments_tile(level_group, ndim)
+    clear_incomplete(level_group)
     _finalize_write(root, "write_graph" if not is_tree else "write_skeleton")
     return {
         "node_count": n_nodes,

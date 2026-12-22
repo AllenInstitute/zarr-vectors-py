@@ -93,9 +93,9 @@ def test_refresh_shows_what_another_writer_added(tmp_path):
     write_points(path, np.full((10, 3), 5.0, dtype=np.float32), **kw)
     reader = zv.open(path)
     assert reader.read().vertex_count == 10
-    write_points(path, np.full((30, 3), 80.0, dtype=np.float32), **kw)
+    write_points(path, np.full((30, 3), 80.0, dtype=np.float32), overwrite=True, **kw)
     reader.refresh()
-    assert reader.read().vertex_count == zv.open(path).read().vertex_count
+    assert reader.read().vertex_count == 30
 
 
 def test_a_writable_handle_keeps_nothing(tmp_path):

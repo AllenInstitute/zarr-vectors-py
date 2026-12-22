@@ -59,6 +59,7 @@ from zarr_vectors.core.store import (
     _create_or_open_store,
     _ensure_root_metadata_for_write,
     _finalize_write,
+    clear_incomplete,
     create_resolution_level,
     get_resolution_level,
     open_store,
@@ -79,6 +80,10 @@ from zarr_vectors.types._cells import (
     attribute_layouts,
     require_vertices,
     vertex_rows,
+)
+from zarr_vectors.types._validate import (
+    check_finite,
+    declared_bounds,
 )
 from zarr_vectors.typing import (
     BinShape,
@@ -106,6 +111,7 @@ def write_lines(
     chunk_by_attribute: str | None = None,
     out_of_bounds: str = DEFAULT_OOB_POLICY,
     compressor: Any = None,
+    overwrite: bool = False,
     shard_shape: int | tuple[int, ...] | None | Literal["inherit"] = "inherit",
     # Deprecated aliases (will be removed):
     attributes: dict[str, npt.NDArray] | None = None,
@@ -125,6 +131,8 @@ def write_lines(
             ``{name: (N,) or (N, C)}``.  (Spec name; replaces
             ``line_attributes``.)
         dtype: Numpy dtype string for positions.
+        overwrite: Delete whatever is at ``store_path`` first.  A level
+            that already holds geometry is otherwise an error.
 
     Returns:
         Summary dict with ``line_count``, ``chunk_count``,
@@ -168,6 +176,9 @@ def write_lines(
         )
 
     n_lines, _, ndim = endpoints.shape
+    check_finite(endpoints, "endpoints")
+    if bounds is None and not n_lines:
+        bounds = declared_bounds(store_path, backend)
 
     # Per-line attribute chunking: each line goes into one bin.  The
     # attribute name must appear in ``line_attributes`` (per-line) — or
@@ -249,6 +260,7 @@ def write_lines(
     root = _create_or_open_store(
         store_path,
         backend=backend,
+        overwrite=overwrite,
         bounds=bounds_list,
         chunk_shape=tuple(chunk_shape),
         ndim=ndim,
@@ -363,7 +375,7 @@ def write_lines(
         chunk_attribute_name=chunk_by_attribute,
         chunk_attribute_values=attr_bin_values,
     )
-    level_group = create_resolution_level(root, 0, level_meta)
+    level_group = create_resolution_level(root, 0, level_meta, incomplete="write_lines")
 
     idx_ndim = ndim + 1 if line_attr_bins is not None else ndim
     # Collapse all per-array zarr.json PUTs + per-chunk byte writes into
@@ -414,7 +426,10 @@ def write_lines(
                     dtype=arr.dtype,
                 )
 
-        write_object_index(level_group, object_manifests, sid_ndim=idx_ndim)
+        # total_objects so that a write of no lines still records the index.
+        write_object_index(
+            level_group, object_manifests, sid_ndim=idx_ndim, total_objects=n_lines,
+        )
 
         if cross_links:
             write_links(
@@ -446,6 +461,7 @@ def write_lines(
     # index.  Verified against what is on disk, and stamped after
     # the chunk writes -- see stamp_fragments_tile.
     stamp_fragments_tile(level_group, ndim)
+    clear_incomplete(level_group)
     _finalize_write(root, "write_lines")
     return {
         "line_count": n_lines,

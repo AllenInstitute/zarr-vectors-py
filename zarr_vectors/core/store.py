@@ -51,6 +51,7 @@ from zarr_vectors.constants import (
     VALID_OOB_POLICIES,
     VERTICES,
 )
+from zarr_vectors.core._consolidated import drop_before_next_write, open_write_group
 from zarr_vectors.core.group import Group, check_octree_sharding
 from zarr_vectors.core.metadata import (
     LevelMetadata,
@@ -63,7 +64,7 @@ from zarr_vectors.core.metadata import (
     normalise_shard_shape,
     serialise_parametric_types,
 )
-from zarr_vectors.exceptions import MetadataError, StoreError
+from zarr_vectors.exceptions import ArrayError, MetadataError, StoreError
 
 # ===================================================================
 # Path / URL → Zarr store
@@ -131,7 +132,10 @@ def _make_obstore_zarr_store(
             "obstore is not installed. Install: pip install zarr-vectors[obstore]"
         ) from e
 
-    obs = obstore.store.from_url(str(url), **(storage_options or {}))
+    url = str(url)
+    if url.lower().startswith("gcs://"):  # obstore spells it gs://
+        url = "gs://" + url[len("gcs://"):]
+    obs = obstore.store.from_url(url, **(storage_options or {}))
     return ObjectStore(obs, read_only=(mode == "r")), None
 
 
@@ -153,6 +157,9 @@ def _make_fsspec_zarr_store(
         raise StoreError(
             f"backend='fsspec' requires zarr>=3 (have {zarr.__version__})"
         ) from e
+    if _detect_scheme(url) in ("", "file"):
+        # fsspec does not create parent directories unless asked to.
+        storage_options = {"auto_mkdir": True, **(storage_options or {})}
     return (
         FsspecStore.from_url(
             str(url),
@@ -275,6 +282,14 @@ def _make_zarr_store_with_session(
         # argument with no parameter to land in was collected by
         # ``**backend_kwargs``, carried this far, and discarded.
         _reject_unused_backend_kwargs(backend_kwargs, backend="local")
+        from zarr_vectors.core.backends import detect_scheme
+
+        scheme = detect_scheme(str(path))
+        if scheme not in ("", "file"):
+            raise StoreError(
+                f"the local backend cannot open {path!r}: it has the scheme "
+                f"{scheme!r}, not a filesystem path"
+            )
         return LocalStore(_resolve_local_path(path)), None
     if name == "obstore":
         return _make_obstore_zarr_store(str(path), mode=mode, storage_options=opts)
@@ -301,6 +316,77 @@ def _make_zarr_store(
         path, backend=backend, storage_options=storage_options, **backend_kwargs,
     )
     return store
+
+
+# ===================================================================
+# Emptiness probes: nothing is created over keys that are already there
+# ===================================================================
+
+
+def _prefix_is_empty(store: Any) -> bool:
+    """Whether ``store`` holds no key under its prefix.
+
+    A store that cannot list is asked for the two root metadata keys.
+    """
+    from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
+
+    async def probe() -> bool:
+        if store.supports_listing:
+            async for _key in store.list_prefix(""):
+                return False
+            return True
+        prototype = default_buffer_prototype()
+        for key in ("zarr.json", ".zgroup"):
+            if await store.get(key, prototype) is not None:
+                return False
+        return True
+
+    return sync(probe())
+
+
+def _local_target(path: Any, backend: str | None) -> Path | None:
+    """The directory ``path`` names on the local filesystem, else ``None``."""
+    from zarr.abc.store import Store as _ZStore
+
+    if (
+        backend == "icechunk"
+        or isinstance(path, _ZStore)
+        or not isinstance(path, (str, Path))
+        or _detect_scheme(path) not in {"", "file"}
+    ):
+        return None
+    return _resolve_local_path(path)
+
+
+def _target_is_empty(
+    path: StoreLike,
+    *,
+    backend: str | None = None,
+    storage_options: dict[str, Any] | None = None,
+    **backend_kwargs: Any,
+) -> bool:
+    """Whether there is nothing at ``path``, so a store may be created there.
+
+    Errors reaching the target propagate: an unreadable location is not
+    an empty one.
+    """
+    local_root = _local_target(path, backend)
+    if local_root is not None:
+        if not local_root.exists():
+            return True
+        if not local_root.is_dir():
+            raise StoreError(f"{local_root} exists and is not a directory")
+        return not any(local_root.iterdir())
+    try:
+        store, _session = _make_zarr_store_with_session(
+            path, mode="r", backend=backend,
+            storage_options=storage_options, **backend_kwargs,
+        )
+    except StoreError:
+        if backend != "icechunk":
+            raise
+        return True  # no repository there yet
+    return _prefix_is_empty(store)
 
 
 # ===================================================================
@@ -332,7 +418,7 @@ class FsGroup(Group):
         store = LocalStore(root)
         # Use mode="a" so the store is read-write but does not clobber
         # any existing root group.
-        zg = zarr.open_group(store, mode="a", zarr_format=3)
+        zg = open_write_group(store, mode="a", zarr_format=3)
         super().__init__(zg)
 
 
@@ -370,6 +456,7 @@ def create_store(
     unit: str | None = None,
     backend: str | None = None,
     storage_options: dict[str, Any] | None = None,
+    overwrite: bool = False,
     **backend_kwargs: Any,
 ) -> Group:
     """Create a new ZV store.
@@ -509,12 +596,16 @@ def create_store(
             discarding them, so a misspelled parameter fails here instead
             of being silently ignored.  Structured ``storage_options=``
             is always accepted.
+        overwrite: Delete whatever is under ``path`` (the directory, or
+            the store's own key prefix) before creating.  Without it,
+            anything already there -- a store or unrelated keys -- is an
+            error.
 
     Returns:
         The root :class:`Group`.
 
     Raises:
-        StoreError: If a store already exists at ``path``.
+        StoreError: If something already exists at ``path``.
         MetadataError: If kwargs are inconsistent (mismatched ndim).
     """
     resolved_ndim = _resolve_ndim(
@@ -568,27 +659,39 @@ def create_store(
             chunk_shape, base_bin_shape, name="base_bin_shape",
         )
 
-    from zarr.abc.store import Store as _ZStore
-    local_root: Path | None = None
-    if (
-        backend != "icechunk"
-        and not isinstance(path, _ZStore)
-        and isinstance(path, (str, Path))
-    ):
-        scheme = _detect_scheme(path)
-        if scheme in {"", "file"}:
-            local_root = _resolve_local_path(path)
-            if local_root.exists() and local_root.is_dir() and any(local_root.iterdir()):
-                raise StoreError(f"Store already exists at {local_root}")
-            local_root.mkdir(parents=True, exist_ok=True)
+    local_root = _local_target(path, backend)
+    if local_root is not None:
+        if not overwrite and not _target_is_empty(local_root):
+            raise StoreError(f"Store already exists at {local_root}")
+        local_root.mkdir(parents=True, exist_ok=True)
 
-    store, session = _make_zarr_store_with_session(
-        path, mode="w", backend=backend,
-        storage_options=storage_options, **backend_kwargs,
-    )
+    try:
+        store, session = _make_zarr_store_with_session(
+            path, mode="w", backend=backend,
+            storage_options=storage_options, **backend_kwargs,
+        )
+    except StoreError:
+        if backend != "icechunk":
+            raise
+        # The repository exists; whether it holds anything is checked below.
+        store, session = _make_zarr_store_with_session(
+            path, mode="r+", backend=backend,
+            storage_options=storage_options, **backend_kwargs,
+        )
     if session is not None:
         store._zv_icechunk_session = session
-    zg = zarr.open_group(store, mode="w")
+    if overwrite:
+        from zarr_vectors.core._zarr_compat import sync
+
+        sync(store.delete_dir(""))
+        if local_root is not None:
+            local_root.mkdir(parents=True, exist_ok=True)
+    elif not _prefix_is_empty(store):
+        raise StoreError(
+            f"something already exists at {path}; pass overwrite=True to "
+            f"delete it, or open the store with open_store()"
+        )
+    zg = zarr.open_group(store, mode="a", zarr_format=3)
     root = FsGroup.__new__(FsGroup) if isinstance(store, LocalStore) else Group.__new__(Group)
     root._zarr = zg
 
@@ -936,6 +1039,11 @@ def _apply_out_of_bounds_policy(
         )
     bmin = np.asarray(cur_bounds[0], dtype=positions.dtype)
     bmax = np.asarray(cur_bounds[1], dtype=positions.dtype)
+    if positions.shape[1] != len(bmin):
+        raise ArrayError(
+            f"positions must have shape (N, {len(bmin)}) for this store, "
+            f"got {positions.shape}"
+        )
     # Fast path: per-column extremes inside the bounds (a NaN fails this
     # test and takes the exact path below).
     ndim = positions.shape[1]
@@ -1088,15 +1196,17 @@ def _create_or_open_store(
     shard_shape: int | Sequence[int] | None = None,
     manifest_layout: str | None = None,
     level: int = 0,
+    overwrite: bool = False,
     **backend_kwargs: Any,
 ) -> Group:
-    """Warm the store with :func:`create_store` if no store exists at
+    """Warm the store with :func:`create_store` if nothing exists at
     ``path``, else open it read-write.  Writers route through this so
     callers can either ``create_store(path)`` first and then write, or
     write directly against a fresh path.
 
     ``level`` is the level the caller is about to write (every type
-    writer writes level 0).  When it has octree chunks
+    writer writes level 0).  A level that already holds geometry is
+    refused (:func:`refuse_populated`).  When it has octree chunks
     (:mod:`zarr_vectors.octree_chunks`) the store is refused here, before
     the writer stamps anything on the root or the level.  See
     :func:`_create_or_open` for the rest.
@@ -1104,12 +1214,41 @@ def _create_or_open_store(
     root = _create_or_open(
         path, backend=backend, bounds=bounds, chunk_shape=chunk_shape, axes=axes,
         geometry_types=geometry_types, ndim=ndim, shard_shape=shard_shape,
-        manifest_layout=manifest_layout, **backend_kwargs,
+        manifest_layout=manifest_layout, overwrite=overwrite, **backend_kwargs,
     )
     from zarr_vectors.octree_chunks.guard import refuse_octree_levels
 
     refuse_octree_levels(root, [level], f"writing level {level}")
+    name = f"{RESOLUTION_PREFIX}{level}"
+    if name in root:
+        if incomplete_marker(root[name]) is not None:
+            # An interrupted write: discard what it left and start again.
+            root.delete_subtree(name)
+        else:
+            refuse_populated(root[name], str(root.url), level)
     return root
+
+
+def refuse_populated(level_group: Group, url: str, level: int) -> None:
+    """Raise if ``level_group`` holds geometry: a write cannot append.
+
+    Writing again would replace some cells and leave the others, so the
+    level would read as a mix of both.
+    """
+    block = level_group.attrs.get("zarr_vectors")
+    count = int((block or {}).get("vertex_count") or 0)
+    if count <= 0 and not (
+        level_group.array_exists(VERTICES) and level_group.list_chunks(VERTICES)
+    ):
+        return
+    held = f"{count} vertices" if count > 0 else "vertex data"
+    raise StoreError(
+        f"{url} already holds {held} at level {level}. A store's geometry is "
+        f"written once; it cannot append, and writing again would partly "
+        f"overwrite what is there. Concatenate the batches and write them in "
+        f"one call, write each batch to its own store, or pass overwrite=True "
+        f"to replace the store."
+    )
 
 
 def _create_or_open(
@@ -1123,6 +1262,7 @@ def _create_or_open(
     ndim: int | None = None,
     shard_shape: int | Sequence[int] | None = None,
     manifest_layout: str | None = None,
+    overwrite: bool = False,
     **backend_kwargs: Any,
 ) -> Group:
     """Body of :func:`_create_or_open_store`, without the level check.
@@ -1148,6 +1288,10 @@ def _create_or_open(
     """
     # Pass-through for an already-opened Group handle.
     if isinstance(path, Group):
+        if overwrite:
+            raise StoreError(
+                "overwrite=True needs a path, URL or Store, not an open Group"
+            )
         return path
 
     creator_kwargs: dict[str, Any] = {}
@@ -1166,49 +1310,15 @@ def _create_or_open(
     if manifest_layout is not None:
         creator_kwargs["manifest_layout"] = manifest_layout
 
-    if backend == "icechunk":
-        try:
-            return create_store(
-                path, backend=backend, **creator_kwargs, **backend_kwargs,
-            )
-        except StoreError:
-            return open_store(path, mode="r+", backend=backend, **backend_kwargs)
-    from zarr.abc.store import Store as _ZStore
-    if isinstance(path, _ZStore):
-        # Pre-built stores can't be cheaply probed for emptiness; try to
-        # open first, fall back to create.  Mirrors the icechunk pattern.
-        try:
-            return open_store(path, mode="r+", backend=backend, **backend_kwargs)
-        except StoreError:
-            return create_store(
-                path, backend=backend, **creator_kwargs, **backend_kwargs,
-            )
-    if isinstance(path, (str, Path)):
-        scheme = _detect_scheme(path)
-        if scheme in {"", "file"}:
-            local_root = _resolve_local_path(path)
-            if local_root.exists() and local_root.is_dir() and any(local_root.iterdir()):
-                return open_store(path, mode="r+", backend=backend, **backend_kwargs)
-        else:
-            # Non-local URL (gs://, s3://, http(s)://, ...): we cannot
-            # cheaply probe for existence, so try ``open_store`` first
-            # and fall back to ``create_store`` on StoreError.  Mirrors
-            # the icechunk / pre-built-Store paths above.  Without this,
-            # ``write_points`` (and other type writers) against an
-            # existing remote store would silently re-run
-            # ``create_store(mode="w")`` and clobber the root's
-            # ``axes`` — the writer does not
-            # forward the user's ``axes=`` kwarg, so axis units written
-            # at create time would be replaced by unit-less defaults.
-            try:
-                return open_store(
-                    path, mode="r+", backend=backend, **backend_kwargs,
-                )
-            except StoreError:
-                pass
-    return create_store(
-        path, backend=backend, **creator_kwargs, **backend_kwargs,
-    )
+    # Created only when the location holds nothing. Anything else is
+    # opened, and an older format, a foreign group or a damaged root
+    # raises what opening it raises.
+    if overwrite or _target_is_empty(path, backend=backend, **backend_kwargs):
+        return create_store(
+            path, backend=backend, overwrite=overwrite,
+            **creator_kwargs, **backend_kwargs,
+        )
+    return open_store(path, mode="r+", backend=backend, **backend_kwargs)
 
 
 def _finalize_write(root: Group, message: str) -> str | None:
@@ -1349,8 +1459,9 @@ def _open_store(
     try:
         # zarr-vectors stores are Zarr v3 only; without the format zarr
         # also asks for .zgroup and .zattrs, two failed round trips.
-        zg = zarr.open_group(store, mode=zarr_open_mode, zarr_format=3)
-    except zarr.errors.GroupNotFoundError as e:
+        opener = zarr.open_group if mode == "r" else open_write_group
+        zg = opener(store, mode=zarr_open_mode, zarr_format=3)
+    except (zarr.errors.GroupNotFoundError, zarr.errors.ContainsArrayError) as e:
         raise StoreError(f"Not a valid ZV store at {path}: {e}") from None
     root = FsGroup.__new__(FsGroup) if isinstance(store, LocalStore) else Group.__new__(Group)
     root._zarr = zg
@@ -1377,6 +1488,27 @@ def _open_store(
 # ===================================================================
 # Transactional helpers (icechunk)
 # ===================================================================
+
+
+def consolidate(store: StoreLike | Group, *, backend: str | None = None) -> None:
+    """Copy every node's metadata into the root ``zarr.json``.
+
+    A read-only open then needs one request for the metadata of the whole
+    store.  Do this when writing is finished: the next write through this
+    package removes the copy.
+
+    Args:
+        store: Path, URL, Store, or a Group opened for writing.
+        backend: Force a particular backend.
+    """
+    import warnings
+
+    root = open_store(store, mode="r+", backend=backend)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # "not part of the Zarr v3 spec"
+        zarr.consolidate_metadata(root.zarr_group.store)
+    drop_before_next_write(root.zarr_group.store)
+    commit(root, "consolidate metadata")
 
 
 def session_for(group: Group) -> Any | None:
@@ -1481,7 +1613,7 @@ def switch_branch(group: Group, name: str) -> None:
     # zarr.Group so future writes go through the new session's store.
     store = new_session.store
     store._zv_icechunk_session = new_session  # type: ignore[attr-defined]
-    new_zg = zarr.open_group(store, mode="r+")
+    new_zg = open_write_group(store)
     group._zarr = new_zg
 
 
@@ -1544,7 +1676,7 @@ def rebind(
             f"{old_url!r}, new backend is at {new_url!r}. Use "
             f"open_store to point at a different location."
         )
-    zg = zarr.open_group(new_store, mode="r+")
+    zg = open_write_group(new_store)
     group._zarr = zg
     return group
 
@@ -1559,14 +1691,63 @@ def _canonical(url: str) -> str:
 # ===================================================================
 
 
+# ===================================================================
+# Incomplete levels
+# ===================================================================
+
+#: Key of a level's ``zarr_vectors`` object naming the write in progress.
+_INCOMPLETE_KEY = "incomplete"
+
+
+def incomplete_marker(level_group: Group) -> str | None:
+    """What was writing ``level_group`` and never finished, or ``None``."""
+    block = level_group.attrs.get("zarr_vectors")
+    marker = block.get(_INCOMPLETE_KEY) if isinstance(block, dict) else None
+    return None if marker is None else str(marker)
+
+
+def mark_incomplete(level_group: Group, what: str) -> None:
+    """Record that ``what`` is writing this level.
+
+    Set before the first cell and cleared with :func:`clear_incomplete`
+    after the last, so an interrupted write is refused by readers rather
+    than read as a finished level.
+    """
+    block = dict(level_group.attrs.get("zarr_vectors") or {})
+    block[_INCOMPLETE_KEY] = str(what)
+    level_group.attrs.update({"zarr_vectors": block})
+
+
+def clear_incomplete(level_group: Group) -> None:
+    """Declare the level's write finished."""
+    block = dict(level_group.attrs.get("zarr_vectors") or {})
+    if block.pop(_INCOMPLETE_KEY, None) is not None:
+        level_group.attrs.update({"zarr_vectors": block})
+
+
+def check_complete(level_group: Group) -> None:
+    """Raise :class:`StoreError` if the level carries an incomplete marker."""
+    marker = incomplete_marker(level_group)
+    if marker is not None:
+        raise StoreError(
+            f"the level at {level_group.url} (group "
+            f"{level_group.zarr_group.path!r}) is incomplete: {marker} did not "
+            f"finish writing it. Write it again, or delete the level."
+        )
+
+
 def create_resolution_level(
     root: Group,
     level: int,
     level_metadata: LevelMetadata,
     *,
     strict: bool = True,
+    incomplete: str | None = None,
 ) -> Group:
     """Create a new resolution level group within the store.
+
+    ``incomplete`` names the writer filling the level; it is recorded in
+    the same metadata write, see :func:`mark_incomplete`.
 
     The level is listed in the root's ``multiscales`` layout via
     :func:`zarr_vectors.core.multiscale.upsert_level_transform`.  Every
@@ -1601,6 +1782,8 @@ def create_resolution_level(
     payload = level_metadata.to_dict()
     payload["zarr_vectors"].pop("bin_shape", None)
     payload["zarr_vectors"].pop("bin_ratio", None)
+    if incomplete is not None:
+        payload["zarr_vectors"][_INCOMPLETE_KEY] = str(incomplete)
 
     from zarr_vectors.core.multiscale import (
         read_level_transform,
@@ -1826,12 +2009,17 @@ SWAPPING_KEY = "swapping"
 (:mod:`zarr_vectors.sharding.swap`)."""
 
 
-def get_resolution_level(root: Group, level: int) -> Group:
+def get_resolution_level(
+    root: Group, level: int, *, allow_incomplete: bool = False,
+) -> Group:
     """Get an existing resolution level group.
 
+    ``allow_incomplete`` returns a level whose write never finished, for
+    the code that writes, repairs or reports on it.
+
     Raises:
-        StoreError: If the level does not exist, or a rewrite of its arrays
-            was interrupted part way through switching them.
+        StoreError: If the level does not exist, is incomplete, or a rewrite
+            of its arrays was interrupted part way through switching them.
     """
     group_name = f"{RESOLUTION_PREFIX}{level}"
     try:
@@ -1846,6 +2034,8 @@ def get_resolution_level(root: Group, level: int) -> Group:
             f"if the store was being migrated, building.migrate_0_11 again to "
             f"finish it"
         )
+    if not allow_incomplete:
+        check_complete(group)
     return group
 
 

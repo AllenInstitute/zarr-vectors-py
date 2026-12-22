@@ -142,7 +142,7 @@ are measured, see
 ### Parametric objects
 
 `write_parametric_objects` adds an unchunked `parametric/` group at the
-store root:
+store root, and appends to it when it is already there:
 
 ```text
 param.zarrvectors/

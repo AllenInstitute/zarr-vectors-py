@@ -21,6 +21,7 @@ from typing import Any, TypedDict
 
 import numpy as np
 
+from zarr_vectors import constants
 from zarr_vectors.constants import (
     CROSS_CHUNK_EXPLICIT,
     DEFAULT_CROSS_LEVEL_DEPTH,
@@ -353,6 +354,13 @@ def requires_object_index(convention: str, num_chunks: int) -> bool:
 # RootMetadata
 # ===================================================================
 
+#: Every ``CAP_*`` token this build implements.
+_KNOWN_CAPABILITIES = frozenset(
+    value for name, value in vars(constants).items()
+    if name.startswith("CAP_") and isinstance(value, str)
+)
+
+
 def _capability_list(value: Any) -> list[str]:
     """The string entries of a list value; ``[]`` for anything else."""
     if not isinstance(value, (list, tuple)):
@@ -392,6 +400,14 @@ def check_root_layout(zv: Any) -> None:
         raise UnsupportedFormatVersionError(
             f"store zv_version is {version}, newer than this package's "
             f"{FORMAT_VERSION}; upgrade zarr-vectors to read it"
+        )
+    # A required capability changes what the arrays mean, so one this build
+    # does not implement makes the store unreadable and unwritable here.
+    unknown = sorted(set(_capability_list(zv.get("required_capabilities"))) - _KNOWN_CAPABILITIES)
+    if unknown:
+        raise UnsupportedFormatVersionError(
+            f"store requires capabilities this version of zarr-vectors does not "
+            f"implement: {', '.join(map(repr, unknown))}; upgrade zarr-vectors"
         )
 
 

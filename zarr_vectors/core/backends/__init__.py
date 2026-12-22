@@ -13,10 +13,14 @@ Selection order (``icechunk`` is always explicit, never auto-detected):
 2. ``ZARR_VECTORS_BACKEND`` environment variable.
 3. URL-scheme auto-detect:
    - no scheme or ``file://`` → ``local``
-   - cloud schemes (``s3``, ``gs``, ``gcs``, ``az``, ``azure``, ``abfs``,
-     ``http``, ``https``) → ``obstore`` if installed, else ``fsspec``,
-     else a :class:`~zarr_vectors.exceptions.StoreError` with an install
-     hint.
+   - cloud schemes (``s3``, ``s3a``, ``gs``, ``gcs``, ``az``, ``adl``,
+     ``azure``, ``abfs``, ``abfss``, ``http``, ``https``) → ``obstore`` if
+     installed, else ``fsspec``, else a
+     :class:`~zarr_vectors.exceptions.StoreError` with an install hint
+   - ``memory`` → ``fsspec`` (its in-memory filesystem lasts as long as
+     the process)
+   - any other protocol fsspec knows, such as ``sftp`` → ``fsspec``
+   - anything else raises; it is never read as a local path.
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from zarr_vectors.exceptions import StoreError
 
 SCHEMES_LOCAL = frozenset({"", "file"})
 SCHEMES_OBJECT_STORE = frozenset(
-    {"s3", "gs", "gcs", "az", "azure", "abfs", "http", "https"}
+    {"s3", "s3a", "gs", "gcs", "az", "adl", "azure", "abfs", "abfss", "http", "https"}
 )
 
 _ENV_VAR = "ZARR_VECTORS_BACKEND"
@@ -46,7 +50,9 @@ def detect_scheme(url: str | Path) -> str:
     """Return the URL scheme of ``url``, lowercased; empty string if none.
 
     A bare Windows drive letter (``C:\\foo``) is treated as local
-    (returns ``""``), not as the scheme ``c``.
+    (returns ``""``), not as the scheme ``c``.  So is a path with a colon
+    in its first segment, unless it is written ``scheme://`` or names a
+    scheme this module knows.
     """
     if isinstance(url, Path):
         return ""
@@ -57,6 +63,9 @@ def detect_scheme(url: str | Path) -> str:
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     if len(scheme) <= 1:
+        return ""
+    known = SCHEMES_OBJECT_STORE | SCHEMES_LOCAL | {"memory"}
+    if "://" not in url and scheme not in known:
         return ""
     return scheme
 
@@ -79,8 +88,8 @@ def resolve_backend_name(
         One of ``"local"``, ``"obstore"``, ``"fsspec"``.
 
     Raises:
-        StoreError: If a cloud scheme is given but no compatible backend
-            is installed.
+        StoreError: If the scheme is not supported, or no backend that
+            serves it is installed.
     """
     if explicit:
         return explicit.lower()
@@ -101,9 +110,22 @@ def resolve_backend_name(
             f"backend, but neither 'obstore' nor 'fsspec' is installed. "
             f"Install with: pip install zarr-vectors[obstore]"
         )
-    # Unknown scheme — let local handle it; if it's broken, the backend
-    # constructor will raise something more specific.
-    return "local"
+    if _have("fsspec") and scheme in _fsspec_protocols():
+        return "fsspec"
+    supported = ", ".join(sorted(SCHEMES_OBJECT_STORE | {"file", "memory"}))
+    raise StoreError(
+        f"URL {url!r} has unsupported scheme {scheme!r}. Supported: a local "
+        f"path, {supported}, and any protocol of an installed fsspec "
+        f"(memory needs fsspec)."
+    )
+
+
+def _fsspec_protocols() -> frozenset[str]:
+    try:
+        import fsspec
+    except ImportError:
+        return frozenset()
+    return frozenset(fsspec.available_protocols())
 
 
 def _have(module: str) -> bool:

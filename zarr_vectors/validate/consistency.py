@@ -34,6 +34,7 @@ from zarr_vectors.core.store import (
     open_store,
     read_root_metadata,
 )
+from zarr_vectors.encoding.draco import draco_backend_available, draco_decode_cell
 from zarr_vectors.typing import ChunkCoords
 from zarr_vectors.validate.metadata import level_fields
 from zarr_vectors.validate.structure import ValidationResult
@@ -376,6 +377,15 @@ def _check_chunks(
     except Exception:
         encoding = ENCODING_RAW
     draco = encoding == ENCODING_DRACO
+    draco_readable = draco and draco_backend_available()
+    order_kept = draco and lg.read_array_meta(VERTICES).get("vertex_order") == "preserved"
+    if draco and not order_kept:
+        report.warning(
+            "draco-order",
+            f"{prefix}: Draco cells were written without vertex order preserved "
+            f"(zarr-vectors 0.10 or earlier); links and attributes may refer to "
+            f"the wrong vertices",
+        )
     eps = float(np.finfo(dtype).eps) if dtype.kind == "f" else 0.0
     size = np.asarray(chunk_shape, dtype=np.float64)
 
@@ -397,9 +407,18 @@ def _check_chunks(
                     fi = read_vertex_fragment_index(lg, ck)
                     n = fi.vertex_extent
                     if draco:
+                        # Quantised, so not held to the chunk's box.
                         positions = None
-                        _decode_draco_positions(raw)
                         stored = n
+                        if draco_readable and len(raw):
+                            decoded, faces = draco_decode_cell(bytes(raw))
+                            if order_kept:
+                                stored = len(decoded)
+                            if faces.size and faces.max() >= len(decoded):
+                                report.error(
+                                    "faces",
+                                    f"{prefix}: chunk {ck} has a face past its vertices",
+                                )
                     else:
                         if len(raw) % (dtype.itemsize * ndim):
                             raise ValueError(
@@ -597,22 +616,6 @@ def _check_bins(
                 f"{prefix}: chunk {ck} fragment[{vi}] has {n_out} points "
                 f"outside bin {bin_coords} bounds",
             )
-
-
-def _decode_draco_positions(raw: bytes) -> None:
-    """Raise when a Draco vertex cell does not decode."""
-    from zarr_vectors.encoding.draco import (
-        draco_backend_available,
-        draco_decode_mesh,
-        draco_decode_point_cloud,
-    )
-
-    if not draco_backend_available():
-        return
-    try:
-        draco_decode_mesh(raw)
-    except Exception:
-        draco_decode_point_cloud(raw)
 
 
 def _vertex_attribute_layouts(

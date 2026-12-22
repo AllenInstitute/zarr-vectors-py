@@ -26,6 +26,7 @@ from zarr_vectors.core.store import (
     open_store,
     read_root_metadata,
 )
+from zarr_vectors.types.meshes import read_draco_chunk
 from zarr_vectors.validate.metadata import level_fields
 from zarr_vectors.validate.structure import ValidationResult
 
@@ -187,7 +188,10 @@ def validate_multiresolution(store_path: str | Path | Group) -> ValidationResult
                 vc = 0
                 for ck in list_chunk_keys(lg):
                     try:
-                        gs = read_chunk_vertices(lg, ck, ndim=ndim)
+                        if lg.read_array_meta("vertices").get("encoding") == "draco":
+                            gs = [read_draco_chunk(lg, ck)[0]]
+                        else:
+                            gs = read_chunk_vertices(lg, ck, ndim=ndim)
                         vc += sum(len(g) for g in gs)
                     except Exception:
                         pass

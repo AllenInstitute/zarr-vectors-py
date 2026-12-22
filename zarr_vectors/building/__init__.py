@@ -230,6 +230,7 @@ from zarr_vectors.core.sources import (
 )
 from zarr_vectors.core.store import (
     commit,
+    consolidate,
     create_resolution_level,
     create_store,
     get_resolution_level,
@@ -608,7 +609,9 @@ def store_layout(root_or_level: Group, *, level: int = 0) -> StoreLayout:
     else:
         level_group = group
         root = type(group)._from_zarr(
-            zarr.open_group(group._zarr.store, path="/", mode="r"),
+            zarr.open_group(
+                group._zarr.store, path="/", mode="r", use_consolidated=False,
+            ),
         )
     meta = read_root_metadata(root)
     shard = meta.shard_shape
@@ -1384,6 +1387,7 @@ __all__ = [
     "chunk_scale_from_root",
     "chunks_intersecting_bbox",
     "commit",
+    "consolidate",
     "cell_objects",
     "sync_store",
     "commit_object_index",

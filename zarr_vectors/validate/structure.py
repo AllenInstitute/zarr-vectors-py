@@ -82,6 +82,7 @@ def validate_structure(store_path: str | Path | Group) -> ValidationResult:
     result = ValidationResult(level=1)
 
     from zarr_vectors.core.store import (
+        incomplete_marker,
         list_resolution_levels,
         open_store,
     )
@@ -142,6 +143,12 @@ def validate_structure(store_path: str | Path | Group) -> ValidationResult:
         for path, err in broken:
             result.add_error(f"{ln}/{path} metadata cannot be read: {err}")
         if broken:
+            continue
+        unfinished = incomplete_marker(level)
+        if unfinished is not None:
+            result.add_error(
+                f"{ln}/ is incomplete: {unfinished} did not finish writing it"
+            )
             continue
         try:
             _check_level(root, lv, level, result)

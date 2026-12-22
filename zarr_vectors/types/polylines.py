@@ -74,6 +74,7 @@ from zarr_vectors.core.store import (
     _create_or_open_store,
     _ensure_root_metadata_for_write,
     _finalize_write,
+    clear_incomplete,
     create_resolution_level,
     get_resolution_level,
     open_store,
@@ -97,6 +98,11 @@ from zarr_vectors.types._cells import (
     columns,
     require_vertices,
     vertex_rows,
+)
+from zarr_vectors.types._validate import (
+    check_finite,
+    check_groups,
+    declared_bounds,
 )
 from zarr_vectors.typing import (
     BinShape,
@@ -246,6 +252,7 @@ def write_polylines(
     chunk_by_attribute: str | None = None,
     out_of_bounds: str = DEFAULT_OOB_POLICY,
     compressor: Any = None,
+    overwrite: bool = False,
     shard_shape: int | tuple[int, ...] | None | Literal["inherit"] = "inherit",
     manifest_layout: str | None = None,
 ) -> dict[str, Any]:
@@ -272,6 +279,8 @@ def write_polylines(
         manifest_layout: ``"dense"`` for a fixed-width object index
             (see :func:`~zarr_vectors.core.store.create_store`); only
             used when this call creates the store.
+        overwrite: Delete whatever is at ``store_path`` first.  A level
+            that already holds geometry is otherwise an error.
 
     Returns:
         Summary dict.
@@ -279,14 +288,26 @@ def write_polylines(
     np_dtype = np.dtype(dtype)
     n_polylines = len(polylines)
 
-    if n_polylines == 0:
-        raise ArrayError("Cannot write empty polyline list")
+    polylines = [np.asarray(p) for p in polylines]
+    total = sum(len(p) for p in polylines if p.ndim)
+    if bounds is None and not total:
+        bounds = declared_bounds(store_path, backend)
+    check_groups(groups, np.arange(n_polylines))
 
-    # Determine dimensionality from first polyline
-    ndim = polylines[0].shape[1]
+    # Dimensionality from the first polyline, or from the declared bounds.
+    if polylines:
+        ndim = polylines[0].shape[1] if polylines[0].ndim == 2 else 0
+    else:
+        ndim = len(bounds[0])
+    for i, polyline in enumerate(polylines):
+        if polyline.ndim != 2 or polyline.shape[1] != ndim or not ndim:
+            raise ArrayError(
+                f"polylines[{i}] must have shape (N, {ndim or 'D'}), got {polyline.shape}"
+            )
 
     # Compute global bounds from all vertices unless caller pinned them.
-    all_pts = np.concatenate(polylines, axis=0)
+    all_pts = np.concatenate(polylines) if polylines else np.zeros((0, ndim), np_dtype)
+    check_finite(all_pts, "polylines (concatenated)")
     if bounds is None:
         inferred = compute_bounds(all_pts)
         bounds_list = (inferred[0].tolist(), inferred[1].tolist())
@@ -313,6 +334,7 @@ def write_polylines(
     root = _create_or_open_store(
         store_path,
         backend=backend,
+        overwrite=overwrite,
         bounds=bounds_list,
         chunk_shape=tuple(chunk_shape),
         ndim=ndim,
@@ -413,7 +435,7 @@ def write_polylines(
         chunk_attribute_name=chunk_by_attribute,
         chunk_attribute_values=attr_bin_values,
     )
-    level_group = create_resolution_level(root, 0, level_meta)
+    level_group = create_resolution_level(root, 0, level_meta, incomplete="write_polylines")
 
     idx_ndim = ndim + 1 if attr_bins is not None else ndim
     # Collapse all per-array zarr.json + per-chunk byte writes into one
@@ -546,6 +568,7 @@ def write_polylines(
     # index.  Verified against what is on disk, and stamped after
     # the chunk writes -- see stamp_fragments_tile.
     stamp_fragments_tile(level_group, ndim)
+    clear_incomplete(level_group)
     _finalize_write(root, "write_polylines")
     return {
         "polyline_count": n_polylines,

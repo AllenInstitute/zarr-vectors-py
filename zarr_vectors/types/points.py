@@ -84,6 +84,7 @@ from zarr_vectors.core.store import (
     _create_or_open_store,
     _ensure_root_metadata_for_write,
     _finalize_write,
+    clear_incomplete,
     create_resolution_level,
     get_resolution_level,
     open_store,
@@ -104,6 +105,12 @@ from zarr_vectors.exceptions import (
 )
 from zarr_vectors.spatial.chunking import compute_bounds
 from zarr_vectors.types._cells import attribute_cell, require_vertices, vertex_rows
+from zarr_vectors.types._validate import (
+    check_groups,
+    declared_bounds,
+    id_array,
+    positions_array,
+)
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,
@@ -133,6 +140,7 @@ def write_points(
     chunk_by_attribute: str | None = None,
     out_of_bounds: str = DEFAULT_OOB_POLICY,
     compressor: Any = None,
+    overwrite: bool = False,
     shard_shape: int | tuple[int, ...] | None | Literal["inherit"] = "inherit",
     # Deprecated alias for ``vertex_attributes``; will be removed.
     attributes: dict[str, npt.NDArray] | None = None,
@@ -171,6 +179,8 @@ def write_points(
             ``"ignore"`` drops out-of-bounds vertices (and their aligned
             per-vertex data), ``"expand"`` grows the store's bounds to
             include all input vertices.
+        overwrite: Delete whatever is at ``store_path`` first.  A level
+            that already holds geometry is otherwise an error.
 
     Returns:
         Summary dict.
@@ -192,14 +202,18 @@ def write_points(
     attributes = vertex_attributes  # internal alias for the rest of the body
 
     np_dtype = np.dtype(dtype)
-    positions = np.asarray(positions, dtype=np_dtype)
+    positions = positions_array(positions, "positions", np_dtype)
     n_vertices, ndim = positions.shape
+    if object_ids is not None:
+        object_ids = id_array(object_ids, "object_ids", n_vertices)
+    check_groups(groups, np.arange(n_vertices) if object_ids is None else object_ids)
+    if bounds is None and not n_vertices:
+        bounds = declared_bounds(store_path, backend)
 
     if chunk_shape is None:
-        bounds = compute_bounds(positions)
-        extent = bounds[1] - bounds[0]
-        max_extent = float(np.max(extent))
-        side = max_extent + abs(float(np.max(bounds[1]))) + 1.0
+        data = compute_bounds(positions) if n_vertices else np.asarray(bounds, dtype=float)
+        max_extent = float(np.max(data[1] - data[0]))
+        side = max_extent + abs(float(np.max(data[1]))) + 1.0
         chunk_shape = tuple(side for _ in range(ndim))
 
     if bin_shape is not None:
@@ -257,6 +271,7 @@ def write_points(
     root = _create_or_open_store(
         store_path,
         backend=backend,
+        overwrite=overwrite,
         bounds=bounds_list,
         chunk_shape=tuple(chunk_shape),
         ndim=ndim,
@@ -325,7 +340,7 @@ def write_points(
         chunk_attribute_name=chunk_by_attribute,
         chunk_attribute_values=attr_bin_values,
     )
-    level_group = create_resolution_level(root, 0, level_meta)
+    level_group = create_resolution_level(root, 0, level_meta, incomplete="write_points")
 
     # Dictionary-encode any string-typed attributes.  Non-numeric
     # dtypes (Unicode/bytes/object) are stored on disk as integer
@@ -458,6 +473,7 @@ def write_points(
     # index.  Verified against what is on disk, and stamped after
     # the chunk writes -- see stamp_fragments_tile.
     stamp_fragments_tile(level_group, ndim)
+    clear_incomplete(level_group)
     _finalize_write(root, "write_points")
     return {
         "vertex_count": n_vertices,

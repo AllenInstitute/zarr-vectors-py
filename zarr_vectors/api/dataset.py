@@ -33,7 +33,7 @@ from zarr_vectors.api.schema import Layout, Schema, SchemaConflict, StorageOptio
 from zarr_vectors.api.select import Query
 from zarr_vectors.constants import GEOM_POLYLINE
 from zarr_vectors.core.group import Group
-from zarr_vectors.exceptions import ArrayError, MetadataError, StoreError, ZVError
+from zarr_vectors.exceptions import ArrayError, MetadataError, ZVError
 
 __all__ = [
     "Dataset",
@@ -476,20 +476,17 @@ class Dataset:
 
     def _refuse_overwrite(self) -> None:
         """Raise if level 0 already holds geometry: ``add_*`` cannot append."""
+        from zarr_vectors.core.store import (
+            get_resolution_level,
+            incomplete_marker,
+            refuse_populated,
+        )
+
         if 0 not in self.levels:
             return
-        try:
-            count = int(self.level(0).vertex_count)
-        except (MetadataError, StoreError, KeyError):
-            return
-        if count > 0:
-            raise StoreError(
-                f"{self.url} already holds {count} vertices at level 0. "
-                f"Dataset.add_* writes a store's geometry once; it cannot "
-                f"append, and calling it again would partly overwrite what "
-                f"is there. Concatenate the batches and write them in one "
-                f"call, or write each batch to its own store."
-            )
+        level = get_resolution_level(self._group, 0, allow_incomplete=True)
+        if incomplete_marker(level) is None:  # else the write starts it again
+            refuse_populated(level, self.url, 0)
 
     def _position_dtype(self) -> str:
         """The vertex dtype level 0 declares; ``float32`` when it has none."""
@@ -498,7 +495,9 @@ class Dataset:
 
         try:
             return np.dtype(
-                vertices_dtype(get_resolution_level(self._group, 0))
+                vertices_dtype(
+                    get_resolution_level(self._group, 0, allow_incomplete=True)
+                )
             ).name
         except Exception:  # noqa: BLE001 - no level 0 yet: writer default
             return "float32"
@@ -626,11 +625,13 @@ def create(
     *,
     schema: Schema,
     storage: StorageOptions | None = None,
+    overwrite: bool = False,
 ) -> Dataset:
     """Create a new dataset from a :class:`Schema`.
 
     Raises if something already exists at ``target`` — use
-    :func:`open_or_create` when either outcome is acceptable.
+    :func:`open_or_create` when either outcome is acceptable, or
+    ``overwrite=True`` to delete what is there first.
     """
     from zarr_vectors.core.store import create_store
 
@@ -654,6 +655,7 @@ def create(
         attribute_specs=schema.to_root_block() or None,
         backend=storage.resolve_backend(str(target)),
         storage_options=storage.resolve_options(str(target)),
+        overwrite=overwrite,
     )
     return Dataset(group, storage=storage)
 
@@ -678,17 +680,20 @@ def open_or_create(
 
     Pass ``on_conflict="keep"`` to accept what is on disk instead.
     """
-    from zarr_vectors.core.store import open_store
+    from zarr_vectors.core.store import _target_is_empty, open_store
 
     storage = storage or StorageOptions()
-    try:
-        group = open_store(
-            target, "r+",
-            backend=storage.resolve_backend(str(target)),
-            storage_options=storage.resolve_options(str(target)),
-        )
-    except (StoreError, FileNotFoundError, KeyError):
+    if _target_is_empty(
+        target,
+        backend=storage.resolve_backend(str(target)),
+        storage_options=storage.resolve_options(str(target)),
+    ):
         return create(target, schema=schema, storage=storage)
+    group = open_store(
+        target, "r+",
+        backend=storage.resolve_backend(str(target)),
+        storage_options=storage.resolve_options(str(target)),
+    )
 
     dataset = Dataset(group, storage=storage)
     if on_conflict == "keep":

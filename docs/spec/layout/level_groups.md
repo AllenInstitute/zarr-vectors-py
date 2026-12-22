@@ -108,6 +108,14 @@ The bulk writers set `fragments_tile` and `link_fragments_aligned`. Any
 later write to the arrays they describe removes them. Absent means unknown,
 not false.
 
+### Unfinished levels
+
+The `write_*` functions and `Dataset.add_*` record `"incomplete": "<writer>"`
+in the level's block before the first cell and remove it last. A level that
+still carries it was interrupted: opening or reading it raises `StoreError`,
+`validate` reports an error, and writing it again discards what is there and
+starts over. The streaming builders in `zarr_vectors.building` do not set it.
+
 ### Build-time keys
 
 `presence` is a key of the level's `zarr_vectors` object, present only
