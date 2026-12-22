@@ -142,6 +142,8 @@ class EditSession:
         # loaded cells naming each chunk as (level, source chunk, cell).
         self._linked: set[tuple[int, ChunkCoords]] = set()
         self._link_index: dict[tuple[int, ChunkCoords], set] = {}
+        # Stored row count of each loaded link cell, by (level, chunk, cell).
+        self._link_rows: dict[tuple, int] = {}
         self._bins: dict[int, tuple[int, ...] | None] = {}
         self._next_oid: dict[int, int] = {}
         # Objects removed, and ids superseded by a copy, per level.
@@ -858,6 +860,7 @@ class EditSession:
 
     def _index_links(self, builder: ChunkChangeBuilder, cell: Any) -> None:
         handle = (builder.level, builder.chunk, cell)
+        self._link_rows[handle] = sum(len(g) for g in builder.link_groups[cell])
         for level, chunk in _rows._cell_ends(self, builder, cell):
             self._link_index.setdefault((level, chunk), set()).add(handle)
 
@@ -914,7 +917,6 @@ class EditSession:
             FRAGMENT_OWNER_SHARED,
             create_link_attributes_array,
             create_links_array,
-            finalize_links,
             write_chunk_attributes,
             write_chunk_fragment_attributes,
             write_chunk_link_attributes,
@@ -984,7 +986,9 @@ class EditSession:
                         offsets=offsets, row_shape=groups[0].shape[1:],
                     )
 
-        touched_link_families: set[tuple[int, int]] = set()
+        # Change in each link family's row count; a record that only moves
+        # or is re-pointed leaves the family's totals as they were.
+        link_change: dict[tuple[int, int], int] = {}
         vertex_change: dict[int, int] = {}
         with self.root.batched_writes():
             for (level, cc), builder in self._builders.items():
@@ -1008,7 +1012,11 @@ class EditSession:
                             level_group, cc, builder.link_groups[cell],
                             delta=delta, offsets=offsets, link_width=link_width,
                         )
-                        touched_link_families.add((level, delta))
+                        link_change[(level, delta)] = (
+                            link_change.get((level, delta), 0)
+                            + sum(len(g) for g in builder.link_groups[cell])
+                            - self._link_rows.get((level, cc, cell), 0)
+                        )
                     for name, groups in builder.link_attrs.get(cell, {}).items():
                         write_chunk_link_attributes(
                             level_group, name, cc, groups, dtype=groups[0].dtype,
@@ -1030,10 +1038,11 @@ class EditSession:
                 if (level, tuple(cc)) not in self._report.touched_chunks:
                     self._report.touched_chunks.append((level, tuple(cc)))
 
-        # Reconcile each touched family's counts.  Outside the batch so
-        # the scan sees every cell this flush wrote.
-        for level, delta in sorted(touched_link_families):
-            finalize_links(get_resolution_level(self.root, level), delta=delta)
+        # Keep each touched family's counts right.  Outside the batch so
+        # a full recount sees every cell this flush wrote.
+        for (level, delta), change in sorted(link_change.items()):
+            if change or level in new_families:
+                _count_links(get_resolution_level(self.root, level), delta, change)
 
         self._flush_manifest_ops()
         self._flush_object_tables()
@@ -1486,6 +1495,26 @@ def split_fragment(
 # ======================================================================
 # Internal helpers
 # ======================================================================
+
+def _count_links(level_group: Group, delta: int, change: int) -> None:
+    """Add ``change`` records to a link family's recorded counts.
+
+    Reading every cell to recount costs far more than the edit, so that is
+    kept for a family that has no counts yet.  Edits refuse ``duplicate``
+    families, so logical and physical counts move together.
+    """
+    from zarr_vectors.core.arrays import finalize_links
+    from zarr_vectors.core.paths import links_group_path
+
+    family = links_group_path(delta)
+    meta = level_group.read_array_meta(family) or {}
+    if "num_links" not in meta or "num_physical_records" not in meta:
+        finalize_links(level_group, delta=delta)
+        return
+    meta["num_links"] = int(meta["num_links"]) + change
+    meta["num_physical_records"] = int(meta["num_physical_records"]) + change
+    level_group.write_array_meta(family, meta)
+
 
 def _coerce_oid_prefix(
     spec: OidPrefix | tuple[str, int] | tuple[int, int] | None,

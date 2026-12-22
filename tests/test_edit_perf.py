@@ -122,3 +122,18 @@ class TestFragmentOwnersSurgicalUpdate:
                 level=0, pos=[55.0, 55.0, 55.0], object_id=2,
             )
             _assert_owners_match(ed)
+
+
+def test_a_vertex_edit_decodes_no_manifest_but_the_objects_own(
+    three_object_store: str, monkeypatch,
+) -> None:
+    from zarr_vectors.core import arrays
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("every manifest was decoded")
+
+    monkeypatch.setattr(arrays, "read_all_object_manifests", refuse)
+    root = open_store(three_object_store, mode="r+")
+    with EditSession(root, atomic=False) as ed:
+        ref = VertexRef.from_object(root, level=0, object_id=0, vertex_index=0)
+        ed.edit_vertex(ref, new_pos=[60.0, 60.0, 10.0])
