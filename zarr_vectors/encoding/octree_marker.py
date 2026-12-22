@@ -19,6 +19,7 @@ from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 from zarr.abc.codec import BytesBytesCodec
+from zarr.errors import UnknownCodecError
 from zarr.registry import register_codec
 
 from zarr_vectors.constants import OCTREE_CODEC_NAMES
@@ -41,7 +42,8 @@ class MissingOctreeCodec(BytesBytesCodec):
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MissingOctreeCodec:
-        raise ValueError(OCTREE_INSTALL)
+        # Not a plain ValueError, which reads as damaged metadata.
+        raise UnknownCodecError(OCTREE_INSTALL)
 
 
 @dataclass(frozen=True)
