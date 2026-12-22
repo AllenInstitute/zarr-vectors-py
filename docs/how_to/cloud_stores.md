@@ -142,23 +142,20 @@ access](../tutorials/multiscale/lazy_loading.md) covers reading cell by cell.
 ## Consolidate the metadata
 
 Opening a store reads one `zarr.json` per group and array. Consolidating
-copies them into the root `zarr.json`, so they are read in one request. Call
-Zarr on the store's group:
+copies them into the root `zarr.json`, so they are read in one request. Do it
+when writing is finished:
 
 ```python
-import warnings
+from zarr_vectors.building import consolidate
 
-import zarr
-import zarr_vectors as zv
-
-ds = zv.open("scan.zarrvectors", mode="r+")
-with warnings.catch_warnings():
-    warnings.simplefilter("ignore")      # not part of the Zarr v3 spec
-    zarr.consolidate_metadata(ds.store.zarr_group.store)
+consolidate("scan.zarrvectors")
 ```
 
-Other Zarr implementations may ignore consolidated metadata. Consolidate
-again after adding a level or an attribute array.
+A read-only open uses the copy. The next write through this package removes
+it, and handles opened for writing never read it, so consolidate again after
+writing. A handle that was already writing when another handle consolidated
+does not remove the copy. Other Zarr implementations may ignore consolidated
+metadata, and writing with them does not update or remove it.
 
 ## Write links from parallel workers
 

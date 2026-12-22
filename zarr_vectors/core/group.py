@@ -55,6 +55,7 @@ from zarr_vectors.constants import (
     VERTICES as _VERTICES_ARRAY,
 )
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._consolidated import open_write_group
 from zarr_vectors.core._local_meta import resolve_local_node
 from zarr_vectors.core._vlen import (
     cell_region as _vlen_cell_region,
@@ -377,7 +378,7 @@ class Group:
         if getattr(store, "read_only", False) and hasattr(store, "with_read_only"):
             store = store.with_read_only(False)
         path = "/" + prefix.strip("/") if prefix else "/"
-        zg = zarr.open_group(store, path=path, mode="r+")
+        zg = open_write_group(store, path=path)
         return cls._from_zarr(zg)
 
     # ---------------- attributes ----------------
@@ -2171,7 +2172,10 @@ class Group:
         if "_octree_sharding" in self.__dict__:
             return self.__dict__["_octree_sharding"]
         try:
-            root = zarr.open_group(self._zarr.store, path="/", mode="r", zarr_format=3)
+            root = zarr.open_group(
+                self._zarr.store, path="/", mode="r", zarr_format=3,
+                use_consolidated=False,
+            )
         except GroupNotFoundError:  # a bare group: no store root to ask, so unmarked
             block = {}
         else:

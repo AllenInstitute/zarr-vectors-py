@@ -51,6 +51,7 @@ from zarr_vectors.constants import (
     VALID_OOB_POLICIES,
     VERTICES,
 )
+from zarr_vectors.core._consolidated import drop_before_next_write, open_write_group
 from zarr_vectors.core.group import Group, check_octree_sharding
 from zarr_vectors.core.metadata import (
     LevelMetadata,
@@ -403,7 +404,7 @@ class FsGroup(Group):
         store = LocalStore(root)
         # Use mode="a" so the store is read-write but does not clobber
         # any existing root group.
-        zg = zarr.open_group(store, mode="a", zarr_format=3)
+        zg = open_write_group(store, mode="a", zarr_format=3)
         super().__init__(zg)
 
 
@@ -1411,7 +1412,8 @@ def open_store(
     try:
         # zarr-vectors stores are Zarr v3 only; without the format zarr
         # also asks for .zgroup and .zattrs, two failed round trips.
-        zg = zarr.open_group(store, mode=zarr_open_mode, zarr_format=3)
+        opener = zarr.open_group if mode == "r" else open_write_group
+        zg = opener(store, mode=zarr_open_mode, zarr_format=3)
     except (zarr.errors.GroupNotFoundError, zarr.errors.ContainsArrayError) as e:
         raise StoreError(f"Not a valid ZV store at {path}: {e}") from None
     root = FsGroup.__new__(FsGroup) if isinstance(store, LocalStore) else Group.__new__(Group)
@@ -1438,6 +1440,27 @@ def open_store(
 # ===================================================================
 # Transactional helpers (icechunk)
 # ===================================================================
+
+
+def consolidate(store: StoreLike | Group, *, backend: str | None = None) -> None:
+    """Copy every node's metadata into the root ``zarr.json``.
+
+    A read-only open then needs one request for the metadata of the whole
+    store.  Do this when writing is finished: the next write through this
+    package removes the copy.
+
+    Args:
+        store: Path, URL, Store, or a Group opened for writing.
+        backend: Force a particular backend.
+    """
+    import warnings
+
+    root = open_store(store, mode="r+", backend=backend)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # "not part of the Zarr v3 spec"
+        zarr.consolidate_metadata(root.zarr_group.store)
+    drop_before_next_write(root.zarr_group.store)
+    commit(root, "consolidate metadata")
 
 
 def session_for(group: Group) -> Any | None:
@@ -1542,7 +1565,7 @@ def switch_branch(group: Group, name: str) -> None:
     # zarr.Group so future writes go through the new session's store.
     store = new_session.store
     store._zv_icechunk_session = new_session  # type: ignore[attr-defined]
-    new_zg = zarr.open_group(store, mode="r+")
+    new_zg = open_write_group(store)
     group._zarr = new_zg
 
 
@@ -1605,7 +1628,7 @@ def rebind(
             f"{old_url!r}, new backend is at {new_url!r}. Use "
             f"open_store to point at a different location."
         )
-    zg = zarr.open_group(new_store, mode="r+")
+    zg = open_write_group(new_store)
     group._zarr = zg
     return group
 

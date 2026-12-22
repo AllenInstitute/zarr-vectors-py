@@ -559,15 +559,12 @@ def _kept_block_end(level_group: Group, start: int, n0: int, b0: int) -> int:
 def _declare_capability(level_group: Group) -> None:
     """Add ``dense_manifests`` to the root's ``format_capabilities``, also for an
     index made dense after creation; a root with no zarr-vectors block is left alone."""
-    import zarr
-
     from zarr_vectors.constants import CAP_DENSE_MANIFESTS
+    from zarr_vectors.core._consolidated import open_write_group
     from zarr_vectors.core.store import update_root_metadata
 
     try:
-        root_zarr = zarr.open_group(
-            level_group._zarr.store, path="/", mode="r+", zarr_format=3,
-        )
+        root_zarr = open_write_group(level_group._zarr.store, zarr_format=3)
     except Exception:  # noqa: BLE001 - nowhere to declare it
         return
     block = root_zarr.attrs.get("zarr_vectors")

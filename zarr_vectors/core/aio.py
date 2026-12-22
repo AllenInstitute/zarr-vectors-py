@@ -63,6 +63,7 @@ import zarr
 from zarr_vectors._engine.execute import aexecute
 from zarr_vectors._engine.fetch import AsyncFetcher
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._consolidated import drop_before_next_write
 from zarr_vectors.core.group import _ABSENT, Group
 
 T = TypeVar("T")
@@ -108,6 +109,11 @@ async def open_store_async(
     async_group = await zarr.api.asynchronous.open_group(
         store=store, path="/", mode=mode,
     )
+    if mode != "r" and async_group.metadata.consolidated_metadata is not None:
+        async_group = await zarr.api.asynchronous.open_group(
+            store=store, path="/", mode=mode, use_consolidated=False,
+        )
+        drop_before_next_write(store)
     return Group._from_zarr(zarr.Group(async_group))
 
 

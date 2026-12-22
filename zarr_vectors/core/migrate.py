@@ -19,6 +19,7 @@ from typing import Any
 import zarr
 
 from zarr_vectors.constants import FORMAT_VERSION
+from zarr_vectors.core._consolidated import open_write_group
 from zarr_vectors.core import convention as zvc
 
 __all__ = ["migrate_metadata_0_10"]
@@ -45,9 +46,12 @@ def migrate_metadata_0_10(
     Raises:
         ValueError: If ``store`` is not a Zarr Vectors store.
     """
-    root = store if isinstance(store, zarr.Group) else zarr.open_group(
-        str(store), mode="r" if dry_run else "r+", zarr_format=3,
-    )
+    if isinstance(store, zarr.Group):
+        root = store
+    elif dry_run:
+        root = zarr.open_group(str(store), mode="r", zarr_format=3)
+    else:
+        root = open_write_group(str(store), zarr_format=3)
     root_attrs = dict(root.attrs)
     zv = root_attrs.get(zvc.ZV_KEY)
     if not isinstance(zv, dict):
