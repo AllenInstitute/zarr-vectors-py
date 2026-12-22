@@ -303,6 +303,78 @@ def _make_zarr_store(
 
 
 # ===================================================================
+# Emptiness probes: nothing is created over keys that are already there
+# ===================================================================
+
+
+def _prefix_is_empty(store: Any) -> bool:
+    """Whether ``store`` holds no key under its prefix.
+
+    A store that cannot list is asked for the two root metadata keys.
+    """
+    from zarr.core.buffer import default_buffer_prototype
+    from zarr.core.sync import sync
+
+    async def probe() -> bool:
+        if store.supports_listing:
+            async for _key in store.list_prefix(""):
+                return False
+            return True
+        prototype = default_buffer_prototype()
+        for key in ("zarr.json", ".zgroup"):
+            if await store.get(key, prototype) is not None:
+                return False
+        return True
+
+    return sync(probe())
+
+
+def _local_target(path: Any, backend: str | None) -> Path | None:
+    """The directory ``path`` names on the local filesystem, else ``None``."""
+    from zarr.abc.store import Store as _ZStore
+
+    if (
+        backend == "icechunk"
+        or isinstance(path, _ZStore)
+        or not isinstance(path, (str, Path))
+        or _detect_scheme(path) not in {"", "file"}
+    ):
+        return None
+    return _resolve_local_path(path)
+
+
+def _target_is_empty(
+    path: StoreLike,
+    *,
+    backend: str | None = None,
+    storage_options: dict[str, Any] | None = None,
+    **backend_kwargs: Any,
+) -> bool:
+    """Whether there is nothing at ``path``, so a store may be created there.
+
+    Errors reaching the target propagate: an unreadable location is not
+    an empty one.
+    """
+    local_root = _local_target(path, backend)
+    if local_root is not None:
+        if not local_root.exists():
+            return True
+        if not local_root.is_dir():
+            raise StoreError(f"{local_root} exists and is not a directory")
+        return not any(local_root.iterdir())
+    try:
+        store, _session = _make_zarr_store_with_session(
+            path, mode="r", backend=backend,
+            storage_options=storage_options, **backend_kwargs,
+        )
+    except StoreError:
+        if backend != "icechunk":
+            raise
+        return True  # no repository there yet
+    return _prefix_is_empty(store)
+
+
+# ===================================================================
 # FsGroup — backwards-compatible shim
 # ===================================================================
 
@@ -369,6 +441,7 @@ def create_store(
     unit: str | None = None,
     backend: str | None = None,
     storage_options: dict[str, Any] | None = None,
+    overwrite: bool = False,
     **backend_kwargs: Any,
 ) -> Group:
     """Create a new ZV store.
@@ -508,12 +581,16 @@ def create_store(
             discarding them, so a misspelled parameter fails here instead
             of being silently ignored.  Structured ``storage_options=``
             is always accepted.
+        overwrite: Delete whatever is under ``path`` (the directory, or
+            the store's own key prefix) before creating.  Without it,
+            anything already there -- a store or unrelated keys -- is an
+            error.
 
     Returns:
         The root :class:`Group`.
 
     Raises:
-        StoreError: If a store already exists at ``path``.
+        StoreError: If something already exists at ``path``.
         MetadataError: If kwargs are inconsistent (mismatched ndim).
     """
     resolved_ndim = _resolve_ndim(
@@ -567,27 +644,39 @@ def create_store(
             chunk_shape, base_bin_shape, name="base_bin_shape",
         )
 
-    from zarr.abc.store import Store as _ZStore
-    local_root: Path | None = None
-    if (
-        backend != "icechunk"
-        and not isinstance(path, _ZStore)
-        and isinstance(path, (str, Path))
-    ):
-        scheme = _detect_scheme(path)
-        if scheme in {"", "file"}:
-            local_root = _resolve_local_path(path)
-            if local_root.exists() and local_root.is_dir() and any(local_root.iterdir()):
-                raise StoreError(f"Store already exists at {local_root}")
-            local_root.mkdir(parents=True, exist_ok=True)
+    local_root = _local_target(path, backend)
+    if local_root is not None:
+        if not overwrite and not _target_is_empty(local_root):
+            raise StoreError(f"Store already exists at {local_root}")
+        local_root.mkdir(parents=True, exist_ok=True)
 
-    store, session = _make_zarr_store_with_session(
-        path, mode="w", backend=backend,
-        storage_options=storage_options, **backend_kwargs,
-    )
+    try:
+        store, session = _make_zarr_store_with_session(
+            path, mode="w", backend=backend,
+            storage_options=storage_options, **backend_kwargs,
+        )
+    except StoreError:
+        if backend != "icechunk":
+            raise
+        # The repository exists; whether it holds anything is checked below.
+        store, session = _make_zarr_store_with_session(
+            path, mode="r+", backend=backend,
+            storage_options=storage_options, **backend_kwargs,
+        )
     if session is not None:
         store._zv_icechunk_session = session
-    zg = zarr.open_group(store, mode="w")
+    if overwrite:
+        from zarr.core.sync import sync
+
+        sync(store.delete_dir(""))
+        if local_root is not None:
+            local_root.mkdir(parents=True, exist_ok=True)
+    elif not _prefix_is_empty(store):
+        raise StoreError(
+            f"something already exists at {path}; pass overwrite=True to "
+            f"delete it, or open the store with open_store()"
+        )
+    zg = zarr.open_group(store, mode="a", zarr_format=3)
     root = FsGroup.__new__(FsGroup) if isinstance(store, LocalStore) else Group.__new__(Group)
     root._zarr = zg
 
@@ -1087,9 +1176,10 @@ def _create_or_open_store(
     shard_shape: int | Sequence[int] | None = None,
     manifest_layout: str | None = None,
     level: int = 0,
+    overwrite: bool = False,
     **backend_kwargs: Any,
 ) -> Group:
-    """Warm the store with :func:`create_store` if no store exists at
+    """Warm the store with :func:`create_store` if nothing exists at
     ``path``, else open it read-write.  Writers route through this so
     callers can either ``create_store(path)`` first and then write, or
     write directly against a fresh path.
@@ -1103,7 +1193,7 @@ def _create_or_open_store(
     root = _create_or_open(
         path, backend=backend, bounds=bounds, chunk_shape=chunk_shape, axes=axes,
         geometry_types=geometry_types, ndim=ndim, shard_shape=shard_shape,
-        manifest_layout=manifest_layout, **backend_kwargs,
+        manifest_layout=manifest_layout, overwrite=overwrite, **backend_kwargs,
     )
     from zarr_vectors.octree_chunks.guard import refuse_octree_levels
 
@@ -1122,6 +1212,7 @@ def _create_or_open(
     ndim: int | None = None,
     shard_shape: int | Sequence[int] | None = None,
     manifest_layout: str | None = None,
+    overwrite: bool = False,
     **backend_kwargs: Any,
 ) -> Group:
     """Body of :func:`_create_or_open_store`, without the level check.
@@ -1147,6 +1238,10 @@ def _create_or_open(
     """
     # Pass-through for an already-opened Group handle.
     if isinstance(path, Group):
+        if overwrite:
+            raise StoreError(
+                "overwrite=True needs a path, URL or Store, not an open Group"
+            )
         return path
 
     creator_kwargs: dict[str, Any] = {}
@@ -1165,49 +1260,15 @@ def _create_or_open(
     if manifest_layout is not None:
         creator_kwargs["manifest_layout"] = manifest_layout
 
-    if backend == "icechunk":
-        try:
-            return create_store(
-                path, backend=backend, **creator_kwargs, **backend_kwargs,
-            )
-        except StoreError:
-            return open_store(path, mode="r+", backend=backend, **backend_kwargs)
-    from zarr.abc.store import Store as _ZStore
-    if isinstance(path, _ZStore):
-        # Pre-built stores can't be cheaply probed for emptiness; try to
-        # open first, fall back to create.  Mirrors the icechunk pattern.
-        try:
-            return open_store(path, mode="r+", backend=backend, **backend_kwargs)
-        except StoreError:
-            return create_store(
-                path, backend=backend, **creator_kwargs, **backend_kwargs,
-            )
-    if isinstance(path, (str, Path)):
-        scheme = _detect_scheme(path)
-        if scheme in {"", "file"}:
-            local_root = _resolve_local_path(path)
-            if local_root.exists() and local_root.is_dir() and any(local_root.iterdir()):
-                return open_store(path, mode="r+", backend=backend, **backend_kwargs)
-        else:
-            # Non-local URL (gs://, s3://, http(s)://, ...): we cannot
-            # cheaply probe for existence, so try ``open_store`` first
-            # and fall back to ``create_store`` on StoreError.  Mirrors
-            # the icechunk / pre-built-Store paths above.  Without this,
-            # ``write_points`` (and other type writers) against an
-            # existing remote store would silently re-run
-            # ``create_store(mode="w")`` and clobber the root's
-            # ``axes`` — the writer does not
-            # forward the user's ``axes=`` kwarg, so axis units written
-            # at create time would be replaced by unit-less defaults.
-            try:
-                return open_store(
-                    path, mode="r+", backend=backend, **backend_kwargs,
-                )
-            except StoreError:
-                pass
-    return create_store(
-        path, backend=backend, **creator_kwargs, **backend_kwargs,
-    )
+    # Created only when the location holds nothing. Anything else is
+    # opened, and an older format, a foreign group or a damaged root
+    # raises what opening it raises.
+    if overwrite or _target_is_empty(path, backend=backend, **backend_kwargs):
+        return create_store(
+            path, backend=backend, overwrite=overwrite,
+            **creator_kwargs, **backend_kwargs,
+        )
+    return open_store(path, mode="r+", backend=backend, **backend_kwargs)
 
 
 def _finalize_write(root: Group, message: str) -> str | None:
@@ -1325,7 +1386,7 @@ def open_store(
         # zarr-vectors stores are Zarr v3 only; without the format zarr
         # also asks for .zgroup and .zattrs, two failed round trips.
         zg = zarr.open_group(store, mode=zarr_open_mode, zarr_format=3)
-    except zarr.errors.GroupNotFoundError as e:
+    except (zarr.errors.GroupNotFoundError, zarr.errors.ContainsArrayError) as e:
         raise StoreError(f"Not a valid ZV store at {path}: {e}") from None
     root = FsGroup.__new__(FsGroup) if isinstance(store, LocalStore) else Group.__new__(Group)
     root._zarr = zg

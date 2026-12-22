@@ -125,6 +125,7 @@ def write_graph(
     chunk_by_attribute: str | None = None,
     out_of_bounds: str = DEFAULT_OOB_POLICY,
     compressor: Any = None,
+    overwrite: bool = False,
     shard_shape: int | tuple[int, ...] | None | Literal["inherit"] = "inherit",
     # Deprecated aliases (will be removed):
     is_tree: bool | None = None,
@@ -157,6 +158,8 @@ def write_graph(
         object_ids: ``(N,)`` array assigning nodes to objects.  If None,
             all nodes belong to object 0.
         dtype: Numpy dtype for positions.
+        overwrite: Delete whatever is at ``store_path`` first.  A level
+            that already holds geometry is otherwise an error.
 
     Returns:
         Summary dict.
@@ -278,6 +281,7 @@ def write_graph(
     root = _create_or_open_store(
         store_path,
         backend=backend,
+        overwrite=overwrite,
         bounds=bounds_list,
         chunk_shape=tuple(chunk_shape),
         ndim=ndim,

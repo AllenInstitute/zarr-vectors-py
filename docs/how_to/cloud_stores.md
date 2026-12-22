@@ -59,6 +59,15 @@ the backend library. A `Dataset` keeps the options it was opened with; to
 change them, open the URL again. The builder functions `open_store` and
 `create_store` take `backend=` and `storage_options=` instead.
 
+## What creating a store refuses
+
+`zv.create`, `create_store` and the `write_*` functions first look for any key
+under the target's prefix, on every backend. `zv.create` and `create_store`
+raise `StoreError` when there is one. `write_*` writes into an empty ZV store
+that is there and raises for anything else: a populated level, a store of an
+older format, or keys that are not a ZV store. `overwrite=True` deletes what
+is under the prefix first.
+
 ## Write a store to a bucket
 
 ```python

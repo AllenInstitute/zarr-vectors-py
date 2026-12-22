@@ -97,6 +97,7 @@ def write_lines(
     chunk_by_attribute: str | None = None,
     out_of_bounds: str = DEFAULT_OOB_POLICY,
     compressor: Any = None,
+    overwrite: bool = False,
     shard_shape: int | tuple[int, ...] | None | Literal["inherit"] = "inherit",
     # Deprecated aliases (will be removed):
     attributes: dict[str, npt.NDArray] | None = None,
@@ -116,6 +117,8 @@ def write_lines(
             ``{name: (N,) or (N, C)}``.  (Spec name; replaces
             ``line_attributes``.)
         dtype: Numpy dtype string for positions.
+        overwrite: Delete whatever is at ``store_path`` first.  A level
+            that already holds geometry is otherwise an error.
 
     Returns:
         Summary dict with ``line_count``, ``chunk_count``,
@@ -240,6 +243,7 @@ def write_lines(
     root = _create_or_open_store(
         store_path,
         backend=backend,
+        overwrite=overwrite,
         bounds=bounds_list,
         chunk_shape=tuple(chunk_shape),
         ndim=ndim,

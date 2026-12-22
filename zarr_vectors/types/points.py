@@ -126,6 +126,7 @@ def write_points(
     chunk_by_attribute: str | None = None,
     out_of_bounds: str = DEFAULT_OOB_POLICY,
     compressor: Any = None,
+    overwrite: bool = False,
     shard_shape: int | tuple[int, ...] | None | Literal["inherit"] = "inherit",
     # Deprecated alias for ``vertex_attributes``; will be removed.
     attributes: dict[str, npt.NDArray] | None = None,
@@ -164,6 +165,8 @@ def write_points(
             ``"ignore"`` drops out-of-bounds vertices (and their aligned
             per-vertex data), ``"expand"`` grows the store's bounds to
             include all input vertices.
+        overwrite: Delete whatever is at ``store_path`` first.  A level
+            that already holds geometry is otherwise an error.
 
     Returns:
         Summary dict.
@@ -250,6 +253,7 @@ def write_points(
     root = _create_or_open_store(
         store_path,
         backend=backend,
+        overwrite=overwrite,
         bounds=bounds_list,
         chunk_shape=tuple(chunk_shape),
         ndim=ndim,

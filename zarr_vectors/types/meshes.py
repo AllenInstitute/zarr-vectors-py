@@ -122,6 +122,7 @@ def write_mesh(
     chunk_by_attribute: str | None = None,
     out_of_bounds: str = DEFAULT_OOB_POLICY,
     compressor: Any = None,
+    overwrite: bool = False,
     shard_shape: int | tuple[int, ...] | None | Literal["inherit"] = "inherit",
 ) -> dict[str, Any]:
     """Write a mesh to a new zarr vectors store.
@@ -138,6 +139,8 @@ def write_mesh(
             If None, all vertices belong to object 0.
         dtype: Numpy dtype for positions.
         draco_quantization_bits: For Draco encoding only.
+        overwrite: Delete whatever is at ``store_path`` first.  A level
+            that already holds geometry is otherwise an error.
 
     Returns:
         Summary dict.
@@ -200,6 +203,7 @@ def write_mesh(
     root = _create_or_open_store(
         store_path,
         backend=backend,
+        overwrite=overwrite,
         bounds=bounds_list,
         chunk_shape=tuple(chunk_shape),
         ndim=ndim,

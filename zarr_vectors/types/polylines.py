@@ -236,6 +236,7 @@ def write_polylines(
     chunk_by_attribute: str | None = None,
     out_of_bounds: str = DEFAULT_OOB_POLICY,
     compressor: Any = None,
+    overwrite: bool = False,
     shard_shape: int | tuple[int, ...] | None | Literal["inherit"] = "inherit",
     manifest_layout: str | None = None,
 ) -> dict[str, Any]:
@@ -262,6 +263,8 @@ def write_polylines(
         manifest_layout: ``"dense"`` for a fixed-width object index
             (see :func:`~zarr_vectors.core.store.create_store`); only
             used when this call creates the store.
+        overwrite: Delete whatever is at ``store_path`` first.  A level
+            that already holds geometry is otherwise an error.
 
     Returns:
         Summary dict.
@@ -303,6 +306,7 @@ def write_polylines(
     root = _create_or_open_store(
         store_path,
         backend=backend,
+        overwrite=overwrite,
         bounds=bounds_list,
         chunk_shape=tuple(chunk_shape),
         ndim=ndim,

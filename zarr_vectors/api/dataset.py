@@ -611,11 +611,13 @@ def create(
     *,
     schema: Schema,
     storage: StorageOptions | None = None,
+    overwrite: bool = False,
 ) -> Dataset:
     """Create a new dataset from a :class:`Schema`.
 
     Raises if something already exists at ``target`` — use
-    :func:`open_or_create` when either outcome is acceptable.
+    :func:`open_or_create` when either outcome is acceptable, or
+    ``overwrite=True`` to delete what is there first.
     """
     from zarr_vectors.core.store import create_store
 
@@ -639,6 +641,7 @@ def create(
         attribute_specs=schema.to_root_block() or None,
         backend=storage.resolve_backend(str(target)),
         storage_options=storage.resolve_options(str(target)),
+        overwrite=overwrite,
     )
     return Dataset(group, storage=storage)
 
@@ -663,17 +666,20 @@ def open_or_create(
 
     Pass ``on_conflict="keep"`` to accept what is on disk instead.
     """
-    from zarr_vectors.core.store import open_store
+    from zarr_vectors.core.store import _target_is_empty, open_store
 
     storage = storage or StorageOptions()
-    try:
-        group = open_store(
-            target, "r+",
-            backend=storage.resolve_backend(str(target)),
-            storage_options=storage.resolve_options(str(target)),
-        )
-    except (StoreError, FileNotFoundError, KeyError):
+    if _target_is_empty(
+        target,
+        backend=storage.resolve_backend(str(target)),
+        storage_options=storage.resolve_options(str(target)),
+    ):
         return create(target, schema=schema, storage=storage)
+    group = open_store(
+        target, "r+",
+        backend=storage.resolve_backend(str(target)),
+        storage_options=storage.resolve_options(str(target)),
+    )
 
     dataset = Dataset(group, storage=storage)
     if on_conflict == "keep":
