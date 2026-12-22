@@ -584,80 +584,108 @@ class Level:
             names = self.attribute_names("vertex")
             if names:
                 kwargs["attribute_names"] = list(names)
-        if "chunks" in supports and "chunks" not in kwargs:
-            prefix = self._cells_covering_limit(selection)
-            if prefix is not None:
-                kwargs["chunks"] = prefix
+        kwargs.update(self._limit_pushdown(selection, supports))
         return kwargs
 
-    def _cells_covering_limit(
-        self, selection: Selection,
-    ) -> list[tuple[int, ...]] | None:
-        """Enough leading cells to satisfy ``limit``, or ``None``.
+    def _limit_pushdown(
+        self, selection: Selection, supports: Sequence[str],
+    ) -> dict[str, Any]:
+        """Reader terms that cut a ``limit`` read down to a prefix.
 
-        A limit was applied only after the read, so ``select(limit=10)``
-        against five million points read all five million and then kept
-        ten -- 239 MB of peak memory for ten rows.  The reader emits
-        cells in sorted key order and the post-filter keeps the first
-        ``limit`` survivors, so the same rows come from a prefix of that
-        order.  Which prefix is decided by the fragment indices, walked
-        in order and stopped at the first cell that makes the total
-        enough -- index reads, not vertex reads.
+        ``limit`` keeps the first rows of the whole read, so the reader
+        may be narrowed only to something that yields a prefix of those
+        rows: the leading cells (``chunks=``) for points, meshes and
+        graphs, whose rows come out cell by cell; the leading objects
+        (``object_ids=``) for lines, polylines and streamlines, whose
+        rows come out object by object and which ``chunks=`` would crop.
 
-        ``None`` whenever anything else narrows the selection, since then
-        the surviving rows are not a prefix of the cells, and whenever
-        the indices cannot be read, which simply leaves the previous
-        read-everything behaviour in place.
+        Empty when anything else narrows the selection, when the limit
+        covers the level, or when the indices cannot be read.
         """
         limit = selection.limit
-        if (
-            limit is None
-            or selection.bbox is not None
-            or selection.near is not None
-            or selection.objects is not None
-            or selection.groups is not None
-            or selection.cells is not None
-            or selection.where is not None
-        ):
-            return None
-        if int(limit) <= 0:
-            return None
+        if limit is None or _narrows(selection):
+            return {}
+        target = self._target(selection)
+        from zarr_vectors.octree_chunks.guard import is_octree_level
+
+        try:
+            # An octree level's chunks are leaves, which chunks= cannot name.
+            if int(limit) >= target.vertex_count > 0 or is_octree_level(target.store):
+                return {}
+            if self.kind in (GEOM_LINE, GEOM_POLYLINE, GEOM_STREAMLINE):
+                ids = target._objects_covering_limit(int(limit))
+                return {} if ids is None else {"object_ids": ids}
+            if "chunks" not in supports:
+                return {}
+            cells = target._cells_covering_limit(int(limit))
+        except (ArrayError, StoreError, MetadataError, KeyError):
+            return {}
+        return {} if cells is None else {"chunks": cells}
+
+    def _cells_covering_limit(self, limit: int) -> list[tuple[int, ...]] | None:
+        """The leading cells holding more than ``limit`` vertices, or
+        ``None`` when that is all of them.  Reads fragment indices only.
+
+        "More than" so that a cut result is known to be cut.
+        """
         from zarr_vectors.core.arrays import (
             _fragment_vertex_extent,
             list_chunk_keys,
             read_vertex_fragment_index,
         )
 
-        target = (
-            self if selection.level in (None, self._index)
-            else self._dataset.level(selection.level)
-        )
-        level_group = target.store
-        from zarr_vectors.octree_chunks.guard import is_octree_level
-
-        if is_octree_level(level_group):
-            # chunks= cannot name leaves: read the level, keep the first ``limit``.
-            return None
-        try:
-            keys = list_chunk_keys(level_group)
-        except (ArrayError, StoreError, KeyError):
-            return None
-        if not keys:
-            return None
-        taken: list[tuple[int, ...]] = []
+        level_group = self.store
+        keys = list_chunk_keys(level_group)
         total = 0
-        for cc in keys:
-            taken.append(tuple(int(c) for c in cc))
-            try:
-                total += _fragment_vertex_extent(
-                    read_vertex_fragment_index(level_group, cc),
-                )
-            except (ArrayError, StoreError, KeyError):
-                return None
-            if total >= int(limit):
-                break
-        # Every cell was needed, so naming them narrows nothing.
-        return None if len(taken) == len(keys) else taken
+        for n, cc in enumerate(keys, 1):
+            total += _fragment_vertex_extent(read_vertex_fragment_index(level_group, cc))
+            if total > limit:
+                return None if n == len(keys) else [
+                    tuple(int(c) for c in k) for k in keys[:n]
+                ]
+        return None
+
+    def _objects_covering_limit(self, limit: int) -> list[int] | None:
+        """The leading object ids holding more than ``limit`` vertices, or
+        ``None`` when that is all of them.  Reads the manifests of those
+        objects and the fragment indices of the cells they name.
+        """
+        from zarr_vectors.constants import OBJECT_INDEX, VERTEX_FRAGMENTS
+        from zarr_vectors.core.arrays import (
+            read_object_manifests,
+            read_vertex_fragment_index,
+        )
+
+        level_group = self.store
+        # The readers enumerate ids in this order for a whole read.
+        n_objects = int(level_group.read_array_meta(OBJECT_INDEX)["num_objects"])
+        indices: dict[tuple[int, ...], Any] = {}
+        total = start = 0
+        step = 16
+        while start < n_objects:
+            ids = range(start, min(start + step, n_objects))
+            manifests = read_object_manifests(level_group, ids=list(ids))
+            new = sorted({
+                cc for m in manifests.values() for cc, _ in m if cc not in indices
+            })
+            with level_group.batched_reads(
+                [(VERTEX_FRAGMENTS, [".".join(map(str, cc)) for cc in new])]
+            ):
+                for cc in new:
+                    indices[cc] = read_vertex_fragment_index(level_group, cc)
+            for oid in ids:
+                for cc, frag in manifests.get(oid, ()):
+                    fi = indices[cc]
+                    if 0 <= frag < fi.num_fragments:
+                        total += (
+                            fi.range(frag)[1] if fi.is_range(frag)
+                            else len(fi.indices(frag))
+                        )
+                if total > limit:
+                    return None if oid + 1 >= n_objects else list(range(oid + 1))
+            start += step
+            step *= 4
+        return None
 
     def cells(
         self, bbox: tuple[Sequence[float], Sequence[float]] | None = None,
@@ -731,7 +759,9 @@ class Level:
             return None
         return None if count is None else int(count)
 
-    def plan(self, selection: Selection) -> Any:
+    def plan(
+        self, selection: Selection, kwargs: dict[str, Any] | None = None,
+    ) -> Any:
         """The I/O this selection implies, before any of it is performed.
 
         Metadata arithmetic: the level's attrs and its presence manifest
@@ -739,10 +769,27 @@ class Level:
         hold data, and no chunk is fetched.  Inside a
         :meth:`~zarr_vectors.core.group.Group.cached_nodes` block those
         reads are already paid for.
-        """
-        from zarr_vectors._engine.resolve import context_from_level, resolve
 
-        return resolve(selection, context_from_level(self))
+        A ``limit`` is planned as the reader is called (see
+        :meth:`_limit_pushdown`); ``kwargs`` passes that in when the
+        caller already has it.
+        """
+        from dataclasses import replace
+
+        from zarr_vectors._engine.resolve import context_from_level, resolve
+        from zarr_vectors.api.grid import CellRef
+
+        target = self._target(selection)
+        if selection.limit is not None and not _narrows(selection):
+            if kwargs is None:
+                kwargs = self._limit_pushdown(selection, self._reader()[1])
+            if "chunks" in kwargs:
+                selection = replace(
+                    selection, cells=[CellRef(cc) for cc in kwargs["chunks"]],
+                )
+            elif "object_ids" in kwargs:
+                selection = replace(selection, objects=kwargs["object_ids"])
+        return resolve(selection, context_from_level(target))
 
     def _execute(self, selection: Selection) -> ReadResult:
         """Fetch in batches, then decode.
@@ -785,7 +832,7 @@ class Level:
                 group,
                 lambda g: reader(g, **kwargs),
                 fetcher=GroupFetcher(group),
-                plan=self.plan(selection),
+                plan=self.plan(selection, kwargs),
                 strict=True,
                 label=reader.__name__,
             )
