@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from zarr_vectors.core.store import open_store, read_level_metadata
 from zarr_vectors.rechunk import RechunkSpec, rechunk, rechunk_by_attribute
@@ -148,3 +149,21 @@ def test_rechunk_by_attribute_high_cardinality(tmp_path):
     summary = rechunk_by_attribute(str(src), "cluster", output=str(out))
     # Without categorical=True this would have been 4 (quartile fallback).
     assert summary["bins_created"] == n_objects
+
+
+def test_a_length_that_cannot_be_computed_stops_the_rechunk(tmp_path, monkeypatch):
+    """A failed object read is not a length of zero."""
+    from zarr_vectors.rechunk import engine
+    from zarr_vectors.types.polylines import write_polylines
+
+    src, out = tmp_path / "lines.zv", tmp_path / "out.zv"
+    write_polylines(str(src), [np.array([[1.0, 1, 1], [9.0, 9, 9]], np.float32)],
+                    chunk_shape=(50.0,) * 3, bounds=([0.0] * 3, [50.0] * 3))
+
+    def fail(*args, **kwargs):
+        raise OSError("transient read failure")
+
+    monkeypatch.setattr(engine, "read_object_vertices", fail)
+    with pytest.raises(OSError, match="transient"):
+        rechunk(str(src), RechunkSpec(by="attribute:length", bins=[10.0]), str(out))
+    assert not out.exists()
