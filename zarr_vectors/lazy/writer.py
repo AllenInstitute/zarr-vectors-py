@@ -17,7 +17,6 @@ them to completion with zarr's :func:`~zarr.core.sync.sync`, on this
 module's own background event loop (:func:`_writer_loop`), not zarr's.
 ``asyncio.run`` is deliberately *not* used: it raises when called from
 inside a running event loop, which rules out every embedded/browser host.
-Same reasoning as :mod:`zarr_vectors.ops.relocate`.
 
 Why not zarr's loop: the methods fan work out with
 :func:`asyncio.to_thread`, which uses the running loop's default thread

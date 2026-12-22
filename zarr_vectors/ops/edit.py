@@ -22,13 +22,13 @@ objects, refresh policy) are documented in the approved plan at
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import numpy.typing as npt
 
 from zarr_vectors.exceptions import EditError
+from zarr_vectors.ops import _rows
 from zarr_vectors.ops.change_set import (
     ChunkChangeBuilder,
     EditReport,
@@ -54,14 +54,6 @@ RefreshPolicy = Literal[True, False, "batch"]
 PropagateTo = Literal["all"] | list[int]
 """Either the sentinel ``"all"`` or an explicit list of OIDs."""
 
-# Sentinel used in ``EditSession._fragment_owners`` to mark which
-# levels have been folded into the index.  The value is a chunk-coord
-# tuple that can never appear in a real manifest (a chunk index of
-# ``-1``); together with the ``-1`` fragment slot in the key, this
-# never collides with a real fragment-owner entry.
-_LEVEL_MARKER_CHUNK: ChunkCoords = (-1,)
-
-
 class EditSession:
     """Transactional edit handle for one ZV store.
 
@@ -70,7 +62,8 @@ class EditSession:
     ``ed.add_*`` / ``ed.remove_*`` call accumulates an edit in the
     in-memory change set.  On ``__exit__`` (clean) the session:
 
-    1. Flushes every dirty chunk via ``Group.batched_writes()``.
+    1. Flushes every dirty chunk via ``Group.batched_writes()``, with every
+       vertex attribute and link attribute aligned to the new rows.
     2. Applies pending cross-chunk-link and object-manifest ops.
     3. Runs ``rebuild_pyramid_from_level`` if ``refresh_pyramid``
        requires it.
@@ -115,40 +108,53 @@ class EditSession:
         # for fail-fast (raises EditError) behaviour.
         self.auto_materialise_links = bool(auto_materialise_links)
 
-        # Per-(level, chunk) builders, lazily filled.  Link edits — intra
-        # and cross-chunk alike — stage into the builder of their record's
+        self._report = EditReport(oid_prefix=self.oid_prefix)
+        # Ids of objects this session created, and where its copy-on-write
+        # copies came from and went.  These outlive a flush.
+        self._fresh: set[tuple[int, int]] = set()
+        self._clones: dict[tuple[int, int], int] = {}
+        self._clone_source: dict[tuple[int, int], int] = {}
+        # (level, source oid) -> {row id: row id in the copy}.
+        self._twins: dict[tuple[int, int], dict[int, int]] = {}
+        self._next_row_id = 0
+        self._flushed = False
+        self._reset()
+
+    def _reset(self) -> None:
+        """Forget everything that only describes unflushed state."""
+        # Per-(level, chunk) builders, lazily filled.  Link edits -- intra
+        # and cross-chunk alike -- stage into the builder of their record's
         # source chunk, so there is no separate pending-link queue.
         self._builders: dict[tuple[int, ChunkCoords], ChunkChangeBuilder] = {}
         # Per-level pending manifest ops, keyed by (level, oid).
         self._manifest_ops: dict[tuple[int, int], ManifestOp] = {}
-        # Per-level manifest cache (lazy, populated on first lookup).
-        self._all_manifests: dict[
-            int, tuple[npt.NDArray[np.int64], list[ObjectManifest]]
-        ] = {}
-        # object id -> row, per level. Built with the manifests, because
-        # the two are only the same when a level stores its objects
-        # densely from zero.
-        self._id_rows: dict[int, dict[int, int]] = {}
-        # Per-level next-available OID (atomic mode appends new OIDs here).
+        # Stored manifests of the objects looked at, by (level, oid).
+        self._manifest_cache: dict[tuple[int, int], ObjectManifest] = {}
+        # Chunks named by any manifest staged, before or after.
+        self._manifest_chunks: set[tuple[int, ChunkCoords]] = set()
+        # Per-level flat manifest table, built only without an owner column.
+        self._csr: dict[int, tuple] = {}
+        # (level, chunk, fragment) -> object ids, for the chunks in
+        # ``_owned_chunks``.
+        self._fragment_owners: dict[tuple[int, ChunkCoords, int], list[int]] = {}
+        self._owned_chunks: set[tuple[int, ChunkCoords]] = set()
+        # Chunks whose referencing link cells are all loaded, and the
+        # loaded cells naming each chunk as (level, source chunk, cell).
+        self._linked: set[tuple[int, ChunkCoords]] = set()
+        self._link_index: dict[tuple[int, ChunkCoords], set] = {}
+        self._bins: dict[int, tuple[int, ...] | None] = {}
         self._next_oid: dict[int, int] = {}
-        # Fragment → OIDs inverted index (lazy, built on first lookup
-        # in ``_fragment_owners_for``).  Keyed by
-        # ``(level, chunk_coords, fragment_index)``.  Kept consistent
-        # with on-disk + pending-op state via surgical updates in
-        # ``_stage_manifest``.
-        self._fragment_owners: dict[
-            tuple[int, ChunkCoords, int], list[int]
-        ] | None = None
-        # Per-level attribute-name cache (populated by
-        # ``relocate._list_attr_names_from_store`` and invalidated when
-        # a new per-vertex attribute is created during the session).
-        self._attr_names_per_level: dict[int, list[str]] = {}
+        # Objects removed, and ids superseded by a copy, per level.
+        self._removed: dict[int, set[int]] = {}
+        self._replaced: dict[int, dict[int, int]] = {}
+        # (level, attribute) -> {oid: value} of per-object attribute edits.
+        self._object_values: dict[tuple[int, str], dict[int, np.ndarray]] = {}
+        self._meta_cache: Any = None
+        self._new_points: list[npt.NDArray] = []
 
-        self._report = EditReport(oid_prefix=self.oid_prefix)
         self._touched_levels: set[int] = set()
         # Levels checked not to have octree chunks (see _check_level).
         self._checked_levels: set[int] = set()
-        self._closed = False
 
     # ------------------------------------------------------------------
     # Context manager
@@ -260,33 +266,34 @@ class EditSession:
         if new_pos is None and not new_attrs:
             return  # noop
 
+        builder = self._builder(ref.level, ref.chunk)
+        builder._check_row(ref.fragment, ref.local)
+        values = {k: np.asarray(v) for k, v in (new_attrs or {}).items()}
+        for name, value in values.items():
+            builder.attribute_rows(name, value, 1)  # name and shape check
+
         if new_pos is None:
             # Pure attribute edit on the existing row; no fragment churn,
             # no manifest changes regardless of atomic flag.
-            builder = self._builder(ref.level, ref.chunk)
-            self._ensure_attrs_loaded(builder, list((new_attrs or {}).keys()))
-            self._overwrite_attributes_in_place(
-                builder, ref.fragment, ref.local,
-                {k: np.asarray(v) for k, v in (new_attrs or {}).items()},
-            )
+            builder.require_tiled()
+            for name, value in values.items():
+                builder.attr_groups[name][ref.fragment][ref.local] = (
+                    builder.attribute_rows(name, value, 1)[0]
+                )
+                builder.attrs_dirty[name] = True
             self._mark_edit(ref.level)
             return
 
-        new_pos_arr = np.asarray(new_pos, dtype=np.float64).reshape(-1)
-        # Detect chunk-cross.
-        new_cc = _chunk_for(self.root, new_pos_arr)
-        if tuple(new_cc) == tuple(ref.chunk):
-            self._edit_vertex_in_chunk(
-                ref, new_pos_arr, new_attrs,
-                atomic=atomic_eff, propagate=prop_eff,
+        new_pos_arr = self._position(new_pos)
+        self._chunk_of(ref.level, new_pos_arr, like=ref.chunk)  # in the grid?
+        for cc, fragment, local in _rows.rows_to_edit(
+            self, ref.level, ref.chunk, ref.fragment, ref.local,
+            atomic=atomic_eff, propagate=prop_eff,
+        ):
+            _rows.move_row(
+                self, ref.level, cc, fragment, local, new_pos_arr, values,
             )
-        else:
-            from zarr_vectors.ops.relocate import relocate_vertex_in_session
-            relocate_vertex_in_session(
-                self, ref, new_pos_arr, new_cc,
-                new_attrs=new_attrs,
-                atomic=atomic_eff, propagate=prop_eff,
-            )
+        self._new_points.append(new_pos_arr)
         self._mark_edit(ref.level)
 
     def remove_vertex(
@@ -296,16 +303,17 @@ class EditSession:
         atomic: bool | None = None,
         propagate_to_objects: PropagateTo | None = None,
     ) -> None:
-        """Remove one vertex row.
+        """Remove one vertex row, its attributes and the links that name it.
 
-        Under ``atomic=True`` this is implemented as a soft-delete:
-        the row stays but every referring object's manifest is updated
-        to skip it (new OIDs allocated for the propagated objects).
-        Under ``atomic=False`` the row is physically deleted; subsequent
-        rows in the fragment shift down and link/manifest indices
-        targeting later rows are rewritten.  Today we only support the
-        atomic path; ``atomic=False`` removal is rejected with a clear
-        error message to avoid silent index drift.
+        Later rows of the chunk shift down and every link record is
+        re-pointed to match.  A polyline, streamline or line stays
+        connected across the gap; a graph, skeleton or mesh loses the
+        edges or faces of the removed vertex.
+
+        Under ``atomic=True`` the objects holding the vertex are first
+        copied to new ids (see ``EditReport.oid_remap``) and the vertex is
+        removed from the copies only.  A vertex no object references is
+        removed where it is.
         """
         atomic_eff = self.atomic if atomic is None else bool(atomic)
         prop_eff = (
@@ -313,25 +321,12 @@ class EditSession:
             if propagate_to_objects is None
             else propagate_to_objects
         )
-        if not atomic_eff:
-            raise EditError(
-                "remove_vertex(atomic=False) requires shifting downstream "
-                "row indices in links and manifests; this destructive path "
-                "is not implemented yet.  Use atomic=True (soft-delete) or "
-                "remove the whole object via remove_object()."
-            )
-        # Atomic soft-delete: update manifests so propagated objects no
-        # longer point at (chunk, fragment, local).  Keep the row on disk
-        # so non-propagated OIDs still see it.
-        affected_oids = self._oids_referencing(ref.level, ref.chunk, ref.fragment)
-        targets = self._select_targets(affected_oids, prop_eff)
-        for oid in targets:
-            manifest = self._get_manifest(ref.level, oid)
-            new_manifest = [
-                (cc, fi) for (cc, fi) in manifest
-                if not (tuple(cc) == tuple(ref.chunk) and fi == ref.fragment)
-            ]
-            self._stage_manifest(ref.level, oid, new_manifest, atomic=True)
+        self._builder(ref.level, ref.chunk)._check_row(ref.fragment, ref.local)
+        for cc, fragment, local in _rows.rows_to_edit(
+            self, ref.level, ref.chunk, ref.fragment, ref.local,
+            atomic=atomic_eff, propagate=prop_eff,
+        ):
+            _rows.remove_row(self, ref.level, cc, fragment, local)
         self._mark_edit(ref.level)
 
     def add_vertex(
@@ -346,51 +341,104 @@ class EditSession:
         """Add a new vertex at ``pos`` to ``level``.
 
         The vertex goes into the chunk that owns ``pos`` (per
-        ``floor(pos / chunk_shape)``) as a new single-row fragment.
+        ``floor(pos / chunk_shape)``) as a new single-row fragment, or
+        into its bin's fragment on a binned point cloud.  A vertex
+        attribute that ``attrs`` does not name is filled: NaN for floats,
+        the minimum for signed integers, the maximum for unsigned ones.
 
         When ``object_id`` is given, the new fragment is appended to
         that object's manifest by default.  Pass ``manifest_position=K``
-        to splice the fragment at index ``K`` of the manifest instead —
+        to splice the fragment at index ``K`` of the manifest instead --
         under ``links_convention="implicit_sequential*"`` this is the
         right way to insert a new vertex into the middle of a sequence
         (e.g. inserting H between C and D in ``[A,B,C,D,E,F]`` so the
         reader reconstructs ``A->B->C->H->D->E->F``).
         """
-        pos_arr = np.asarray(pos, dtype=np.float64).reshape(-1)
-        cc = _chunk_for(self.root, pos_arr)
-        builder = self._builder(level, cc)
-        new_frag = builder.append_fragment(
-            pos_arr[np.newaxis, :],
-            attrs={
-                k: np.atleast_1d(np.asarray(v))
-                for k, v in (attrs or {}).items()
-            },
+        pos_arr = self._position(pos)
+        cc, fragment, local = _rows.add_row(
+            self, level, pos_arr, attrs, object_id, manifest_position,
         )
-        if object_id is not None:
-            manifest = self._get_manifest(level, object_id)
-            entry = (tuple(cc), new_frag)
-            if manifest_position is None:
-                new_manifest = list(manifest) + [entry]
-            else:
-                if manifest_position < 0 or manifest_position > len(manifest):
-                    raise EditError(
-                        f"add_vertex(manifest_position={manifest_position}): "
-                        f"out of range [0, {len(manifest)}] for object "
-                        f"{object_id}"
-                    )
-                new_manifest = (
-                    list(manifest[:manifest_position])
-                    + [entry]
-                    + list(manifest[manifest_position:])
-                )
-            self._stage_manifest(level, object_id, new_manifest, atomic=False)
-        elif manifest_position is not None:
-            raise EditError(
-                "add_vertex(manifest_position=...) requires object_id= "
-                "to identify which manifest to splice into."
-            )
+        self._new_points.append(pos_arr)
         self._mark_edit(level)
-        return VertexRef(level=level, chunk=tuple(cc), fragment=new_frag, local=0)
+        return VertexRef(level=level, chunk=cc, fragment=fragment, local=local)
+
+    def vertex_ref(self, *, level: int, object_id: int, vertex_index: int) -> VertexRef:
+        """Vertex ``vertex_index`` of an object, as this session now has it.
+
+        :meth:`VertexRef.from_object` reads the stored object, which stops
+        matching once the session has moved or removed rows.
+        """
+        if vertex_index < 0:
+            raise EditError(f"vertex_index must be >= 0, got {vertex_index}")
+        cursor = 0
+        for cc, fragment in _rows.get_manifest(self, level, object_id):
+            groups = self._builder(level, cc).vertex_groups
+            if fragment >= len(groups):
+                raise EditError(
+                    f"object {object_id} names fragment {fragment} of chunk "
+                    f"{cc}, which has {len(groups)}"
+                )
+            n = len(groups[fragment])
+            if vertex_index < cursor + n:
+                return VertexRef(
+                    level=level, chunk=cc, fragment=fragment,
+                    local=vertex_index - cursor,
+                )
+            cursor += n
+        raise EditError(
+            f"Object {object_id} has {cursor} vertices; vertex_index="
+            f"{vertex_index} is out of range."
+        )
+
+    def vertex_at(
+        self, *, level: int, pos: npt.ArrayLike, tolerance: float = 0.0,
+    ) -> VertexRef:
+        """The vertex nearest ``pos`` in its chunk, as this session has it."""
+        point = self._position(pos)
+        cc = self._chunk_of(level, point)
+        best: tuple[float, int, int] | None = None
+        for fragment, group in enumerate(self._builder(level, cc).vertex_groups):
+            if not len(group):
+                continue
+            d2 = ((group.astype(np.float64) - point) ** 2).sum(axis=1)
+            local = int(np.argmin(d2))
+            if best is None or d2[local] < best[0]:
+                best = (float(d2[local]), fragment, local)
+        if best is None:
+            raise EditError(f"no vertices in chunk {cc}")
+        if tolerance > 0.0 and best[0] > tolerance * tolerance:
+            raise EditError(
+                f"nearest vertex is {best[0] ** 0.5:.6g} away, > tol={tolerance}"
+            )
+        return VertexRef(level=level, chunk=cc, fragment=best[1], local=best[2])
+
+    def writable_refs(self, ref: VertexRef) -> list[VertexRef]:
+        """The rows an edit of ``ref`` changes under this session's settings.
+
+        Under copy-on-write this makes the copy; the refs point into it.
+        """
+        return [
+            VertexRef(level=ref.level, chunk=cc, fragment=f, local=i)
+            for cc, f, i in _rows.rows_to_edit(
+                self, ref.level, ref.chunk, ref.fragment, ref.local,
+                atomic=self.atomic, propagate=self.propagate_to_objects,
+            )
+        ]
+
+    def writable_object(self, object_id: int, *, level: int = 0) -> int:
+        """The id an edit of ``object_id`` applies to: itself, or its copy."""
+        current = self.current_id(object_id, level=level)
+        if not self.atomic or (level, current) in self._fresh:
+            return current
+        new = _rows.clone_object(self, level, current)
+        self._mark_edit(level)
+        return new
+
+    def current_id(self, object_id: int, *, level: int = 0) -> int:
+        """The id of the copy this session made of ``object_id``, or itself."""
+        while (level, object_id) in self._clones:
+            object_id = self._clones[(level, object_id)]
+        return object_id
 
     # ------------------------------------------------------------------
     # Link edits
@@ -544,12 +592,14 @@ class EditSession:
         *,
         level: int = 0,
         atomic: bool | None = None,
-    ) -> int | None:
+    ) -> None:
+        """Delete an object, here and at every coarser level.
+
+        ``atomic`` is accepted for symmetry with the other edits and has no
+        effect: there is nothing to copy.
+        """
         from zarr_vectors.ops.objects import remove_object_in_session
-        atomic_eff = self.atomic if atomic is None else bool(atomic)
-        return remove_object_in_session(
-            self, oid=oid, level=level, atomic=atomic_eff,
-        )
+        remove_object_in_session(self, oid=oid, level=level)
 
     # ------------------------------------------------------------------
     # Fragment edits
@@ -637,134 +687,67 @@ class EditSession:
         )
 
     # ------------------------------------------------------------------
-    # Internal vertex-edit helpers
+    # Store facts
     # ------------------------------------------------------------------
 
-    def _edit_vertex_in_chunk(
-        self,
-        ref: VertexRef,
-        new_pos: npt.NDArray[np.floating],
-        new_attrs: dict[str, npt.ArrayLike] | None,
-        *,
-        atomic: bool,
-        propagate: PropagateTo,
-    ) -> None:
-        builder = self._builder(ref.level, ref.chunk)
-        if not atomic:
-            # Minimal overwrite — row indices stay; manifests untouched.
-            self._ensure_attrs_loaded(
-                builder, list((new_attrs or {}).keys()),
-            )
-            builder.overwrite_vertex_row(
-                ref.fragment, ref.local, new_pos,
-                new_attrs={
-                    k: np.asarray(v) for k, v in (new_attrs or {}).items()
-                },
-            )
-            return
+    def _root_meta(self) -> Any:
+        if self._meta_cache is None:
+            from zarr_vectors.core.metadata import RootMetadata
 
-        # Atomic: append a new single-row fragment, update propagated
-        # object manifests to point at it.
-        attrs_dict: dict[str, npt.NDArray] = {}
-        if new_attrs:
-            for name, val in new_attrs.items():
-                attrs_dict[name] = np.atleast_1d(np.asarray(val))
-        new_frag = builder.append_fragment(
-            new_pos[np.newaxis, :],
-            attrs=attrs_dict or None,
-        )
+            self._meta_cache = RootMetadata.from_dict(self.root.attrs.to_dict())
+        return self._meta_cache
 
-        affected_oids = self._oids_referencing(
-            ref.level, ref.chunk, ref.fragment,
-        )
-        targets = self._select_targets(affected_oids, propagate)
-        for oid in targets:
-            manifest = self._get_manifest(ref.level, oid)
-            new_manifest = [
-                (tuple(ref.chunk), new_frag) if (
-                    tuple(cc) == tuple(ref.chunk) and fi == ref.fragment
-                ) else (cc, fi)
-                for (cc, fi) in manifest
-            ]
-            self._stage_manifest(
-                ref.level, oid, new_manifest, atomic=True,
+    def _chunk_shape(self, level: int) -> tuple[float, ...]:
+        from zarr_vectors.core.metadata import get_level_chunk_shape
+        from zarr_vectors.core.store import read_level_metadata
+
+        return tuple(get_level_chunk_shape(
+            self._root_meta(), read_level_metadata(self.root, level),
+        ))
+
+    def _position(self, pos: npt.ArrayLike) -> npt.NDArray[np.float64]:
+        arr = np.asarray(pos, dtype=np.float64).reshape(-1)
+        ndim = self._root_meta().sid_ndim
+        if arr.size != ndim or not np.all(np.isfinite(arr)):
+            raise EditError(f"a position is {ndim} finite numbers; got {arr.tolist()}")
+        return arr
+
+    def _chunk_of(
+        self, level: int, pos: npt.NDArray, *, like: ChunkCoords | None = None,
+    ) -> ChunkCoords:
+        """The chunk key that owns ``pos``, refusing one outside the grid.
+
+        ``like`` supplies the leading (attribute) axis of a level chunked
+        by an attribute; without it such a level is refused.
+        """
+        from zarr_vectors.core.group import _coords_in_bounds
+        from zarr_vectors.core.store import get_resolution_level
+        from zarr_vectors.spatial.chunking import compute_chunk_coords
+
+        shape = self._chunk_shape(level)
+        cc = tuple(int(c) for c in compute_chunk_coords(pos, shape))
+        node = get_resolution_level(self.root, level)._sharded_chunk_array("vertices")
+        if node is not None and len(node.shape) > len(cc):
+            if like is None:
+                raise EditError(
+                    f"level {level} is chunked by an attribute; a new vertex "
+                    f"has no bin to go in"
+                )
+            cc = tuple(like[:len(node.shape) - len(cc)]) + cc
+        if node is not None and not _coords_in_bounds(cc, node.shape):
+            raise EditError(
+                f"position {pos.tolist()} is in chunk {cc}, outside the "
+                f"store's chunk grid {node.shape}; rewrite the store with "
+                f"larger bounds"
             )
-
-    def _overwrite_attributes_in_place(
-        self,
-        builder: ChunkChangeBuilder,
-        fragment: int,
-        local: int,
-        attrs: dict[str, npt.NDArray],
-    ) -> None:
-        for name, val in attrs.items():
-            attr_list = builder.attr_groups.get(name)
-            if attr_list is None:
-                continue
-            attr_list[fragment][local] = val.astype(
-                builder.attr_dtype.get(name, np.float32),
-                copy=False,
-            )
-            builder.attrs_dirty[name] = True
-
-    def _ensure_attrs_loaded(
-        self,
-        builder: ChunkChangeBuilder,
-        names: Iterable[str],
-    ) -> None:
-        for name in names:
-            builder.require_attribute(self.root, name)
+        return cc
 
     # ------------------------------------------------------------------
     # Manifest / OID bookkeeping
     # ------------------------------------------------------------------
 
-    def _all_manifests_for(
-        self, level: int,
-    ) -> tuple[npt.NDArray[np.int64], list[ObjectManifest]]:
-        """``(ids, manifests)`` for a level, read once per session.
-
-        The ids are returned rather than implied: the manifest list is
-        in row order, and an object id equals its row only while the
-        level numbers its objects densely from zero.
-        """
-        if level in self._all_manifests:
-            return self._all_manifests[level]
-        from zarr_vectors.core.arrays import read_object_manifest_rows
-        self._check_level(level)
-        from zarr_vectors.core.store import get_resolution_level
-        level_group = get_resolution_level(self.root, level)
-        try:
-            ids, manifests = read_object_manifest_rows(level_group)
-        except Exception:
-            ids, manifests = np.zeros(0, dtype=np.int64), []
-        self._all_manifests[level] = (ids, manifests)
-        # The next free id, not the next free row: allocating at the row
-        # count would collide with any id at or above it.
-        self._next_oid[level] = (
-            int(ids.max()) + 1 if ids.size else 0
-        )
-        self._id_rows[level] = {int(o): r for r, o in enumerate(ids.tolist())}
-        return ids, manifests
-
-    def _row_of(self, level: int, oid: int) -> int | None:
-        """Row holding ``oid`` at ``level``, or ``None`` if absent."""
-        self._all_manifests_for(level)
-        return self._id_rows.get(level, {}).get(int(oid))
-
     def _get_manifest(self, level: int, oid: int) -> ObjectManifest:
-        # Honour any pending in-session edit for this OID first.
-        pending = self._manifest_ops.get((level, oid))
-        if pending is not None and pending.new_manifest is not None:
-            return list(pending.new_manifest)
-        _ids, manifests = self._all_manifests_for(level)
-        row = self._row_of(level, oid)
-        if row is None:
-            raise EditError(
-                f"object_id {oid} is not at level {level} "
-                f"(have {len(manifests)} object(s))"
-            )
-        return list(manifests[row])
+        return _rows.get_manifest(self, level, oid)
 
     def _oids_referencing(
         self,
@@ -772,129 +755,10 @@ class EditSession:
         chunk: ChunkCoords,
         fragment: int,
     ) -> list[int]:
-        """Return the OIDs whose manifest references ``(chunk, fragment)``.
-
-        Backed by the lazily-built ``_fragment_owners`` index — O(1)
-        per lookup after the first call in a session, vs the previous
-        O(N_objects × manifest_len) per-call scan.  The index is kept
-        consistent with pending-op state via surgical updates in
-        :meth:`_stage_manifest`.
-        """
-        chunk_t = tuple(int(c) for c in chunk)
-        # Prefer the stored column when nothing in this session has
-        # touched the level's manifests. It answers in one cell read,
-        # where building the index decodes every manifest in the level
-        # -- which is what dominates a one-shot edit on a large store.
-        # Once an op is staged the on-disk answer is stale by
-        # definition, so the in-memory index takes over.
-        if self._fragment_owners is None and not any(
-            lvl == level for lvl, _oid in self._manifest_ops
-        ):
-            stored = self._stored_fragment_owners(level, chunk_t, int(fragment))
-            if stored is not None:
-                return stored
-        index = self._build_fragment_owners(level)
-        return list(index.get((level, chunk_t, int(fragment)), ()))
-
-    def _stored_fragment_owners(
-        self, level: int, chunk: ChunkCoords, fragment: int,
-    ) -> list[int] | None:
-        """The owner column's answer, or ``None`` to fall back to a scan.
-
-        ``None`` covers a level with no column and a fragment marked as
-        shared between objects, which one integer cannot name.
-        """
-        from zarr_vectors.core.arrays import read_fragment_owners
-        from zarr_vectors.core.store import get_resolution_level
-
-        try:
-            level_group = get_resolution_level(self.root, level)
-            return read_fragment_owners(level_group, chunk, fragment)
-        except Exception:
-            return None
-
-    def _fragment_owners_for(
-        self,
-        level: int,
-        chunk: ChunkCoords,
-        fragment: int,
-    ) -> list[int]:
-        """Public-flavoured alias of :meth:`_oids_referencing`."""
-        return self._oids_referencing(level, chunk, fragment)
-
-    def _build_fragment_owners(
-        self,
-        level: int,
-    ) -> dict[tuple[int, ChunkCoords, int], list[int]]:
-        """Return the fragment-owners index, building it on first call.
-
-        The index is keyed by ``(level, chunk_coords, fragment_idx)``
-        and maps to a list of OIDs whose manifest references that
-        fragment.  Built from the already-cached
-        ``_all_manifests_for(level)`` result, so the first lookup pays
-        the on-disk read once; subsequent lookups are O(1).
-
-        The index covers *all* known levels — when a new level is
-        requested, that level's manifests are folded in alongside the
-        existing entries.
-        """
-        if self._fragment_owners is None:
-            self._fragment_owners = {}
-        index = self._fragment_owners
-        # Has this level already been folded in?  Cheapest sentinel:
-        # we add a marker entry so subsequent calls are a constant-time
-        # dict-membership check.
-        marker = (level, _LEVEL_MARKER_CHUNK, -1)
-        if marker in index:
-            return index
-        index[marker] = []  # sentinel — must not collide with real keys
-        ids, manifests = self._all_manifests_for(level)
-        for oid, manifest in zip(ids.tolist(), manifests):
-            for cc, fi in manifest:
-                key = (level, tuple(int(c) for c in cc), int(fi))
-                index.setdefault(key, []).append(oid)
-        return index
-
-    def _index_apply_manifest_delta(
-        self,
-        level: int,
-        oid: int,
-        old_manifest: ObjectManifest,
-        new_manifest: ObjectManifest,
-    ) -> None:
-        """Surgically update ``_fragment_owners`` for one manifest write.
-
-        Removes ``oid`` from entries that appear in ``old_manifest`` but
-        not in ``new_manifest``; adds it to entries that appear in
-        ``new_manifest`` but not in ``old_manifest``.  Entries present
-        in both are untouched.  Atomic-mode callers pass the new-OID's
-        old manifest as ``[]`` (treat the whole new manifest as added).
-
-        No-op when the index hasn't been built yet for ``level`` — the
-        first lookup will build a fresh index from the cached manifests
-        plus any pending ops applied at that point.
-        """
-        if self._fragment_owners is None:
-            return
-        marker = (level, _LEVEL_MARKER_CHUNK, -1)
-        if marker not in self._fragment_owners:
-            return  # level not folded in yet; nothing to keep consistent
-        old_set = {
-            (tuple(int(c) for c in cc), int(fi)) for cc, fi in old_manifest
-        }
-        new_set = {
-            (tuple(int(c) for c in cc), int(fi)) for cc, fi in new_manifest
-        }
-        for cc, fi in old_set - new_set:
-            key = (level, cc, fi)
-            lst = self._fragment_owners.get(key)
-            if lst and oid in lst:
-                lst.remove(int(oid))
-                if not lst:
-                    del self._fragment_owners[key]
-        for cc, fi in new_set - old_set:
-            key = (level, cc, fi)
-            self._fragment_owners.setdefault(key, []).append(int(oid))
+        """Return the OIDs whose manifest references ``(chunk, fragment)``."""
+        return _rows.owners_of(
+            self, level, tuple(int(c) for c in chunk), int(fragment),
+        )
 
     def _select_targets(
         self,
@@ -920,63 +784,44 @@ class EditSession:
         allocator and leave the original OID's manifest untouched;
         record the remap.  Under ``atomic=False`` overwrite the
         manifest at ``oid``.
-
-        Keeps the lazily-built fragment-owners index consistent via a
-        surgical diff so it survives the whole session.
         """
         new_mani: ObjectManifest = list(new_manifest or [])
         if atomic:
             new_oid = self._allocate_atomic_oid(level)
-            self._manifest_ops[(level, new_oid)] = ManifestOp(
-                level=level, object_id=new_oid,
-                new_manifest=new_mani, new_oid=new_oid,
-            )
+            _rows.set_manifest(self, level, new_oid, new_mani)
+            self._fresh.add((level, new_oid))
+            self._clone_source[(level, new_oid)] = int(oid)
+            self._replaced.setdefault(level, {})[int(oid)] = new_oid
             self._report.oid_remap[int(oid)] = int(new_oid)
-            # Index update: the new OID inherits all of ``new_mani``'s
-            # entries; the source OID's entries are unchanged.
-            self._index_apply_manifest_delta(
-                level, int(new_oid),
-                old_manifest=[],
-                new_manifest=new_mani,
-            )
         else:
-            # Capture the pre-edit manifest for the diff before
-            # overwriting the op store.  Honour any pending in-session
-            # op at this OID (chains of non-atomic edits compose).
-            pending = self._manifest_ops.get((level, oid))
-            if pending is not None and pending.new_manifest is not None:
-                old_mani = list(pending.new_manifest)
-            else:
-                _ids, manifests = self._all_manifests_for(level)
-                row = self._row_of(level, oid)
-                old_mani = [] if row is None else list(manifests[row])
-            self._manifest_ops[(level, oid)] = ManifestOp(
-                level=level, object_id=oid,
-                new_manifest=new_mani, new_oid=None,
-            )
-            self._index_apply_manifest_delta(
-                level, int(oid),
-                old_manifest=old_mani,
-                new_manifest=new_mani,
-            )
+            _rows.set_manifest(self, level, oid, new_mani)
 
     def _allocate_atomic_oid(self, level: int) -> int:
         """Return the next atomic OID for ``level``.
 
-        Without an ``oid_prefix`` this is ``len(manifests)`` and
+        Without an ``oid_prefix`` this is one past the largest id and
         increments by 1 each call.  With an ``oid_prefix`` it skips to
         the next OID in the prefix's residue class so two cooperating
         sessions with disjoint prefixes never collide.
         """
-        self._all_manifests_for(level)  # populates _next_oid
-        if self.oid_prefix is None:
-            new_oid = self._next_oid[level]
-            self._next_oid[level] = new_oid + 1
-            return new_oid
-        new_oid = self.oid_prefix.next_after(self._next_oid[level])
-        # Advance the next-free cursor past the allocated OID.  Sparse
-        # slots between the previous cursor and ``new_oid`` stay empty
-        # (write_object_index fills them with empty manifests).
+        if level not in self._next_oid:
+            from zarr_vectors.core.arrays import (
+                object_row_count,
+                read_object_id_table,
+            )
+            from zarr_vectors.core.store import get_resolution_level
+
+            level_group = get_resolution_level(self.root, level)
+            table = read_object_id_table(level_group)
+            self._next_oid[level] = (
+                int(table.max()) + 1 if table is not None and table.size
+                else object_row_count(level_group)
+            )
+        new_oid = self._next_oid[level]
+        if self.oid_prefix is not None:
+            new_oid = self.oid_prefix.next_after(new_oid)
+        # Sparse slots between the previous cursor and ``new_oid`` stay
+        # empty (write_object_index fills them with empty manifests).
         self._next_oid[level] = new_oid + 1
         return new_oid
 
@@ -999,15 +844,29 @@ class EditSession:
         if existing is not None:
             return existing
         self._check_level(level)
-        builder = ChunkChangeBuilder.from_disk(self.root, level, key[1])
+        builder = ChunkChangeBuilder.from_disk(
+            self.root, level, key[1], new_ids=self._row_ids,
+        )
+        builder.on_links_loaded = self._index_links
         self._builders[key] = builder
         return builder
+
+    def _row_ids(self, n: int) -> npt.NDArray[np.int64]:
+        start = self._next_row_id
+        self._next_row_id += n
+        return np.arange(start, start + n, dtype=np.int64)
+
+    def _index_links(self, builder: ChunkChangeBuilder, cell: Any) -> None:
+        handle = (builder.level, builder.chunk, cell)
+        for level, chunk in _rows._cell_ends(self, builder, cell):
+            self._link_index.setdefault((level, chunk), set()).add(handle)
 
     def _mark_edit(self, level: int) -> None:
         self._check_level(level)
         self._touched_levels.add(level)
         self._report.n_edits += 1
         if self.refresh_pyramid is True:
+            self._write_pending()
             self._refresh_now(level)
 
     # ------------------------------------------------------------------
@@ -1018,25 +877,52 @@ class EditSession:
         """Write every pending edit to disk and (if applicable) commit.
 
         Returns the cumulative :class:`EditReport`.  Idempotent: calling
-        ``flush`` a second time is a no-op once everything is clean.
+        ``flush`` a second time is a no-op once everything is clean.  The
+        session stays usable, and later edits are written by the next
+        flush.
         """
-        if self._closed:
+        if self._flushed and not (
+            self._touched_levels or self._manifest_ops or self._object_values
+            or any(b.is_dirty() for b in self._builders.values())
+        ):
             return self._report
 
-        # 1. Apply dirty chunks via batched_writes for parallelism.
+        from zarr_vectors.core.store import commit, list_resolution_levels
+
+        touched = set(self._touched_levels)
+        self._write_pending()
+
+        # Pyramid refresh.
+        if self.refresh_pyramid == "batch" and touched:
+            self._refresh_now(min(touched))
+        elif self.refresh_pyramid is False and touched:
+            self._report.dirty_pyramid_levels = [
+                lv for lv in list_resolution_levels(self.root) if lv > min(touched)
+            ]
+
+        # Commit (icechunk-only).
+        self._report.snapshot_id = commit(self.root, self.message)
+        self._flushed = True
+        return self._report
+
+    def _write_pending(self) -> None:
+        """Write the change set to the store and start an empty one."""
+        from zarr_vectors.constants import FRAGMENT_ATTRIBUTES
         from zarr_vectors.core.arrays import (
+            FRAGMENT_OWNER_ATTR,
+            FRAGMENT_OWNER_NONE,
+            FRAGMENT_OWNER_SHARED,
+            create_link_attributes_array,
             create_links_array,
             finalize_links,
             write_chunk_attributes,
+            write_chunk_fragment_attributes,
+            write_chunk_link_attributes,
             write_chunk_links,
             write_chunk_vertices,
         )
-        from zarr_vectors.core.store import commit, get_resolution_level
-
-        # Link families whose cells this flush rewrote.  Per-cell writes
-        # don't maintain the family-wide counts, so each needs one
-        # finalize_links pass once every cell is on disk.
-        touched_link_families: set[tuple[int, int]] = set()
+        from zarr_vectors.core.paths import intra_offsets, link_attributes_path
+        from zarr_vectors.core.store import get_resolution_level
 
         # Check every level about to be written before writing any.
         pending_levels = (
@@ -1046,7 +932,60 @@ class EditSession:
         )
         for level in sorted(pending_levels):
             self._check_level(level)
+        levels = {lv: get_resolution_level(self.root, lv) for lv in pending_levels}
 
+        # The stored owner column, where a level has one, follows every
+        # chunk whose fragments or manifests changed.
+        owned = {
+            lv for lv, group in levels.items()
+            if group.array_exists(f"{FRAGMENT_ATTRIBUTES}/{FRAGMENT_OWNER_ATTR}")
+        }
+        stale = {k for k, b in self._builders.items() if b.vertices_dirty}
+        for level, cc in sorted(stale | self._manifest_chunks):
+            if level not in owned:
+                continue
+            builder = self._builder(level, cc)
+            column = []
+            for f in range(len(builder.vertex_groups)):
+                held = self._oids_referencing(level, cc, f)
+                column.append(
+                    FRAGMENT_OWNER_NONE if not held
+                    else held[0] if len(held) == 1 else FRAGMENT_OWNER_SHARED
+                )
+            builder.fragment_attrs[FRAGMENT_OWNER_ATTR] = np.asarray(column, np.int64)
+            builder.fragment_attrs_dirty[FRAGMENT_OWNER_ATTR] = True
+
+        # Link arrays first: a cell the family may never have held before
+        # needs its array stamped with the family's policy, so the reader
+        # decodes it at the right width.
+        new_families: set[int] = set()
+        for (level, cc), builder in self._builders.items():
+            level_group = levels.get(level) or get_resolution_level(self.root, level)
+            for cell in set(builder.links_dirty) | set(builder.link_attrs_dirty):
+                delta, offsets = cell
+                link_width, directed, store = builder.link_policy[cell]
+                if offsets is None:
+                    offsets = intra_offsets(len(cc), link_width)
+                if not level_group.array_exists("links"):
+                    new_families.add(level)
+                create_links_array(
+                    level_group, link_width, dtype="int64", delta=delta,
+                    sid_ndim=len(cc), offsets=offsets, directed=directed,
+                    store=store, exist_ok=True,
+                )
+                for name, groups in builder.link_attrs.get(cell, {}).items():
+                    if level_group.array_exists(
+                        link_attributes_path(name, delta, offsets)
+                    ):
+                        continue
+                    create_link_attributes_array(
+                        level_group, name, dtype=groups[0].dtype.name,
+                        delta=delta, sid_ndim=len(cc), link_width=link_width,
+                        offsets=offsets, row_shape=groups[0].shape[1:],
+                    )
+
+        touched_link_families: set[tuple[int, int]] = set()
+        vertex_change: dict[int, int] = {}
         with self.root.batched_writes():
             for (level, cc), builder in self._builders.items():
                 if not builder.is_dirty():
@@ -1057,90 +996,180 @@ class EditSession:
                         level_group, cc, builder.vertex_groups,
                         dtype=builder.vertex_dtype,
                     )
-                for cell, dirty in builder.links_dirty.items():
-                    if not dirty:
-                        continue
+                    vertex_change[level] = vertex_change.get(level, 0) + (
+                        sum(len(g) for g in builder.vertex_groups)
+                        - builder.disk_rows
+                    )
+                for cell in set(builder.links_dirty) | set(builder.link_attrs_dirty):
                     delta, offsets = cell
-                    link_width, directed, store = builder.link_policy.get(
-                        cell, (2, False, "canonical"),
-                    )
-                    if offsets is not None:
-                        # A cell the family may never have held before;
-                        # stamp the array with the family's policy so the
-                        # reader decodes it at the right width.
-                        create_links_array(
-                            level_group, link_width, dtype="int64",
-                            delta=delta, sid_ndim=len(cc), offsets=offsets,
-                            directed=directed, store=store, exist_ok=True,
+                    link_width = builder.link_policy[cell][0]
+                    if builder.links_dirty.get(cell):
+                        write_chunk_links(
+                            level_group, cc, builder.link_groups[cell],
+                            delta=delta, offsets=offsets, link_width=link_width,
                         )
-                    write_chunk_links(
-                        level_group, cc, builder.link_groups[cell],
-                        delta=delta, offsets=offsets, link_width=link_width,
-                    )
-                    touched_link_families.add((level, delta))
+                        touched_link_families.add((level, delta))
+                    for name, groups in builder.link_attrs.get(cell, {}).items():
+                        write_chunk_link_attributes(
+                            level_group, name, cc, groups, dtype=groups[0].dtype,
+                            delta=delta, offsets=offsets, link_width=link_width,
+                        )
                 for name, dirty in builder.attrs_dirty.items():
                     if not dirty:
                         continue
                     write_chunk_attributes(
                         level_group, name, cc, builder.attr_groups[name],
-                        dtype=builder.attr_dtype.get(name, np.float32),
+                        dtype=builder.attr_dtype[name],
                     )
-                self._report.touched_chunks.append((level, tuple(cc)))
+                for name, dirty in builder.fragment_attrs_dirty.items():
+                    if dirty:
+                        column = builder.fragment_attrs[name]
+                        write_chunk_fragment_attributes(
+                            level_group, name, cc, column, dtype=column.dtype,
+                        )
+                if (level, tuple(cc)) not in self._report.touched_chunks:
+                    self._report.touched_chunks.append((level, tuple(cc)))
 
-        # 2. Reconcile each touched family's counts.  Outside the batch so
+        # Reconcile each touched family's counts.  Outside the batch so
         # the scan sees every cell this flush wrote.
         for level, delta in sorted(touched_link_families):
             finalize_links(get_resolution_level(self.root, level), delta=delta)
 
-        # 3. Apply manifest ops grouped by level.
         self._flush_manifest_ops()
+        self._flush_object_tables()
+        self._flush_level_facts(vertex_change, new_families)
 
-        # 4. Pyramid refresh.
-        if self.refresh_pyramid == "batch" and self._touched_levels:
-            min_level = min(self._touched_levels)
-            self._refresh_now(min_level)
-        elif self.refresh_pyramid is False and self._touched_levels:
-            min_level = min(self._touched_levels)
-            from zarr_vectors.core.store import list_resolution_levels
-            all_levels = list_resolution_levels(self.root)
-            self._report.dirty_pyramid_levels = [
-                lv for lv in all_levels if lv > min_level
-            ]
-
-        # 5. Commit (icechunk-only).
-        snapshot = commit(self.root, self.message)
-        self._report.snapshot_id = snapshot
-
-        self._closed = True
-        return self._report
+        touched = self._touched_levels
+        self._reset()
+        self._touched_levels = touched if self.refresh_pyramid != True else set()  # noqa: E712
 
     def _flush_manifest_ops(self) -> None:
         if not self._manifest_ops:
             return
         from zarr_vectors.core.arrays import patch_object_manifests
-        from zarr_vectors.core.metadata import RootMetadata
         from zarr_vectors.core.store import get_resolution_level
 
-        meta = RootMetadata.from_dict(self.root.attrs.to_dict())
-        sid_ndim = meta.sid_ndim
+        sid_ndim = self._root_meta().sid_ndim
 
         # Group ops by level.
         from collections import defaultdict
-        by_level: dict[int, list[ManifestOp]] = defaultdict(list)
+        by_level: dict[int, dict[int, ObjectManifest]] = defaultdict(dict)
         for op in self._manifest_ops.values():
-            by_level[op.level].append(op)
+            by_level[op.level][int(op.object_id)] = list(op.new_manifest or [])
 
-        for level, ops in by_level.items():
+        for level, updates in by_level.items():
             level_group = get_resolution_level(self.root, level)
             # Only the rows this flush actually changed. Rebuilding the
             # whole index instead made a single-vertex edit cost the
             # object count: 3.3s and 414 MB on a 400,000-object store,
             # for one changed row.
-            updates: dict[int, list[tuple[ChunkCoords, int]]] = {}
-            for op in ops:
-                oid = op.new_oid if op.new_oid is not None else op.object_id
-                updates[int(oid)] = list(op.new_manifest or [])
             patch_object_manifests(level_group, updates, sid_ndim)
+
+    def _flush_object_tables(self) -> None:
+        """Object attributes and group memberships of new and removed ids."""
+        from zarr_vectors.constants import GROUPS, OBJECT_ATTRIBUTES
+        from zarr_vectors.core.arrays import (
+            object_ids_for_rows,
+            object_row_count,
+            object_rows_for_ids,
+            read_all_groupings,
+            read_object_attribute_present_mask,
+            read_object_attributes,
+            write_groupings,
+            write_object_attributes,
+        )
+        from zarr_vectors.core.store import get_resolution_level
+
+        levels = (
+            {lv for lv, _ in self._manifest_ops}
+            | {lv for lv, _ in self._object_values}
+            | set(self._removed)
+        )
+        for level in sorted(levels):
+            level_group = get_resolution_level(self.root, level)
+            names = (
+                list(level_group[OBJECT_ATTRIBUTES].children())
+                if level_group.array_exists(OBJECT_ATTRIBUTES) else []
+            )
+            n_rows = object_row_count(level_group)
+            for name in names:
+                node = level_group.zarr_group[f"{OBJECT_ATTRIBUTES}/{name}"]
+                length = int(node.shape[0])
+                if length < n_rows:
+                    # A row for each appended object: its source's value
+                    # for a copy, the column's fill otherwise.
+                    block = np.full(
+                        (n_rows - length, *node.shape[1:]), node.fill_value, node.dtype,
+                    )
+                    ids = object_ids_for_rows(level_group, range(length, n_rows))
+                    for i, oid in enumerate(ids.tolist()):
+                        source = self._clone_source.get((level, oid))
+                        if source is None:
+                            continue
+                        _found, rows = object_rows_for_ids(level_group, [source])
+                        if rows.size and rows[0] < length:
+                            block[i] = node[int(rows[0])]
+                    write_object_attributes(
+                        level_group, name, block, mode="append", at=length,
+                    )
+                values = self._object_values.get((level, name))
+                if values:
+                    level_group = get_resolution_level(self.root, level)
+                    arr = np.array(read_object_attributes(level_group, name))
+                    mask = read_object_attribute_present_mask(level_group, name)
+                    for oid, value in values.items():
+                        _found, rows = object_rows_for_ids(level_group, [oid])
+                        arr[rows[0]] = value
+                        if mask is not None:
+                            mask[rows[0]] = 1
+                    write_object_attributes(level_group, name, arr, present_mask=mask)
+
+            removed = self._removed.get(level, set())
+            replaced = self._replaced.get(level, {})
+            if (removed or replaced) and level_group.array_exists(GROUPS):
+                groups = {}
+                changed = False
+                for gid, members in enumerate(read_all_groupings(level_group)):
+                    hit = any(m in members for m in (*removed, *replaced))
+                    changed |= hit
+                    groups[gid] = [
+                        replaced.get(m, m) for m in members if m not in removed
+                    ] if hit else members
+                if changed:
+                    write_groupings(level_group, groups)
+
+    def _flush_level_facts(
+        self, vertex_change: dict[int, int], new_families: set[int],
+    ) -> None:
+        """Vertex counts, the store's bounds and each level's array list."""
+        from zarr_vectors.core.store import (
+            get_resolution_level,
+            update_level_metadata,
+        )
+
+        for level, change in vertex_change.items():
+            level_group = get_resolution_level(self.root, level)
+            count = (level_group.attrs.to_dict().get("zarr_vectors") or {}).get(
+                "vertex_count",
+            )
+            if change and count is not None and count + change >= 0:
+                update_level_metadata(level_group, vertex_count=count + change)
+        for level in new_families:
+            from zarr_vectors.building import refresh_arrays_present
+
+            refresh_arrays_present(get_resolution_level(self.root, level))
+        if not self._new_points:
+            return
+        block = dict(self.root.attrs.to_dict().get("zarr_vectors", {}))
+        bounds = block.get("bounds")
+        if not bounds:
+            return
+        points = np.stack(self._new_points)
+        low = np.minimum(bounds[0], points.min(axis=0)).tolist()
+        high = np.maximum(bounds[1], points.max(axis=0)).tolist()
+        if [low, high] != [list(bounds[0]), list(bounds[1])]:
+            block["bounds"] = [low, high]
+            self.root.attrs.update({"zarr_vectors": block})
 
     def _refresh_now(self, source_level: int) -> None:
         from zarr_vectors.ops.refresh import rebuild_pyramid_from_level
@@ -1149,9 +1178,8 @@ class EditSession:
     def _discard(self) -> None:
         from zarr_vectors.core.store import discard_changes
         discard_changes(self.root)
-        self._builders.clear()
-        self._manifest_ops.clear()
-        self._closed = True
+        self._reset()
+        self._flushed = True
 
 
 # ======================================================================
@@ -1215,7 +1243,7 @@ def remove_vertex(
     propagate_to_objects: PropagateTo = "all",
     message: str = "remove_vertex",
 ) -> EditReport:
-    """Remove one vertex (soft-delete under ``atomic=True``)."""
+    """Remove one vertex; see :meth:`EditSession.remove_vertex`."""
     with EditSession(
         root,
         atomic=atomic,
@@ -1458,16 +1486,6 @@ def split_fragment(
 # ======================================================================
 # Internal helpers
 # ======================================================================
-
-def _chunk_for(root: Group, pos: npt.NDArray[np.floating]) -> ChunkCoords:
-    """Return ``floor(pos / chunk_shape)`` as a tuple."""
-    from zarr_vectors.core.metadata import RootMetadata
-    from zarr_vectors.spatial.chunking import compute_chunk_coords
-
-    meta = RootMetadata.from_dict(root.attrs.to_dict())
-    chunk_shape = tuple(meta.chunk_shape)
-    return compute_chunk_coords(np.asarray(pos, dtype=np.float64), chunk_shape)
-
 
 def _coerce_oid_prefix(
     spec: OidPrefix | tuple[str, int] | tuple[int, int] | None,

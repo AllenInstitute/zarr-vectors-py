@@ -108,9 +108,9 @@ def test_vacuum_reports_unreferenced_fragments(store):
     assert report.dropped_fragments_per_chunk
 
 
-def test_an_edit_session_agrees_with_the_scan(store):
+def test_an_edit_session_agrees_with_the_scan(store, monkeypatch):
     """The column is an optimisation, so it must give the same answer."""
-    from zarr_vectors.ops import EditSession
+    from zarr_vectors.ops import EditSession, _rows
 
     build_fragment_owner_index(store)
     level = get_resolution_level(open_store(store), 0)
@@ -123,7 +123,8 @@ def test_an_edit_session_agrees_with_the_scan(store):
     with EditSession(open_store(store, mode="r+")) as session:
         from_column = session._oids_referencing(0, cc, int(fi))
         # Force the scan and compare.
-        session._fragment_owners = None
-        session._build_fragment_owners(0)
+        session._fragment_owners.clear()
+        session._owned_chunks.clear()
+        monkeypatch.setattr(_rows, "_owner_column", lambda level_group, chunk: None)
         from_scan = session._oids_referencing(0, cc, int(fi))
     assert from_column == from_scan == [oid]

@@ -11,10 +11,9 @@ Atomic semantics (consistent with Iteration 1):
 - ``atomic=True``  → the edited object becomes a **new OID**, original
   manifest at ``oid`` is left intact.  Caller gets the new OID via
   ``EditReport.oid_remap``.
-- ``atomic=False`` → overwrite manifest at ``oid``.  Destructive
-  remove (``remove_object(atomic=False)``) is rejected for the same
-  reason ``remove_vertex(atomic=False)`` is: physical fragment purge
-  would require global manifest re-scanning that we don't do yet.
+- ``atomic=False`` → overwrite manifest at ``oid``.
+
+Removing an object is destructive under either setting.
 """
 
 from __future__ import annotations
@@ -25,6 +24,7 @@ import numpy as np
 import numpy.typing as npt
 
 from zarr_vectors.exceptions import EditError
+from zarr_vectors.ops import _rows
 from zarr_vectors.ops.refs import ObjectRef
 from zarr_vectors.spatial.chunking import assign_chunks
 from zarr_vectors.typing import ChunkCoords, ObjectManifest
@@ -98,14 +98,8 @@ def add_object_in_session(
         i = j
 
     new_oid = session._allocate_atomic_oid(level)
-    session._manifest_ops[(level, new_oid)] = _make_manifest_op(
-        level=level, new_oid=new_oid, manifest=manifest,
-    )
-    session._index_apply_manifest_delta(
-        level, int(new_oid),
-        old_manifest=[],
-        new_manifest=manifest,
-    )
+    _rows.set_manifest(session, level, new_oid, manifest)
+    session._fresh.add((level, new_oid))
     session._mark_edit(level)
     return ObjectRef(level=level, object_id=int(new_oid))
 
@@ -142,36 +136,47 @@ def remove_object_in_session(
     *,
     oid: int,
     level: int,
-    atomic: bool,
-) -> int | None:
-    """Soft-delete (atomic) or in-place tombstone (non-atomic) an OID.
+) -> None:
+    """Delete an object from ``level`` and from the coarser levels.
 
-    Both paths write an empty manifest — the difference is whether the
-    write lands at a fresh OID (atomic) or overwrites ``oid``.
+    Its manifest is emptied and the rows no other object references are
+    deleted, with their attributes and links.  There is no copy-on-write
+    form: the object is gone from reads at this id.
+
+    A coarser level that keeps object ids loses the object too.  One that
+    does not cannot be edited to match, so the call is refused unless the
+    session rebuilds the pyramid (``refresh_pyramid``).
     """
-    if not atomic:
-        # Destructive remove: the manifest at ``oid`` becomes empty.
-        # The fragments it solely owned are not purged this iteration —
-        # that would require global manifest re-scanning (a vacuum job).
-        # Document this in the docstring; we still allow the soft
-        # variant via atomic=True which is the recommended path.
-        pass
-    session._stage_manifest(level, oid, [], atomic=atomic)
-    session._mark_edit(level)
-    if atomic:
-        return session._report.oid_remap.get(int(oid))
-    return None
-
-
-def _make_manifest_op(*, level: int, new_oid: int, manifest: ObjectManifest):
-    """Build a ManifestOp for the add_object path."""
-    from zarr_vectors.ops.change_set import ManifestOp
-    return ManifestOp(
-        level=level,
-        object_id=new_oid,
-        new_manifest=manifest,
-        new_oid=new_oid,
+    from zarr_vectors.constants import OBJECT_INDEX
+    from zarr_vectors.core.store import (
+        get_resolution_level,
+        list_resolution_levels,
+        read_level_metadata,
     )
+
+    _rows.get_manifest(session, level, oid)  # the object exists
+    coarser = []
+    for lv in list_resolution_levels(session.root):
+        if lv <= level or OBJECT_INDEX not in get_resolution_level(session.root, lv):
+            continue
+        if not read_level_metadata(session.root, lv).preserves_object_ids:
+            if session.refresh_pyramid is False:
+                raise EditError(
+                    f"level {lv} does not keep object ids, so object {oid} "
+                    f"cannot be removed from it. Use refresh_pyramid='batch', "
+                    f"or remove the coarser levels and rebuild them."
+                )
+            continue
+        coarser.append(lv)
+
+    _rows.remove_object(session, level, oid)
+    for lv in coarser:
+        try:
+            _rows.get_manifest(session, lv, oid)
+        except EditError:
+            continue
+        _rows.remove_object(session, lv, oid)
+    session._mark_edit(level)
 
 
 # ----------------------------------------------------------------------
@@ -216,16 +221,9 @@ def _merge_objects_impl(
 
     if atomic:
         new_oid = session._allocate_atomic_oid(level)
-        from zarr_vectors.ops.change_set import ManifestOp
-        session._manifest_ops[(level, new_oid)] = ManifestOp(
-            level=level, object_id=new_oid,
-            new_manifest=concat, new_oid=new_oid,
-        )
-        session._index_apply_manifest_delta(
-            level, int(new_oid),
-            old_manifest=[],
-            new_manifest=concat,
-        )
+        _rows.set_manifest(session, level, new_oid, concat)
+        session._fresh.add((level, new_oid))
+        session._clone_source[(level, new_oid)] = int(oids[0])
         for oid in oids:
             session._report.oid_remap[int(oid)] = int(new_oid)
         session._mark_edit(level)
@@ -365,11 +363,12 @@ def _split_object_at_link_impl(
             return [int(oid)]
         from zarr_vectors.ops.fragments import partition_fragment_rows as _part
         new_frag_idxs = _part(
-            builder,
+            session,
+            level=level,
+            chunk=chunk_t,
             fragment=int(src_frag),
             row_partition=[side_a_rows, side_b_rows],
             atomic=atomic,
-            root=session.root,
         )
         side_a_manifest = list(manifest[:i]) + [(chunk_t, int(new_frag_idxs[0]))]
         side_b_manifest = [(chunk_t, int(new_frag_idxs[1]))] + list(manifest[i + 1 :])
@@ -400,27 +399,16 @@ def _stamp_split_sides(
     atomic: bool,
 ) -> list[int]:
     """Write Side A / Side B manifests via the session's normal plumbing."""
-    from zarr_vectors.ops.change_set import ManifestOp
+    def new_object(manifest: ObjectManifest) -> int:
+        new_oid = session._allocate_atomic_oid(level)
+        _rows.set_manifest(session, level, new_oid, manifest)
+        session._fresh.add((level, new_oid))
+        session._clone_source[(level, new_oid)] = int(oid)
+        return new_oid
 
     if atomic:
-        new_a = session._allocate_atomic_oid(level)
-        session._manifest_ops[(level, new_a)] = ManifestOp(
-            level=level, object_id=new_a,
-            new_manifest=side_a_manifest, new_oid=new_a,
-        )
-        session._index_apply_manifest_delta(
-            level, int(new_a),
-            old_manifest=[], new_manifest=side_a_manifest,
-        )
-        new_b = session._allocate_atomic_oid(level)
-        session._manifest_ops[(level, new_b)] = ManifestOp(
-            level=level, object_id=new_b,
-            new_manifest=side_b_manifest, new_oid=new_b,
-        )
-        session._index_apply_manifest_delta(
-            level, int(new_b),
-            old_manifest=[], new_manifest=side_b_manifest,
-        )
+        new_a = new_object(side_a_manifest)
+        new_b = new_object(side_b_manifest)
         # Two new OIDs come out of one input OID under atomic split.
         # The remap chooses Side A as the canonical mapping; consumers
         # of the report can detect the split via the new_b OID being
@@ -431,16 +419,7 @@ def _stamp_split_sides(
         return [new_a, new_b]
 
     session._stage_manifest(level, int(oid), side_a_manifest, atomic=False)
-    new_b = session._allocate_atomic_oid(level)
-    from zarr_vectors.ops.change_set import ManifestOp as _ManifestOp
-    session._manifest_ops[(level, new_b)] = _ManifestOp(
-        level=level, object_id=new_b,
-        new_manifest=side_b_manifest, new_oid=new_b,
-    )
-    session._index_apply_manifest_delta(
-        level, int(new_b),
-        old_manifest=[], new_manifest=side_b_manifest,
-    )
+    new_b = new_object(side_b_manifest)
     session._mark_edit(level)
     return [int(oid), new_b]
 

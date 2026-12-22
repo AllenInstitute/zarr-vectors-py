@@ -31,7 +31,8 @@ import numpy as np
 import numpy.typing as npt
 
 from zarr_vectors.exceptions import EditError
-from zarr_vectors.ops.change_set import LinkCell
+from zarr_vectors.ops import _rows
+from zarr_vectors.ops.change_set import link_cell
 from zarr_vectors.ops.refs import FragmentRef
 from zarr_vectors.typing import ChunkCoords
 
@@ -108,22 +109,27 @@ def edit_fragment_in_session(
             k: np.atleast_1d(np.asarray(v)) for k, v in new_attrs.items()
         }
 
+    builder.require_tiled()
     if not atomic:
-        # In-place replace: overwrite the array, refresh attribute
-        # alignment.  Manifest references stay intact.
-        builder.vertex_groups[ref.fragment] = rows.astype(
-            builder.vertex_dtype, copy=True,
-        )
-        builder.vertices_dirty = True
-        if attrs_dict:
-            for name, val in attrs_dict.items():
-                attr_list = builder.attr_groups.get(name)
-                if attr_list is None:
-                    continue
-                attr_list[ref.fragment] = val.astype(
-                    builder.attr_dtype.get(name, np.float32), copy=True,
-                )
-                builder.attrs_dirty[name] = True
+        # In-place replace.  The first rows keep their identity, so links
+        # to them hold; links to rows past the new length are dropped.
+        chunk_t = tuple(int(c) for c in ref.chunk)
+        affected = session._oids_referencing(ref.level, chunk_t, ref.fragment)
+        with _rows.relinking(session, ref.level, affected):
+            with _rows.rows_changing(session, ref.level, {chunk_t}):
+                _old, values, ids = builder.rows(ref.fragment, slice(None))
+                n, n_old = len(rows), len(ids)
+                for name in values:
+                    if attrs_dict and name in attrs_dict:
+                        values[name] = builder.attribute_rows(name, attrs_dict[name], n)
+                    else:
+                        fill = builder._fill(
+                            max(n - n_old, 0), builder.attr_dtype[name],
+                            builder.attr_ncols[name],
+                        )
+                        values[name] = np.concatenate([values[name][:n], fill])
+                ids = np.concatenate([ids[:n], builder._ids(max(n - n_old, 0))])
+                builder.set_fragment(ref.fragment, rows, values, ids)
         session._mark_edit(ref.level)
         return
 
@@ -160,13 +166,13 @@ def split_fragment_in_session(
     in this module, then handles manifest updates for every referring
     OID (filtered by ``propagate``).
     """
-    builder = session._builder(ref.level, ref.chunk)
     new_fragment_idxs = partition_fragment_rows(
-        builder,
+        session,
+        level=ref.level,
+        chunk=tuple(int(c) for c in ref.chunk),
         fragment=ref.fragment,
         row_partition=row_partition,
         atomic=atomic,
-        root=session.root,
     )
     new_refs = [
         FragmentRef(
@@ -234,35 +240,14 @@ def remove_fragment_in_session(
             f"for chunk {ref.chunk}"
         )
 
-    # Empty the fragment's row group + its parallel link / attr groups.
-    builder.vertex_groups[ref.fragment] = np.empty(
-        (0, builder.vertex_ndim), dtype=builder.vertex_dtype,
-    )
-    builder.vertices_dirty = True
-    for name, attr_list in builder.attr_groups.items():
-        if ref.fragment < len(attr_list):
-            shape = attr_list[ref.fragment].shape
-            new_shape = (0,) + shape[1:]
-            attr_list[ref.fragment] = np.empty(
-                new_shape,
-                dtype=builder.attr_dtype.get(name, np.float32),
-            )
-            builder.attrs_dirty[name] = True
-    # Intra cell only: its groups are 1:1 with vertex fragments, so
-    # dropping fragment k empties link group k.  Other cells index rows
-    # against other chunks and carry no such alignment.
-    for cell, link_list in builder.link_groups.items():
-        if cell[1] is not None:
-            continue
-        if ref.fragment < len(link_list):
-            shape = link_list[ref.fragment].shape
-            new_shape = (0,) + shape[1:]
-            link_list[ref.fragment] = np.empty(new_shape, dtype=np.int64)
-            builder.links_dirty[cell] = True
-
-    # Drop the fragment from every referring manifest (under fresh OIDs).
     affected = session._oids_referencing(ref.level, ref.chunk, ref.fragment)
     targets = session._select_targets(affected, propagate)
+    # Empty the fragment: its rows, their attributes and their links.
+    _rows.clear_fragments(
+        session, ref.level, [(tuple(int(c) for c in ref.chunk), ref.fragment)],
+    )
+
+    # Drop the fragment from every referring manifest (under fresh OIDs).
     chunk_t = tuple(ref.chunk)
     for oid in targets:
         manifest = session._get_manifest(ref.level, oid)
@@ -279,12 +264,13 @@ def remove_fragment_in_session(
 # ---------------------------------------------------------------------
 
 def partition_fragment_rows(
-    builder,
+    session: EditSession,
     *,
+    level: int,
+    chunk: ChunkCoords,
     fragment: int,
     row_partition: list[npt.NDArray] | npt.NDArray,
     atomic: bool,
-    root,
 ) -> list[int]:
     """Physically slice one fragment of a chunk into N new fragments.
 
@@ -294,145 +280,58 @@ def partition_fragment_rows(
     Atomic semantics:
 
     - ``atomic=True``: the original fragment is left intact; N new
-      fragments are appended.  Callers decide which OIDs get re-pointed
-      at the new fragments and which stay on the original.
-    - ``atomic=False``: the original fragment's row group is emptied
-      (tombstoned but kept at its index for stability); N new fragments
-      are appended.  Callers overwrite referring manifests in place.
+      fragments hold copies of its rows.  Callers decide which OIDs get
+      re-pointed at the new fragments and which stay on the original.
+    - ``atomic=False``: the rows move to the new fragments and the
+      original is left empty at its index.  Callers overwrite referring
+      manifests in place.
 
-    Per-vertex attributes and per-fragment link groups are split in
-    lock-step with the vertices so the 1:1 fragment alignment invariant
-    holds.  Per-fragment intra-chunk link rows whose endpoints fall in
-    a single slice are routed to that slice's new fragment; links
-    straddling slices are dropped (caller already decided they go away).
-
-    Only the intra link cell is re-partitioned: its rows are pairs of
-    this chunk's own indices, so the slice rebasing applies to both
-    columns.
-
-    Rows in other ``links/<delta>/<offsets>/`` cells sourced by this
-    chunk are left untouched, which is exact under ``atomic=True``
-    (fragments are appended, so existing chunk-local indices keep their
-    values) but NOT under ``atomic=False``, which empties the original
-    fragment and shifts every later fragment's indices down.  Those cells'
-    source-side indices would then be stale.  Carried over from the
-    pre-merge layout, where the same rows lived in a global cross-chunk
-    array this function also ignored; folding them into the family has
-    made the gap addressable but has not closed it.
+    Vertex attributes, fragment attributes and links follow the rows.
+    Intra-chunk links that would join two different slices are dropped
+    from the new fragments.
     """
-    if fragment < 0 or fragment >= len(builder.vertex_groups):
-        raise EditError(
-            f"partition_fragment_rows: fragment {fragment} out of range "
-            f"for chunk {builder.chunk}"
-        )
-    rows_old = builder.vertex_groups[fragment]
-    n_rows = int(rows_old.shape[0])
-
-    slices = _normalise_row_partition(row_partition, n_rows)
+    builder = session._builder(level, chunk)
+    builder.require_tiled()
+    builder._check_fragment(fragment)
+    slices = _normalise_row_partition(row_partition, len(builder.vertex_groups[fragment]))
     if len(slices) < 2:
-        return [fragment]  # nothing to do — partition has one bucket
+        return [fragment]  # nothing to do -- partition has one bucket
 
-    # Eagerly load every attribute on this builder so slicing can
-    # extend their parallel lists.
-    from zarr_vectors.constants import VERTEX_ATTRIBUTES
-    from zarr_vectors.core.store import get_resolution_level
-    try:
-        level_group = get_resolution_level(root, builder.level)
-        if VERTEX_ATTRIBUTES in level_group:
-            # Attributes are single vlen arrays → enumerate via children().
-            for name in level_group[VERTEX_ATTRIBUTES].children():
-                builder.require_attribute(root, name)
-    except Exception:
-        pass
-
-    # Pre-compute per-row → slice mapping for link partitioning.
-    row_to_slice: dict[int, int] = {}
-    for si, rows in enumerate(slices):
-        for r in rows:
-            row_to_slice[int(r)] = si
-
-    # Capture link rows of the original fragment before mutating anything
-    # — append_fragment extends link_groups with empty arrays.  Intra
-    # cells only: the rebasing below reads rows as chunk-local
-    # ``(src, dst)`` pairs, which is exactly what a non-intra cell's rows
-    # are not (other-chunk indices, possibly behind a perm_idx column).
-    original_link_rows: dict[LinkCell, npt.NDArray] = {}
-    for cell, link_list in builder.link_groups.items():
-        if cell[1] is not None:
-            continue
-        if fragment < len(link_list):
-            original_link_rows[cell] = link_list[fragment].copy()
-
+    _rows._load_linked(session, level, chunk)
+    slice_of: dict[int, int] = {}  # row id -> slice
     new_fragments: list[int] = []
-    for rows in slices:
-        slice_rows = rows_old[rows]
-        attrs_dict: dict[str, npt.NDArray] = {}
-        for name, attr_list in builder.attr_groups.items():
-            if fragment < len(attr_list):
-                attrs_dict[name] = attr_list[fragment][rows]
-        new_idx = builder.append_fragment(slice_rows, attrs=attrs_dict or None)
-        new_fragments.append(new_idx)
+    if atomic:
+        for k, which in enumerate(slices):
+            entry = _rows.copy_fragments(session, level, [(chunk, fragment)])
+            new = entry[(chunk, fragment)][1]
+            with _rows.rows_changing(session, level, {chunk}):
+                builder.set_fragment(new, *builder.rows(new, which))
+            new_fragments.append(new)
+            slice_of.update(dict.fromkeys(builder.row_ids[new].tolist(), k))
+    else:
+        with _rows.rows_changing(session, level, {chunk}):
+            for k, which in enumerate(slices):
+                rows, attrs, ids = builder.rows(fragment, which)
+                new_fragments.append(builder.append_fragment(
+                    rows, attrs=attrs, ids=ids, source_fragment=fragment,
+                ))
+                slice_of.update(dict.fromkeys(ids.tolist(), k))
+            builder.set_fragment(fragment, *builder.rows(fragment, slice(0, 0)))
 
-    # Reroute intra-chunk link rows from the original fragment.
-    frag_chunk_start = sum(
-        int(g.shape[0]) for g in builder.vertex_groups[:fragment]
-    )
-    for cell, original_rows in original_link_rows.items():
-        per_slice: dict[int, list[npt.NDArray]] = {
-            i: [] for i in range(len(slices))
-        }
-        for row in original_rows:
-            src, dst = int(row[0]), int(row[1])
-            src_local = src - frag_chunk_start
-            dst_local = dst - frag_chunk_start
-            si_src = row_to_slice.get(src_local)
-            si_dst = row_to_slice.get(dst_local)
-            if si_src is None or si_dst is None:
+    flat = builder.flat_ids()
+    cell = link_cell(0)
+    for src_level, src, key in list(session._link_index.get((level, chunk), ())):
+        if (src_level, src, key) != (level, chunk, cell):
+            continue
+        for g, rows in enumerate(list(builder.link_groups[cell])):
+            if not len(rows):
                 continue
-            if si_src != si_dst:
-                continue
-            per_slice[si_src].append(row)
-        for si, rows_list in per_slice.items():
-            if not rows_list:
-                continue
-            new_frag_idx = new_fragments[si]
-            stacked = np.stack(rows_list, axis=0).astype(np.int64, copy=False)
-            new_frag_start = sum(
-                int(g.shape[0])
-                for g in builder.vertex_groups[:new_frag_idx]
-            )
-            row_remap: dict[int, int] = {}
-            for new_local, original_local in enumerate(slices[si]):
-                row_remap[
-                    int(original_local) + frag_chunk_start
-                ] = new_frag_start + new_local
-            rebased = stacked.copy()
-            for i, (a, b) in enumerate(stacked):
-                rebased[i, 0] = row_remap.get(int(a), int(a))
-                rebased[i, 1] = row_remap.get(int(b), int(b))
-            builder.link_groups[cell][new_frag_idx] = rebased
-            builder.links_dirty[cell] = True
-
-    if not atomic:
-        empty_rows = np.empty((0, builder.vertex_ndim), dtype=builder.vertex_dtype)
-        builder.vertex_groups[fragment] = empty_rows
-        for name, attr_list in builder.attr_groups.items():
-            if fragment < len(attr_list):
-                shape = attr_list[fragment].shape
-                attr_list[fragment] = np.empty(
-                    (0,) + shape[1:],
-                    dtype=builder.attr_dtype.get(name, np.float32),
-                )
-                builder.attrs_dirty[name] = True
-        for cell, link_list in builder.link_groups.items():
-            if cell[1] is not None:
-                continue
-            if fragment < len(link_list):
-                shape = link_list[fragment].shape
-                link_list[fragment] = np.empty((0,) + shape[1:], dtype=np.int64)
-                builder.links_dirty[cell] = True
-
-    builder.vertices_dirty = True
+            keep = np.ones(len(rows), dtype=bool)
+            for r, row in enumerate(rows):
+                sides = {slice_of.get(int(flat[v])) for v in row}
+                keep[r] = None in sides or len(sides) == 1
+            if not keep.all():
+                builder.keep_link_rows(cell, g, keep)
     return new_fragments
 
 
