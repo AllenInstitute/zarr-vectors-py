@@ -87,6 +87,7 @@ Where to start
    how_to/hpc_pipelines
    how_to/cloud_stores
    how_to/validate_and_repair
+   how_to/edit_and_delete
    how_to/convert_files
    how_to/view_in_neuroglancer
    how_to/gpu

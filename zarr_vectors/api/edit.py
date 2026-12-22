@@ -18,21 +18,18 @@ physical constructors available for the cases that genuinely need them.
 Nothing here reimplements the edit semantics.  Manifest propagation,
 object-id allocation and the flush are the existing session's, unchanged.
 
-**Edits are copy-on-write by default, and this surprises people.**
-``atomic=True`` — the underlying default — appends a new fragment and
-rewrites the referring manifests under a *new* object id, leaving the
-original object exactly as it was.  So after moving a vertex of object 7,
-object 7 still reads back unchanged and the edited geometry lives under
-some other id.  That is deliberate: a concurrent reader never sees a
-half-written object.  But a caller who does not know it concludes the
-edit silently failed.
+**Edits are made in place.**  The edited object keeps its id and every
+read sees one version of it.
 
-:meth:`EditPlan.renamed` reports the mapping, so the surprise is at
-least visible.  ``in_place=True`` asks for overwrite-in-place instead,
-but it is a *request*: object-bearing geometry has its manifest rewritten
-either way, and measurement shows a polyline edit reallocates under both
-settings.  So do not branch on the flag — read :meth:`renamed` and act on
-what actually happened.
+``in_place=False`` asks for copy-on-write: the first edit of an object
+copies it, under a new id, and the edit is made to the copy.  The original
+stays readable by its id, so a read of the whole store (or of a bounding
+box) then returns **both** versions.  :meth:`EditPlan.renamed` reports the
+mapping.  :meth:`EditPlan.remove_object` removes the object in either mode.
+
+Inside one plan, ``object=``/``index=`` and ``at=`` address the store as
+the plan has changed it so far: after ``remove_vertex(object=7, index=0)``
+the next vertex is ``index=0``.
 """
 
 from __future__ import annotations
@@ -65,7 +62,7 @@ class EditPlan:
     __slots__ = ("_dataset", "_session", "_level", "_report")
 
     def __init__(
-        self, dataset: Dataset, *, level: int = 0, in_place: bool = False,
+        self, dataset: Dataset, *, level: int = 0, in_place: bool = True,
         **session_kw: Any,
     ) -> None:
         from zarr_vectors.ops.edit import EditSession
@@ -82,6 +79,9 @@ class EditPlan:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self._session.__exit__(exc_type, exc, tb)
+        self._drop_caches()
+
+    def _drop_caches(self) -> None:
         # Metadata may have moved underneath the facade's caches.
         self._dataset._meta = None
         self._dataset._levels.clear()
@@ -98,17 +98,15 @@ class EditPlan:
         return self._session
 
     def renamed(self) -> dict[int, int]:
-        """Old object id to new, for edits that copied rather than
-        overwrote.
+        """Old object id to new, for objects copied under ``in_place=False``.
 
-        Empty under ``atomic=False``.  Non-empty means the objects you
-        edited now live under different ids, and reading the old ones
-        returns the *pre-edit* geometry.
+        Empty for in-place plans.  Each old id still reads as it was before
+        the edit.
         """
         return dict(getattr(self.report, "oid_remap", None) or {})
 
     def new_id_of(self, object_id: int) -> int:
-        """Where ``object_id``'s edited geometry ended up.
+        """The id holding ``object_id``'s edited geometry.
 
         Returns the id unchanged when nothing moved, so a caller can
         apply it unconditionally.
@@ -137,25 +135,23 @@ class EditPlan:
     ) -> Any:
         """Turn intent into a physical vertex reference.
 
-        Exactly one of ``object`` or ``at`` names the vertex.  Both
-        constructors already exist; what was missing was anybody being
-        pointed at them.
+        Exactly one of ``object`` or ``at`` names the vertex.  Both resolve
+        against the plan's pending state, not the stored one.
         """
-        from zarr_vectors.ops.refs import VertexRef
-
         if (object is None) == (at is None):
             raise ValueError(
                 "name the vertex either by object= and index=, or by at= "
                 "(a coordinate) -- not both and not neither."
             )
         if object is not None:
-            return VertexRef.from_object(
-                self._dataset._group, level=self._level,
-                object_id=int(object), vertex_index=int(index),
+            return self._session.vertex_ref(
+                level=self._level,
+                object_id=self._session.current_id(int(object), level=self._level),
+                vertex_index=int(index),
             )
         assert at is not None  # narrowed by the check above
-        return VertexRef.from_position(
-            self._dataset._group, level=self._level, pos=list(at), tol=tolerance,
+        return self._session.vertex_at(
+            level=self._level, pos=list(at), tolerance=tolerance,
         )
 
     # ---------------- operations ----------------
@@ -168,11 +164,7 @@ class EditPlan:
         index: int = 0,
         at: Sequence[float] | None = None,
     ) -> None:
-        """Move a vertex to a new position.
-
-        Under the default copy-on-write mode the object this vertex
-        belongs to is reallocated; :meth:`new_id_of` says where it went.
-        """
+        """Move a vertex to a new position."""
         self._session.edit_vertex(
             self._vertex(object=object, index=index, at=at), new_pos=to,
         )
@@ -184,7 +176,7 @@ class EditPlan:
         index: int = 0,
         at: Sequence[float] | None = None,
     ) -> None:
-        """Delete a vertex."""
+        """Delete a vertex, with its attributes and links."""
         self._session.remove_vertex(self._vertex(object=object, index=index, at=at))
 
     def set_attribute(
@@ -200,9 +192,10 @@ class EditPlan:
         from zarr_vectors.ops.refs import AttributeRef
 
         target = self._vertex(object=object, index=index, at=at)
-        self._session.edit_attribute(
-            AttributeRef(scope="vertex", name=name, target=target), value,
-        )
+        for ref in self._session.writable_refs(target):
+            self._session.edit_attribute(
+                AttributeRef(scope="vertex", name=name, target=ref), value,
+            )
 
     def set_object_attribute(self, name: str, object: int, value: npt.ArrayLike) -> None:
         """Set a per-object attribute."""
@@ -211,19 +204,30 @@ class EditPlan:
         self._session.edit_attribute(
             AttributeRef(
                 scope="object", name=name,
-                target=ObjectRef(level=self._level, object_id=int(object)),
+                target=ObjectRef(
+                    level=self._level,
+                    object_id=self._session.writable_object(
+                        int(object), level=self._level,
+                    ),
+                ),
             ),
             value,
         )
 
     def remove_object(self, object: int) -> None:
-        """Delete an object and everything belonging to it."""
+        """Delete an object and everything belonging to it.
 
-        self._session.remove_object(int(object), level=self._level)
+        It disappears from reads of the store, here and at coarser levels,
+        whatever ``in_place`` says.  A copy this plan made of it goes too.
+        """
+        current = self._session.current_id(int(object), level=self._level)
+        for oid in dict.fromkeys((int(object), current)):
+            self._session.remove_object(oid, level=self._level)
 
     def flush(self) -> Any:
         """Apply everything queued so far, without closing the plan."""
         self._report = self._session.flush()
+        self._drop_caches()
         return self._report
 
     def __repr__(self) -> str:

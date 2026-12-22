@@ -96,7 +96,7 @@ Editing
 -------
 
 Edits addressed by object and vertex rather than by storage location.
-Read the copy-on-write warning below before assuming an edit failed.
+:doc:`/how_to/edit_and_delete` covers what each edit changes.
 
 .. automodule:: zarr_vectors.api.edit
    :members:
