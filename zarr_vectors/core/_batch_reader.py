@@ -21,9 +21,9 @@ else is skipped, which degrades to the sync :meth:`read_bytes` path —
 and that path must agree, so this module must not learn to serve a
 layout ``read_bytes`` would reject.
 
-Icechunk-backed stores fall back to the synchronous :meth:`read_bytes`
-path because icechunk tracks arrays as session-managed entities and the
-async gather pattern bypasses that contract.
+An icechunk session holding uncommitted changes is read through the
+serial :meth:`read_bytes` path instead (see :func:`_needs_serial_reads`);
+a clean session reads as any other store does.
 """
 
 from __future__ import annotations
@@ -79,6 +79,20 @@ def _is_icechunk_store(store: Any) -> bool:
     """
     cls = type(store)
     return cls.__name__ == "IcechunkStore" or cls.__module__.startswith("icechunk")
+
+
+def _needs_serial_reads(store: Any) -> bool:
+    """Whether ``store``'s cells are read one at a time through its arrays.
+
+    True for an icechunk session with uncommitted changes, so a writer
+    reading back what it has staged goes the same way it wrote it.  A clean
+    session is gathered and range-read like any store: one read of each
+    shard's index for a batch, not one per cell.
+    """
+    if not _is_icechunk_store(store):
+        return False
+    session = getattr(store, "session", None)
+    return bool(getattr(session, "has_uncommitted_changes", True))
 
 
 def _parse_coords(chunk_key: str) -> tuple[int, ...] | None:
@@ -666,9 +680,8 @@ def flush_prefetch(
     them and the results merge, so a caller never has to know which it
     got.
 
-    For icechunk-backed stores, falls back to serial sync reads via
-    :func:`_sync_fallback` — the async-gather pattern bypasses
-    icechunk's session-tracking contract.
+    An icechunk session with uncommitted changes is read serially
+    through :func:`_sync_fallback` (see :func:`_needs_serial_reads`).
 
     ``tolerant`` omits a cell whose read or decode fails rather than
     raising, on every path; see :func:`_gather_plan`.
@@ -676,7 +689,7 @@ def flush_prefetch(
     if not plan:
         return {}
 
-    if _is_icechunk_store(zarr_group.store):
+    if _needs_serial_reads(zarr_group.store):
         return _sync_fallback(zarr_group, plan, tolerant=tolerant)
 
     # Resolve each array_name once, as ``_gather_plan`` does, then split
@@ -989,8 +1002,7 @@ def _sync_fallback(
     *,
     tolerant: bool = False,
 ) -> dict[tuple[str, str], bytes]:
-    """Serial-read fallback for icechunk and other stores that don't
-    play well with the async-gather pattern.
+    """Serial reads, one cell at a time through zarr's array API.
 
     Walks the plan one entry at a time using sync zarr access, returning
     the same dict shape :func:`flush_prefetch` does.

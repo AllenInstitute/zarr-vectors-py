@@ -212,12 +212,9 @@ async def _nothing(value: Any) -> Any:
 
 
 def _detect_capabilities(store: Any) -> Capabilities:
-    from zarr_vectors.core._batch_reader import _is_icechunk_store
+    from zarr_vectors.core._batch_reader import _needs_serial_reads
 
-    if _is_icechunk_store(store):
-        # Icechunk manages arrays as session entities; the async gather
-        # pattern bypasses that contract, and flush_prefetch already
-        # routes such stores to a serial fallback.
+    if _needs_serial_reads(store):
         return Capabilities(can_gather=False)
     return Capabilities(
         can_list=bool(getattr(store, "supports_listing", True)),
