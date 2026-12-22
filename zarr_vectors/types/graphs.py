@@ -84,13 +84,23 @@ from zarr_vectors.core.store import (
     read_level_metadata,
     read_root_metadata,
 )
-from zarr_vectors.exceptions import ArrayError, ZVDeprecationWarning
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+    ArrayError,
+    ZVDeprecationWarning,
+)
 from zarr_vectors.spatial.boundary import build_vertex_chunk_mapping
 from zarr_vectors.spatial.chunking import (
     assign_chunks,
     compute_bounds,
 )
-from zarr_vectors.types._cells import attribute_layouts, chunk_attributes, columns, vertex_rows
+from zarr_vectors.types._cells import (
+    attribute_layouts,
+    chunk_attributes,
+    columns,
+    require_vertices,
+    vertex_rows,
+)
 from zarr_vectors.types.meshes import _bbox_filter, read_object_links
 from zarr_vectors.typing import (
     BinShape,
@@ -759,6 +769,7 @@ def _read_graph(
     """
     root_meta = read_root_metadata(root)
     level_group = get_resolution_level(root, level)
+    require_vertices(root, level_group, level)
     ndim = root_meta.sid_ndim
     # Every link array in one round-trip rather than one as each is met.
     level_group.prime_nodes([
@@ -771,7 +782,7 @@ def _read_graph(
     # Per-level chunk_shape may override root (v0.7+).
     try:
         level_meta_for_cs = read_level_metadata(root, level)
-    except Exception:
+    except MISSING_ERRORS:
         level_meta_for_cs = None
     level_chunk_shape = get_level_chunk_shape(root_meta, level_meta_for_cs)
 
@@ -779,7 +790,7 @@ def _read_graph(
     try:
         vmeta = level_group.read_array_meta(VERTICES)
         dtype = np.dtype(vmeta.get("dtype", "float32"))
-    except Exception:
+    except MISSING_ERRORS:
         pass
 
     scoped = bbox is not None or chunks is not None or bool(attribute_filter)
@@ -804,7 +815,7 @@ def _read_graph(
     if attribute_filter:
         try:
             lm = read_level_metadata(root, level)
-        except Exception:
+        except MISSING_ERRORS:
             lm = None
         if (
             lm is None

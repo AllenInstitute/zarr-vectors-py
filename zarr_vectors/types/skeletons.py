@@ -72,7 +72,9 @@ from zarr_vectors.core.store import (
     read_root_metadata,
     update_level_metadata,
 )
-from zarr_vectors.exceptions import ArrayError
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+)
 from zarr_vectors.typing import ChunkCoords
 
 if TYPE_CHECKING:
@@ -590,7 +592,7 @@ def _list_vertex_attributes(level_group) -> list[str]:
             # ``children()`` (array + group keys), not ``__iter__``
             # which yields sub-groups only.
             return level_group[VERTEX_ATTRIBUTES].children()
-    except Exception:
+    except MISSING_ERRORS:
         pass
     return []
 
@@ -601,7 +603,7 @@ def _read_attr_fragment(level_group, name, cc, fidx):
         meta = level_group.read_array_meta(f"{VERTEX_ATTRIBUTES}/{name}")
         dt = np.dtype(meta.get("dtype", "float32"))
         groups = read_chunk_attributes(level_group, name, cc, dtype=dt)
-    except (ArrayError, Exception):
+    except MISSING_ERRORS:
         return None
     if fidx < len(groups):
         return groups[fidx]

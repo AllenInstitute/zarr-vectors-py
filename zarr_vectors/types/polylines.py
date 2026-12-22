@@ -80,14 +80,24 @@ from zarr_vectors.core.store import (
     read_level_metadata,
     read_root_metadata,
 )
-from zarr_vectors.exceptions import ArrayError, ChunkingError
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+    ArrayError,
+    ChunkingError,
+)
 from zarr_vectors.spatial.boundary import (
     _pack_rows,
 )
 from zarr_vectors.spatial.chunking import (
     compute_bounds,
 )
-from zarr_vectors.types._cells import attribute_cell, attribute_layouts, columns, vertex_rows
+from zarr_vectors.types._cells import (
+    attribute_cell,
+    attribute_layouts,
+    columns,
+    require_vertices,
+    vertex_rows,
+)
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,
@@ -642,12 +652,13 @@ def _read_polylines(
     """
     root_meta = read_root_metadata(root)
     level_group = get_resolution_level(root, level)
+    require_vertices(root, level_group, level)
     ndim = root_meta.sid_ndim
 
     # Per-level chunk_shape may override root (v0.7+).
     try:
         level_meta = read_level_metadata(root, level)
-    except Exception:
+    except MISSING_ERRORS:
         level_meta = None
     level_chunk_shape = get_level_chunk_shape(root_meta, level_meta)
 
@@ -655,7 +666,7 @@ def _read_polylines(
     try:
         vmeta = level_group.read_array_meta(VERTICES)
         dtype = np.dtype(vmeta.get("dtype", "float32"))
-    except Exception:
+    except MISSING_ERRORS:
         pass
 
     # attribute_filter pre-resolution: convert (name, value) into the
@@ -665,7 +676,7 @@ def _read_polylines(
     if attribute_filter:
         try:
             lm = read_level_metadata(root, level)
-        except Exception:
+        except MISSING_ERRORS:
             lm = None
         if (
             lm is None
@@ -713,7 +724,7 @@ def _read_polylines(
         try:
             meta = level_group.read_array_meta("object_index")
             object_ids = list(range(meta["num_objects"]))
-        except Exception:
+        except MISSING_ERRORS:
             return _empty_polyline_result(ndim)
 
     # If bbox, find which chunks are relevant.  Resolved against the
@@ -808,7 +819,7 @@ def _read_polylines(
                 manifest_by_oid = read_object_manifests(
                     level_group, ids=[int(o) for o in object_ids],
                 )
-            except Exception:
+            except MISSING_ERRORS:
                 manifest_by_oid = {}
         for m in manifest_by_oid.values():
             for cc, _fi in m:
@@ -847,7 +858,7 @@ def _read_polylines(
         try:
             _mids, manifests = read_object_manifest_rows(level_group)
             by_id = {int(o): m for o, m in zip(_mids.tolist(), manifests)}
-        except Exception:
+        except MISSING_ERRORS:
             manifests, by_id = [], {}
 
         needed_chunks: set[ChunkCoords] = set()
@@ -1047,7 +1058,7 @@ def _objects_touching(
         ids = None
         if lookup is not None and lookup[0] != "identity":
             ids = read_object_id_table(level_group)
-    except Exception:
+    except MISSING_ERRORS:
         return None
     n_obj = int(offsets.shape[0]) - 1
     if n_obj <= 0 or coords.shape[0] == 0:
@@ -1129,7 +1140,7 @@ def _read_whole_level(
     manifests/chunks, explicit fragments, duplicate ids)."""
     try:
         csr = read_all_object_manifests_csr(level_group)
-    except Exception:
+    except MISSING_ERRORS:
         return None
     offsets = np.asarray(csr.offsets, dtype=np.int64)
     coords = np.asarray(csr.chunk_coords, dtype=np.int64)
@@ -1186,7 +1197,7 @@ def _read_whole_level(
             try:
                 raw = level_group.read_bytes(VERTICES, key)
                 fi = read_vertex_fragment_index(level_group, cc)
-            except Exception:
+            except MISSING_ERRORS:
                 return None
             table = fi.ranges()
             if table is None:

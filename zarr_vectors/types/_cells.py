@@ -13,7 +13,8 @@ import numpy.typing as npt
 
 from zarr_vectors.constants import VERTEX_ATTRIBUTES, VERTICES
 from zarr_vectors.core.arrays import attribute_layout, fragment_rows
-from zarr_vectors.exceptions import ArrayError, StoreError
+from zarr_vectors.core.store import read_level_metadata
+from zarr_vectors.exceptions import ArrayError, DamagedDataError, StoreError
 
 
 def vertex_rows(
@@ -24,7 +25,7 @@ def vertex_rows(
     width = np.dtype(dtype).itemsize * ndim
     n_rows = len(raw) // width
     if len(raw) % width or fi.vertex_extent > n_rows:
-        raise StoreError(
+        raise DamagedDataError(
             f"level {level}: {VERTICES} chunk {key} holds {len(raw)} bytes "
             f"({n_rows} rows) but its fragments index {fi.vertex_extent} rows"
         )
@@ -50,11 +51,11 @@ def attribute_cell(
     try:
         raw = level_group.read_bytes(array, key)
     except (ArrayError, StoreError) as e:
-        raise StoreError(f"level {level}: cannot read {array} chunk {key}: {e}") from e
+        raise DamagedDataError(f"level {level}: cannot read {array} chunk {key}: {e}") from e
     row = n_rows * dtype.itemsize
     width = len(raw) // row if row else ncols
     if len(raw) != width * row or (n_rows and (not width or (ncols > 1 and width != ncols))):
-        raise StoreError(
+        raise DamagedDataError(
             f"level {level}: {array} chunk {key} holds {len(raw)} bytes, not "
             f"{n_rows} rows of {ncols} {dtype}, one per vertex. Read without "
             f"this attribute to get the rest."
@@ -102,3 +103,13 @@ def chunk_attributes(
         )
         for name, (dtype, ncols) in layouts.items()
     }
+
+
+def require_vertices(root: Any, level_group: Any, level: int) -> None:
+    """Raise when the level counts vertices but holds no ``vertices`` array."""
+    if level_group.array_exists(VERTICES):
+        return
+    if read_level_metadata(root, level).vertex_count > 0:
+        raise DamagedDataError(
+            f"level {level}: its metadata counts vertices but it has no {VERTICES} array"
+        )

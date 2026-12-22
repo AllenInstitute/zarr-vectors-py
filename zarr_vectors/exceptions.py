@@ -17,6 +17,10 @@ class StoreError(ZVError):
     """Raised when a ZV store cannot be created, opened, or is structurally invalid."""
 
 
+class DamagedDataError(StoreError):
+    """A stored cell or array contradicts what the store says about it."""
+
+
 class ShardedPresenceError(StoreError):
     """Presence was asked to be derived for a natively-sharded array.
 
@@ -148,3 +152,7 @@ class ZVDeprecationWarning(DeprecationWarning):
 # 0.2.x and whose format is versioned separately -- a deadline that
 # could not arrive.  It goes when the next breaking release does.)
 ZVFError = ZVError
+
+
+#: What reading an absent array, key or metadata field raises.
+MISSING_ERRORS = (ArrayError, MetadataError, StoreError, KeyError)

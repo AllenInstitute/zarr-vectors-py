@@ -94,9 +94,15 @@ from zarr_vectors.encoding.categorical import (
     decode_categorical,
     encode_categorical,
 )
-from zarr_vectors.exceptions import ArrayError, StoreError, ZVDeprecationWarning
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+    ArrayError,
+    DamagedDataError,
+    StoreError,
+    ZVDeprecationWarning,
+)
 from zarr_vectors.spatial.chunking import compute_bounds
-from zarr_vectors.types._cells import attribute_cell, vertex_rows
+from zarr_vectors.types._cells import attribute_cell, require_vertices, vertex_rows
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,
@@ -550,13 +556,14 @@ def _read_points(
     """
     root_meta = read_root_metadata(root)
     level_group = get_resolution_level(root, level)
+    require_vertices(root, level_group, level)
     ndim = root_meta.sid_ndim
     dtype = np.float32  # default; could read from array meta
 
     # Per-level chunk_shape may override root (v0.7+).
     try:
         level_meta = read_level_metadata(root, level)
-    except Exception:
+    except MISSING_ERRORS:
         level_meta = None
     level_chunk_shape = get_level_chunk_shape(root_meta, level_meta)
 
@@ -564,7 +571,7 @@ def _read_points(
     try:
         vmeta = level_group.read_array_meta(VERTICES)
         dtype = np.dtype(vmeta.get("dtype", "float32"))
-    except Exception:
+    except MISSING_ERRORS:
         pass
 
     # Resolve group_ids → object_ids
@@ -782,7 +789,7 @@ def _read_points(
     if attribute_filter:
         try:
             lm = read_level_metadata(root, level)
-        except Exception:
+        except MISSING_ERRORS:
             lm = None
         if (
             lm is None
@@ -1175,7 +1182,7 @@ def _refuse_attribute(
         fi = read_vertex_fragment_index(level_group, coords)
         n_rows = vertex_rows(level_group, key, fi, dtype, ndim, level)
         attribute_cell(level_group, name, key, n_rows, a_dtype, a_ncols, level)
-    raise StoreError(
+    raise DamagedDataError(
         f"level {level}: {VERTEX_ATTRIBUTES}/{name} does not line up with the vertices read"
     )
 
@@ -1192,7 +1199,7 @@ def _read_attribute_meta(
     """
     try:
         meta = level_group.read_array_meta(f"{VERTEX_ATTRIBUTES}/{attr_name}")
-    except Exception:
+    except MISSING_ERRORS:
         return np.dtype(np.float32), 1, None
     dtype = np.dtype(meta.get("dtype", "float32"))
     channel_names = meta.get("channel_names")

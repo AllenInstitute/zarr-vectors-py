@@ -41,7 +41,9 @@ from zarr_vectors.constants import (
     VERTEX_ATTRIBUTES,
 )
 from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
     ArrayError,
+    DamagedDataError,
     MetadataError,
     StoreError,
     ZVError,
@@ -335,11 +337,11 @@ class Level:
         level_group = self.store
         try:
             family = level_group[_ATTR_GROUPS[kind]]
-        except Exception:
+        except MISSING_ERRORS:
             return ()
         try:
             return tuple(sorted(family.children()))
-        except Exception:
+        except MISSING_ERRORS:
             return ()
 
     # ---------------- selection ----------------
@@ -848,6 +850,9 @@ class Level:
                 strict=True,
                 label=reader.__name__,
             )
+        except DamagedDataError:
+            # Bad data: the direct reader would only find it again.
+            raise
         except (ArrayError, StoreError, ZVError, KeyError, ValueError) as e:
             # Narrowed from a bare ``except Exception``.  The fallback is
             # sound -- it is the identical computation without the

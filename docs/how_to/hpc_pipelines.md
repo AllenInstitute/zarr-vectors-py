@@ -218,6 +218,14 @@ print(len(cells), len(mine), q.select(cells=mine).count())
 64 16 4000
 ```
 
+## Reading while writing
+
+A cell's vertices and each of its attributes are separate objects, so a read
+that overlaps a rewrite of the same cell can see them from different moments.
+Where the row counts differ it raises `StoreError`; where they happen to
+match it cannot tell. Do not read a cell that is being rewritten, except
+through Icechunk, whose sessions read one snapshot.
+
 ## Lustre and GPFS
 
 - Stripe the output directory before writing, for example

@@ -65,11 +65,21 @@ from zarr_vectors.core.store import (
     read_level_metadata,
     read_root_metadata,
 )
-from zarr_vectors.exceptions import ArrayError, StoreError, ZVDeprecationWarning
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+    ArrayError,
+    StoreError,
+    ZVDeprecationWarning,
+)
 from zarr_vectors.spatial.chunking import (
     compute_bounds,
 )
-from zarr_vectors.types._cells import attribute_cell, attribute_layouts, vertex_rows
+from zarr_vectors.types._cells import (
+    attribute_cell,
+    attribute_layouts,
+    require_vertices,
+    vertex_rows,
+)
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,
@@ -518,13 +528,14 @@ def _read_lines(
     """
     root_meta = read_root_metadata(root)
     level_group = get_resolution_level(root, level)
+    require_vertices(root, level_group, level)
     ndim = root_meta.sid_ndim
 
     dtype = np.float32
     try:
         vmeta = level_group.read_array_meta(VERTICES)
         dtype = np.dtype(vmeta.get("dtype", "float32"))
-    except Exception:
+    except MISSING_ERRORS:
         pass
 
     # Per-endpoint attributes, if the store carries any.  Read here,
@@ -550,7 +561,7 @@ def _read_lines(
     if attribute_filter:
         try:
             lm = read_level_metadata(root, level)
-        except Exception:
+        except MISSING_ERRORS:
             lm = None
         if (
             lm is None
@@ -591,7 +602,7 @@ def _read_lines(
             pruning = read_object_manifests(
                 level_group, ids=[int(o) for o in object_ids],
             )
-        except Exception:
+        except MISSING_ERRORS:
             pruning = {}
         kept: list[int] = []
         for oid in object_ids:

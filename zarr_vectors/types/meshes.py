@@ -82,7 +82,10 @@ from zarr_vectors.core.store import (
     read_level_metadata,
     read_root_metadata,
 )
-from zarr_vectors.exceptions import ArrayError
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+    ArrayError,
+)
 from zarr_vectors.spatial.boundary import (
     build_vertex_chunk_mapping,
     partition_faces,
@@ -97,6 +100,7 @@ from zarr_vectors.types._cells import (
     attribute_layouts,
     chunk_attributes,
     columns,
+    require_vertices,
     vertex_rows,
 )
 from zarr_vectors.typing import (
@@ -606,6 +610,7 @@ def _read_mesh(
     """
     root_meta = read_root_metadata(root)
     level_group = get_resolution_level(root, level)
+    require_vertices(root, level_group, level)
     ndim = root_meta.sid_ndim
     # Every link array in one round-trip rather than one as each is met.
     level_group.prime_nodes([
@@ -618,7 +623,7 @@ def _read_mesh(
     # Per-level chunk_shape may override root (v0.7+).
     try:
         level_meta = read_level_metadata(root, level)
-    except Exception:
+    except MISSING_ERRORS:
         level_meta = None
     level_chunk_shape = get_level_chunk_shape(root_meta, level_meta)
 
@@ -628,7 +633,7 @@ def _read_mesh(
         vmeta = level_group.read_array_meta(VERTICES)
         dtype = np.dtype(vmeta.get("dtype", "float32"))
         encoding = vmeta.get("encoding", ENCODING_RAW)
-    except Exception:
+    except MISSING_ERRORS:
         pass
 
     if object_ids is not None and encoding == ENCODING_DRACO:
@@ -644,7 +649,7 @@ def _read_mesh(
     try:
         lmeta = level_group.read_array_meta(links_group_path(0))
         link_width = lmeta.get("link_width", 3)
-    except Exception:
+    except MISSING_ERRORS:
         pass
 
     # Is the read narrowed to some chunks?  If so, faces are read only
@@ -666,7 +671,7 @@ def _read_mesh(
     if attribute_filter:
         try:
             lm = read_level_metadata(root, level)
-        except Exception:
+        except MISSING_ERRORS:
             lm = None
         if (
             lm is None

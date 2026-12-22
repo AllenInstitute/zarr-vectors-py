@@ -53,6 +53,7 @@ from zarr_vectors.core._vlen import (
 from zarr_vectors.core._vlen import (
     region_to_bytes as _vlen_region_to_bytes,
 )
+from zarr_vectors.exceptions import DamagedDataError
 
 # The same instance ``zarr.codecs.vlen_utf8.VLenBytesCodec`` decodes
 # through, so a cell read by the direct path below is byte-identical to
@@ -384,13 +385,18 @@ def _decode_direct(spec: _DirectSpec, raw: bytes | None) -> bytes | None:
     # A cell holds one vlen item, so its payload is the frame past the
     # header; any other frame takes VLenBytes.
     view = memoryview(frame)
+    count = 0
     if view.nbytes >= _VLEN_COUNT_LENGTH.size:
         count, length = _VLEN_COUNT_LENGTH.unpack_from(view)
         if count == 1 and length == view.nbytes - _VLEN_COUNT_LENGTH.size:
             return bytes(view[_VLEN_COUNT_LENGTH.size:])
+    # Checked before decoding: the decoder allocates whatever count it reads.
+    if view.nbytes < _VLEN_COUNT_LENGTH.size or count != 1:
+        raise DamagedDataError(
+            f"a stored cell is not one vlen item: {view.nbytes} bytes, "
+            f"item count {count if view.nbytes >= _VLEN_COUNT_LENGTH.size else 'absent'}"
+        )
     decoded = _VLEN_BYTES.decode(frame)
-    if decoded.size != 1:
-        return None
     value = decoded.flat[0]
     return b"" if value is None else bytes(value)
 

@@ -24,6 +24,7 @@ import numpy as np
 import numpy.typing as npt
 
 from zarr_vectors.constants import GROUPS
+from zarr_vectors.exceptions import MISSING_ERRORS
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from zarr_vectors.api.level import Level
@@ -74,7 +75,7 @@ class ObjectGroup:
         group = get_resolution_level(self._level.dataset._group, self._level.index)
         try:
             return np.asarray(read_group_object_ids(group, self._id), dtype=np.int64)
-        except Exception:
+        except MISSING_ERRORS:
             return np.zeros((0,), dtype=np.int64)
 
     def read(self, **kw: Any) -> ReadResult:
@@ -105,7 +106,7 @@ class GroupCatalog(Mapping[str, ObjectGroup]):
                 self._level.dataset._group, self._level.index,
             )
             meta = group.read_array_meta(GROUPS)
-        except Exception:
+        except MISSING_ERRORS:
             return []
         declared = meta.get(GROUP_NAMES_ATTR)
         count = int(meta.get("num_groups", 0) or 0)

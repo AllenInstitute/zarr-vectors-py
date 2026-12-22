@@ -23,7 +23,11 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import numpy.typing as npt
 
-from zarr_vectors.exceptions import ArrayError, StoreError
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+    ArrayError,
+    StoreError,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from zarr_vectors.api.level import Level
@@ -69,7 +73,7 @@ class ObjectCatalog:
             group = get_resolution_level(
                 self._level.dataset._group, self._level.index,
             )
-        except Exception:
+        except MISSING_ERRORS:
             return 0
         return object_count(group)
 
@@ -90,7 +94,7 @@ class ObjectCatalog:
 
         try:
             return object_present_count(self._group())
-        except Exception:
+        except MISSING_ERRORS:
             return len(self)
 
     def __getitem__(self, key: int | Sequence[int] | slice) -> ReadResult:
