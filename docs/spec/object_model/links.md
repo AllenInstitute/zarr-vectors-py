@@ -313,11 +313,14 @@ afterwards and rebuilds `nonempty_chunks`. Under `duplicate` it counts
 logical records by deduplicating decoded records.
 
 In an unsharded array each cell is its own object. Workers that own
-disjoint sets of source chunks can write in parallel; two workers must
+disjoint sets of source chunks can write in parallel; two processes must
 not write the same cell, even different segments of it, because a write
-reads the cell, replaces its segments and writes it back. Workers pass `record_presence=False`, because
-`nonempty_chunks` is shared by the whole array. `create_links_family`
-creates the array with no segments.
+reads the cell, replaces its segments and writes it back. In format 0.10
+each segment was an array, so a process per segment was safe; it no longer
+is. Threads of one process may write different segments of a cell: the
+package makes them take turns. Workers pass `record_presence=False`,
+because `nonempty_chunks` is shared by the whole array.
+`create_links_family` creates the array with no segments.
 
 ### Reading
 

@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -60,6 +60,7 @@ from zarr_vectors.constants import (
 )
 from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core._consolidated import open_write_group
+from zarr_vectors.core._link_locks import META, exclusive, version
 from zarr_vectors.core._local_meta import resolve_local_node
 from zarr_vectors.core._vlen import (
     cell_region as _vlen_cell_region,
@@ -330,6 +331,10 @@ class Group:
     # Links arrays created inside the open write block, whose cells are
     # therefore known to be empty.
     _new_link_arrays: set[str] | None = None
+    # Metadata version (:mod:`zarr_vectors.core._link_locks`) this handle's
+    # cached node of each links array is current with, and the cell version a
+    # new one was created at.
+    _link_versions: dict[str, tuple[int, int]] | None = None
     # Parsed directory of the last links cell read, with the cell itself.
     _last_spans: tuple[bytes, dict[str, tuple[int, int]]] | None = None
 
@@ -762,6 +767,63 @@ class Group:
 
         return link_segment_meta(self.read_array_meta(array_name), segment, own)
 
+    def _link_units(
+        self, array_name: str, keys: Iterable[str], *, meta: bool,
+    ) -> list[tuple[str, Any]]:
+        """What writing ``keys`` of a links array must hold: each cell, or its
+        shard when sharded, and with ``meta`` the array's metadata."""
+        name = f"{self.url}/{array_name}"
+        units: list[tuple[str, Any]] = [(name, META)] if meta else []
+        arr = self._sharded_chunk_array(array_name) if keys else None
+        if arr is None:
+            return units
+        shards = getattr(arr, "shards", None)
+        origin = _grid_origin(arr)
+        for key in keys:
+            coords = _parse_chunk_coords(key) if shards is not None else None
+            if shards is None or coords is None:
+                units.append((name, key))
+            else:
+                index = _coord_to_index(coords, origin)
+                units.append((name, tuple(i // s for i, s in zip(index, shards))))
+        return units
+
+    @contextmanager
+    def _links_exclusive(
+        self, cells: Mapping[str, Iterable[str]], *, meta: bool,
+    ) -> Iterator[None]:
+        """Keep other threads off ``{array: chunk keys}`` of links arrays, and
+        off their metadata with ``meta``, inside the block; what this handle
+        cached about them before another thread wrote is dropped first."""
+        if self._shard_txn is not None:
+            yield   # the transaction stages every write, for one thread
+            return
+        units = [u for name, keys in cells.items()
+                 for u in self._link_units(name, list(keys), meta=meta)]
+        with exclusive(units):
+            for name in cells:
+                self._catch_up(name)
+            yield
+            if meta:
+                seen = self._link_versions = self._link_versions or {}
+                for name in cells:
+                    if (f"{self.url}/{name}", META) in units:
+                        now = version(f"{self.url}/{name}")
+                        # Counted when the outermost section ends.
+                        seen[name] = (now[0] + 1, seen.get(name, now)[1])
+
+    def _catch_up(self, array_name: str) -> None:
+        """Forget what this handle cached about a links array that another
+        thread has written since."""
+        seen = self._link_versions = self._link_versions or {}
+        now = version(f"{self.url}/{array_name}")
+        then = seen.get(array_name, (0, 0))
+        if then[1] != now[1] and self._new_link_arrays:
+            self._new_link_arrays.discard(self._full_path(array_name))
+        if then[0] != now[0]:
+            self._drop_cached(array_name)
+        seen[array_name] = now
+
     def declare_link_segments(
         self, array_name: str, segments: dict[str, dict[str, Any]],
     ) -> None:
@@ -770,6 +832,12 @@ class Group:
 
         A segment's metadata is kept only where it differs from the array's;
         a field the array does not have yet is set on the array."""
+        with self._links_exclusive({array_name: ()}, meta=True):
+            self._declare_link_segments(array_name, segments)
+
+    def _declare_link_segments(
+        self, array_name: str, segments: dict[str, dict[str, Any]],
+    ) -> None:
         node = self._sharded_chunk_array(array_name)
         if node is None:
             raise StoreError(
@@ -905,6 +973,16 @@ class Group:
         self, held: dict[str, dict[str, dict[str, tuple[bytes, bool]]]],
     ) -> None:
         """Merge held segment writes into their cells and write those."""
+        records = self._pending_presence is None and any(
+            record for cells in held.values() for segs in cells.values()
+            for _, record in segs.values()
+        )
+        with self._links_exclusive(held, meta=records):
+            self._flush_held_segments(held)
+
+    def _flush_held_segments(
+        self, held: dict[str, dict[str, dict[str, tuple[bytes, bool]]]],
+    ) -> None:
         batch: list[tuple[str, str, bytes, bool]] = []
         for array_name, cells in held.items():
             merged = self._merged_link_cells(array_name, cells)
@@ -923,6 +1001,27 @@ class Group:
         flush_batch(self._zarr, batch)
         for array_name in held:
             self._drop_cached(array_name)
+
+    def _queued_link_cells(
+        self, writes: list[tuple[str, str, bytes, bool]], metas: Iterable[str],
+    ) -> dict[str, set[str]]:
+        """``{links array: chunk keys}`` that flushing this queue rewrites."""
+        out: dict[str, set[str]] = {}
+        arrays: dict[str, str | None] = {}
+        for name, key, _data, _record in writes:
+            if name not in arrays:
+                split = self._split_segment(name)
+                arrays[name] = (
+                    split[0] if split is not None
+                    else name if is_link_array_path(name) else None
+                )
+            array = arrays[name]
+            if array is not None:
+                out.setdefault(array, set()).add(key)
+        for name in metas:
+            if is_link_array_path(name):
+                out.setdefault(name, set())
+        return out
 
     def _fold_segments(
         self, pending: list[tuple[str, str, bytes, bool]],
@@ -1022,20 +1121,22 @@ class Group:
         keys = set(self.list_chunks(array_name))
         if getattr(self._zarr.store, "supports_listing", True):
             keys.update(self._presence_from_store(array_name, arr, verify=False))
-        found = flush_prefetch(self._zarr, [(array_name, sorted(keys))], {array_name: arr})
-        batch = []
-        for (_name, key), cell in found.items():
-            kept = without_segments(cell, gone)
-            if kept is not cell:
-                batch.append((array_name, key, kept, True))
-        if batch:
-            flush_batch(self._zarr, batch)
-            self._drop_cached(array_name)
-        node = self._sharded_chunk_array(array_name)
-        assert node is not None
-        _merge_attributes(node, {
-            "segments": {s: m for s, m in declared.items() if s not in gone},
-        })
+        with self._links_exclusive({array_name: keys}, meta=True):
+            found = flush_prefetch(self._zarr, [(array_name, sorted(keys))], {array_name: arr})
+            batch = []
+            for (_name, key), cell in found.items():
+                kept = without_segments(cell, gone)
+                if kept is not cell:
+                    batch.append((array_name, key, kept, True))
+            if batch:
+                flush_batch(self._zarr, batch)
+                self._drop_cached(array_name)
+            node = self._sharded_chunk_array(array_name)
+            assert node is not None
+            _merge_attributes(node, {
+                "segments": {s: m for s, m in self.link_segments(array_name).items()
+                                 if s not in gone},
+            })
 
     def _plan_on_arrays(
         self, plan: Iterable[tuple[str, Sequence[str]]],
@@ -1456,20 +1557,25 @@ class Group:
             pending_metas = self._pending_array_metas
             self._pending_writes = None
             self._pending_array_metas = None
-            if pending_writes:
-                pending_writes = self._fold_segments(pending_writes)
-            if pending_writes or pending_metas:
-                # Lazy import to avoid pulling the asyncio/zarr-sync
-                # machinery into the import path of every Group caller.
-                from zarr_vectors.core._batch_writer import flush_batch
+            links = self._queued_link_cells(pending_writes, pending_metas)
+            stamps = any(is_link_array_path(name) for name in pending_metas) or (
+                bool(links) and any(record for *_, record in pending_writes)
+            )
+            with self._links_exclusive(links, meta=stamps):
+                if pending_writes:
+                    pending_writes = self._fold_segments(pending_writes)
+                if pending_writes or pending_metas:
+                    # Lazy import to avoid pulling the asyncio/zarr-sync
+                    # machinery into the import path of every Group caller.
+                    from zarr_vectors.core._batch_writer import flush_batch
 
-                flush_batch(
-                    self._zarr,
-                    pending_writes,
-                    array_metas=pending_metas,
-                    codecs=codecs,
-                    durable=fsyncs(durable),
-                )
+                    flush_batch(
+                        self._zarr,
+                        pending_writes,
+                        array_metas=pending_metas,
+                        codecs=codecs,
+                        durable=fsyncs(durable),
+                    )
         finally:
             # On normal exit the queues are already None.  On an
             # exception, drop them so the Group stays usable.

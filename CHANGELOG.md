@@ -143,6 +143,9 @@ Versioning is described in
   `zarr_vectors.building.migrate_0_11(path)` (`dry_run=True` counts first).
   0.10 releases cannot read a migrated store.
 - Upgrade zarr to 3.1.6 or later.
+- A pipeline that writes the links of one chunk from several processes, one per
+  neighbour offset, must give each chunk to one process: those links now share a
+  cell. Threads of one process may still do so.
 - A pipeline that validates its output may now see errors for damage that was
   passed before.
 

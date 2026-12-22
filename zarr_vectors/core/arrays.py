@@ -1198,30 +1198,31 @@ def _ensure_link_array(
         **({} if family[0] == LINKS else {"name": "/".join(family[1:-1])}),
         **meta,
     }
-    if level_group.array_exists(array_name):
-        _refuse_unpacked_links(level_group, array_name)
-        cfg = level_group._native_sharded_config
-        full = level_group._full_path(array_name)
-        if (
-            cfg is not None
-            and full not in (level_group._new_link_arrays or ())
-            and not _array_matches_layout(level_group, array_name, cfg)
-        ):
-            # Empty, and not as this session lays arrays out: made again.
-            kept = level_group.read_array_meta(array_name)
-            kept.pop("nonempty_chunks", None)
-            kept.pop("chunk_grid_origin", None)
-            _ensure_array_dir(level_group, array_name, attributes={**kept, **fields})
+    with level_group._links_exclusive({array_name: ()}, meta=True):
+        if level_group.array_exists(array_name):
+            _refuse_unpacked_links(level_group, array_name)
+            cfg = level_group._native_sharded_config
+            full = level_group._full_path(array_name)
+            if (
+                cfg is not None
+                and full not in (level_group._new_link_arrays or ())
+                and not _array_matches_layout(level_group, array_name, cfg)
+            ):
+                # Empty, and not as this session lays arrays out: made again.
+                kept = level_group.read_array_meta(array_name)
+                kept.pop("nonempty_chunks", None)
+                kept.pop("chunk_grid_origin", None)
+                _ensure_array_dir(level_group, array_name, attributes={**kept, **fields})
+            else:
+                _write_array_meta_if_changed(level_group, array_name, fields)
         else:
-            _write_array_meta_if_changed(level_group, array_name, fields)
-    else:
-        _ensure_array_dir(level_group, array_name, attributes={
-            **fields, "encoding": LINK_CELL_ENCODING, "segments": {},
-        })
-    if segments:
-        level_group.declare_link_segments(
-            array_name, {name: dict(m) for name, m in segments.items()},
-        )
+            _ensure_array_dir(level_group, array_name, attributes={
+                **fields, "encoding": LINK_CELL_ENCODING, "segments": {},
+            })
+        if segments:
+            level_group.declare_link_segments(
+                array_name, {name: dict(m) for name, m in segments.items()},
+            )
 
 
 def create_links_family(
@@ -5267,93 +5268,98 @@ def _write_link_cells_arrays(
         _chunk_key(src) for seg, cells in by_seg.items()
         if delta == 0 and is_intra_segment(seg) for src, _, _ in cells
     })
-    plan: list[tuple[str, list[str]]] = [(links_array, keys)]
-    plan += [(link_attributes_group_path(n, delta), keys) for n in attrs]
-    plan.append((LINK_FRAGMENTS, intra_keys))
-    if txn is not None:
-        plan = [(n, [k for k in ks if not txn.serves(n, k)]) for n, ks in plan]
-    plan = [(n, ks) for n, ks in plan if ks]
-    cache = flush_prefetch(level_group._zarr, plan) if plan else {}
-
-    def raw(name: str, key: str) -> bytes:
-        # Cells staged in a shard transaction win over the store prefetch.
-        if txn is not None:
-            staged = txn.lookup(name, key)
-            if staged is not None:
-                return staged
-        return cache.get((name, key)) or b""
-
-    # Whole cells, by array and key: each is taken apart once, gains this
-    # batch's rows in every segment they fall in, and is written once.
-    opened: dict[str, dict[str, dict[str, bytes]]] = {
-        name: {key: unpack_link_cell(raw(name, key)) for key in keys}
-        for name in (links_array, *(link_attributes_group_path(n, delta) for n in attrs))
+    # A cell is read, added to and written back: no other thread may do so between.
+    touched = {
+        name: keys for name in (links_array, *(link_attributes_group_path(n, delta) for n in attrs))
     }
-    sidecars: list[tuple[str, bytes]] = []
-    stamps: dict[str, dict[str, dict[str, Any]]] = {}
-    physical = 0
-    for seg, cells in by_seg.items():
-        name = f"{links_array}/{seg}"
-        cell_dtype = _stamped_link_dtype(level_group, name, dtype)
-        flat = delta == 0 and is_intra_segment(seg)
-        for src, rows, _idx in cells:
-            key = _chunk_key(src)
-            new = _cast_checked(rows, cell_dtype, name)
-            physical += new.shape[0]
-            cell = opened[links_array][key]
-            old = cell.get(seg, b"")
-            if flat:
-                cell[seg], sidecar = _append_flat_link_cell(
-                    old, raw(LINK_FRAGMENTS, key), new, cell_dtype,
-                )
-                sidecars.append((key, sidecar))
-            else:
-                groups = decode_ragged_blob(old, cell_dtype, ncols=new.shape[1]) if old else []
-                cell[seg] = encode_ragged_blob([*groups, new], cell_dtype)
-        for attr_name, a in attrs.items():
-            attr_array = link_attributes_group_path(attr_name, delta)
-            attr_path = f"{attr_array}/{seg}"
-            meta = level_group.read_array_meta(attr_path) or {}
-            tail = tuple(meta.get("row_shape", a.shape[1:]))
-            if tail != a.shape[1:]:
-                raise ArrayError(
-                    f"{attr_path}: append shape mismatch — existing row shape "
-                    f"{tail} vs new {a.shape[1:]}"
-                )
-            stamped = meta.get("dtype")
-            holds = bool(stamped) and (
-                _stamp_is(stamped, a.dtype)
-                or any(seg in opened[attr_array][_chunk_key(src)] for src, _, _ in cells)
-                or bool(level_group.list_chunks(attr_path))
-            )
-            target = np.dtype(stamped) if holds else a.dtype
-            for src, _rows, idx in cells:
-                cell = opened[attr_array][_chunk_key(src)]
-                new_rows = _cast_checked(a[idx], target, attr_path)
-                cell[seg] = cell.get(seg, b"") + np.ascontiguousarray(new_rows).tobytes()
-            stamps.setdefault(attr_array, {})[seg] = {
-                "dtype": str(target), "row_shape": [int(d) for d in a.shape[1:]],
-            }
+    with level_group._links_exclusive(touched, meta=record_presence):
+        plan: list[tuple[str, list[str]]] = [(links_array, keys)]
+        plan += [(link_attributes_group_path(n, delta), keys) for n in attrs]
+        plan.append((LINK_FRAGMENTS, intra_keys))
+        if txn is not None:
+            plan = [(n, [k for k in ks if not txn.serves(n, k)]) for n, ks in plan]
+        plan = [(n, ks) for n, ks in plan if ks]
+        cache = flush_prefetch(level_group._zarr, plan) if plan else {}
 
-    if sidecars:
-        level_group.write_cells(LINK_FRAGMENTS, sidecars, record_presence=record_presence)
-    if level_group._pending_writes is not None or level_group._pending_segments is not None:
-        # An open write block may hold other segments of these cells.
-        for name, by_key in opened.items():
-            for seg, cells in by_seg.items():
+        def raw(name: str, key: str) -> bytes:
+            # Cells staged in a shard transaction win over the store prefetch.
+            if txn is not None:
+                staged = txn.lookup(name, key)
+                if staged is not None:
+                    return staged
+            return cache.get((name, key)) or b""
+
+        # Whole cells, by array and key: each is taken apart once, gains this
+        # batch's rows in every segment they fall in, and is written once.
+        opened: dict[str, dict[str, dict[str, bytes]]] = {
+            name: {key: unpack_link_cell(raw(name, key)) for key in keys}
+            for name in (links_array, *(link_attributes_group_path(n, delta) for n in attrs))
+        }
+        sidecars: list[tuple[str, bytes]] = []
+        stamps: dict[str, dict[str, dict[str, Any]]] = {}
+        physical = 0
+        for seg, cells in by_seg.items():
+            name = f"{links_array}/{seg}"
+            cell_dtype = _stamped_link_dtype(level_group, name, dtype)
+            flat = delta == 0 and is_intra_segment(seg)
+            for src, rows, _idx in cells:
+                key = _chunk_key(src)
+                new = _cast_checked(rows, cell_dtype, name)
+                physical += new.shape[0]
+                cell = opened[links_array][key]
+                old = cell.get(seg, b"")
+                if flat:
+                    cell[seg], sidecar = _append_flat_link_cell(
+                        old, raw(LINK_FRAGMENTS, key), new, cell_dtype,
+                    )
+                    sidecars.append((key, sidecar))
+                else:
+                    groups = decode_ragged_blob(old, cell_dtype, ncols=new.shape[1]) if old else []
+                    cell[seg] = encode_ragged_blob([*groups, new], cell_dtype)
+            for attr_name, a in attrs.items():
+                attr_array = link_attributes_group_path(attr_name, delta)
+                attr_path = f"{attr_array}/{seg}"
+                meta = level_group.read_array_meta(attr_path) or {}
+                tail = tuple(meta.get("row_shape", a.shape[1:]))
+                if tail != a.shape[1:]:
+                    raise ArrayError(
+                        f"{attr_path}: append shape mismatch — existing row shape "
+                        f"{tail} vs new {a.shape[1:]}"
+                    )
+                stamped = meta.get("dtype")
+                holds = bool(stamped) and (
+                    _stamp_is(stamped, a.dtype)
+                    or any(seg in opened[attr_array][_chunk_key(src)] for src, _, _ in cells)
+                    or bool(level_group.list_chunks(attr_path))
+                )
+                target = np.dtype(stamped) if holds else a.dtype
+                for src, _rows, idx in cells:
+                    cell = opened[attr_array][_chunk_key(src)]
+                    new_rows = _cast_checked(a[idx], target, attr_path)
+                    cell[seg] = cell.get(seg, b"") + np.ascontiguousarray(new_rows).tobytes()
+                stamps.setdefault(attr_array, {})[seg] = {
+                    "dtype": str(target), "row_shape": [int(d) for d in a.shape[1:]],
+                }
+
+        if sidecars:
+            level_group.write_cells(LINK_FRAGMENTS, sidecars, record_presence=record_presence)
+        if level_group._pending_writes is not None or level_group._pending_segments is not None:
+            # An open write block may hold other segments of these cells.
+            for name, by_key in opened.items():
+                for seg, cells in by_seg.items():
+                    level_group.write_cells(
+                        f"{name}/{seg}",
+                        [(k, by_key[k][seg]) for k in (_chunk_key(src) for src, _, _ in cells)],
+                        record_presence=record_presence,
+                    )
+        else:
+            for name, by_key in opened.items():
                 level_group.write_cells(
-                    f"{name}/{seg}",
-                    [(k, by_key[k][seg]) for k in (_chunk_key(src) for src, _, _ in cells)],
+                    name, [(key, pack_link_cell(segs)) for key, segs in by_key.items()],
                     record_presence=record_presence,
                 )
-    else:
-        for name, by_key in opened.items():
-            level_group.write_cells(
-                name, [(key, pack_link_cell(segs)) for key, segs in by_key.items()],
-                record_presence=record_presence,
-            )
-    for name, segs in stamps.items():
-        level_group.declare_link_segments(name, segs)
+        for name, segs in stamps.items():
+            level_group.declare_link_segments(name, segs)
 
     return LinkPartition(
         cell_indices={
