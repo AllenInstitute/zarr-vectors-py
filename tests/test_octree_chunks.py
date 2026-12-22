@@ -1285,7 +1285,8 @@ def test_root_metadata_round_trips_required_capabilities():
                               "axes": [{"name": "x", "type": "space"}],
                               "chunk_shape": [1.0], "bounds": [[0.0], [1.0]],
                               "geometry_types": ["point_cloud"],
-                              "required_capabilities": [CAP_PRESERVED_OBJECT_IDS, CAP_OCTREE_CHUNKS]}}
+                              "required_capabilities": [CAP_PRESERVED_OBJECT_IDS,
+                                                        CAP_OCTREE_CHUNKS]}}
     meta = RootMetadata.from_dict(attrs)
     assert meta.required_capabilities == [CAP_PRESERVED_OBJECT_IDS, CAP_OCTREE_CHUNKS]
     assert meta.to_dict()["zarr_vectors"]["required_capabilities"] == [

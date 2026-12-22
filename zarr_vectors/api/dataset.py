@@ -35,7 +35,7 @@ from zarr_vectors.api.result import ReadResult
 from zarr_vectors.api.schema import Layout, Schema, SchemaConflict, StorageOptions
 from zarr_vectors.api.select import Query
 from zarr_vectors.constants import GEOM_POLYLINE
-from zarr_vectors.exceptions import ArrayError, MetadataError, StoreError, ZVError
+from zarr_vectors.exceptions import ArrayError, MetadataError, ZVError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from zarr_vectors.core.group import Group

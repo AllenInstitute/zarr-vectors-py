@@ -89,13 +89,13 @@ from zarr_vectors.spatial.chunking import (
     assign_chunks,
     compute_bounds,
 )
-from zarr_vectors.types.meshes import _bbox_filter, read_object_links
 from zarr_vectors.types._validate import (
     declared_bounds,
     id_array,
     index_array,
     positions_array,
 )
+from zarr_vectors.types.meshes import _bbox_filter, read_object_links
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,

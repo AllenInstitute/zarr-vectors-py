@@ -19,8 +19,8 @@ from typing import Any
 import zarr
 
 from zarr_vectors.constants import FORMAT_VERSION
-from zarr_vectors.core._consolidated import open_write_group
 from zarr_vectors.core import convention as zvc
+from zarr_vectors.core._consolidated import open_write_group
 
 __all__ = ["migrate_metadata_0_10"]
 

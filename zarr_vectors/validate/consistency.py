@@ -22,8 +22,8 @@ from zarr_vectors.core.store import (
     open_store,
     read_root_metadata,
 )
-from zarr_vectors.typing import ChunkCoords
 from zarr_vectors.types.meshes import read_draco_chunk
+from zarr_vectors.typing import ChunkCoords
 from zarr_vectors.validate.metadata import level_fields
 from zarr_vectors.validate.structure import ValidationResult
 
