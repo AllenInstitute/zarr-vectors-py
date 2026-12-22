@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from zarr_vectors.constants import ENCODING_DRACO, VERTICES
 from zarr_vectors.core.arrays import (
     chunk_fragments_tile,
     chunk_link_fragments_aligned,
@@ -22,6 +23,7 @@ from zarr_vectors.core.store import (
     read_root_metadata,
 )
 from zarr_vectors.typing import ChunkCoords
+from zarr_vectors.types.meshes import read_draco_chunk
 from zarr_vectors.validate.metadata import level_fields
 from zarr_vectors.validate.structure import ValidationResult
 
@@ -156,9 +158,16 @@ def validate_consistency(store_path: str | Path | Group) -> ValidationResult:
             getattr(level_meta_obj, "link_fragments_aligned", False),
         )
 
+        draco = lg.read_array_meta(VERTICES).get("encoding") == ENCODING_DRACO
         for ck in chunk_keys:
             try:
-                groups = read_chunk_vertices(lg, ck, ndim=ndim)
+                if draco:
+                    positions, cell_faces = read_draco_chunk(lg, ck)
+                    if cell_faces.size and cell_faces.max() >= len(positions):
+                        result.add_error(f"{prefix}: chunk {ck} has a face past its vertices")
+                    groups = [positions]
+                else:
+                    groups = read_chunk_vertices(lg, ck, ndim=ndim)
             except Exception as e:
                 result.add_error(f"{prefix}: chunk {ck} decode failed: {e}")
                 continue

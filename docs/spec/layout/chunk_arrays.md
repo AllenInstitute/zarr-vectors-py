@@ -87,7 +87,7 @@ Keys of each per-chunk array's `zarr_vectors` object, besides
 
 | Array | Keys |
 |-------|------|
-| `vertices/` | `kind` `"vertices"`, `dtype`, `encoding` (`"raw"` or `"draco"`) |
+| `vertices/` | `kind` `"vertices"`, `dtype`, `encoding` (`"raw"` or `"draco"`); a Draco array also `vertex_order` `"preserved"` |
 | `vertex_fragments/` | `kind` `"vertex_fragments"`, `encoding` `"fragment_index_v1"` |
 | `link_fragments/` | `kind` `"link_fragments"`, `encoding` `"fragment_index_v1"` |
 | `vertex_attributes/<name>/` | `kind` `"vertex_attribute"`, `name`, `dtype`, `row_shape`, and `channel_names` for a multi-column attribute |

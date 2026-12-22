@@ -9188,6 +9188,11 @@ def _reshape_vertex_buffer(
 
     Falls back to a 1-D array when ``ndim == 1``.
     """
+    if bytes(raw[:5]) == b"DRACO":
+        raise ArrayError(
+            "this vertex cell is a Draco bitstream, not a row buffer; read "
+            "Draco meshes with read_mesh or Level.read"
+        )
     arr = np.frombuffer(raw, dtype=dtype)
     return arr.reshape(-1, ndim) if ndim > 1 else arr
 

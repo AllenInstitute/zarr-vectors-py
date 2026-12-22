@@ -113,8 +113,9 @@ building.write_mesh("cells_draco.zarrvectors", vertices, faces,
 ```
 
 Draco rounds each coordinate to `draco_quantization_bits` bits, so positions
-are not stored exactly. The readers in this package do not decode Draco
-chunks: `read()`, `select()` and `MeshReader` need a raw store.
+are not stored exactly. Vertex order is kept, so faces and vertex attributes
+line up. `read()` and `read_mesh` decode Draco chunks; `MeshReader`, object
+selection, edits and `build_pyramid` need a raw store.
 
 ## 6. Add coarser levels
 

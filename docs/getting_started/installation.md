@@ -17,7 +17,7 @@ Install an extra with `pip install "zarr-vectors[<extra>]"`.
 
 | Extra | Adds | See |
 |-------|------|-----|
-| `draco` | `DracoPy`, needed to read Draco-compressed meshes | |
+| `draco` | `DracoPy`, to write and read Draco-compressed meshes | |
 | `obstore` (alias `cloud`) | Amazon S3, Google Cloud Storage and Azure through `obstore` | [Cloud stores](../how_to/cloud_stores.md) |
 | `fsspec` | The same clouds through `s3fs`, `gcsfs` and `adlfs` | [Cloud stores](../how_to/cloud_stores.md) |
 | `icechunk` | The Icechunk transactional store; needs Python 3.12 or later | [Cloud stores](../how_to/cloud_stores.md) |

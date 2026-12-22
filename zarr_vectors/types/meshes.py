@@ -15,6 +15,7 @@ Supports two encoding modes:
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -36,6 +37,7 @@ from zarr_vectors.constants import (
     VERTICES,
 )
 from zarr_vectors.core.arrays import (
+    _chunk_key,
     chunk_vertex_count,
     create_attribute_array,
     create_links_array,
@@ -384,6 +386,9 @@ def write_mesh(
         create_vertices_array(
             level_group, dtype=dtype, encoding=stored_encoding,
         )
+        if is_draco:
+            # Cells whose vertices sit at their link and attribute rows.
+            level_group.write_array_meta(VERTICES, {"vertex_order": "preserved"})
         create_object_index_array(level_group)
         # The links family is created by ``write_links`` below, stamped
         # with the real face arity.  The pre-merge cross-chunk family was
@@ -700,13 +705,20 @@ def _read_mesh(
         all_positions: list[npt.NDArray] = []
         chunk_offsets: dict[ChunkCoords, int] = {}
         running = 0
+        # Faces held inside Draco cells, as output rows.
+        cell_faces: list[npt.NDArray[np.int64]] = []
 
         for chunk_coords in chunk_keys:
             chunk_offsets[chunk_coords] = running
             try:
-                groups = read_chunk_vertices(
-                    level_group, chunk_coords, dtype=dtype, ndim=ndim
-                )
+                if encoding == ENCODING_DRACO:
+                    positions, faces = read_draco_chunk(level_group, chunk_coords, dtype)
+                    cell_faces.append(faces + running)
+                    groups = [positions]
+                else:
+                    groups = read_chunk_vertices(
+                        level_group, chunk_coords, dtype=dtype, ndim=ndim
+                    )
                 for fragment in groups:
                     all_positions.append(fragment)
                     running += len(fragment)
@@ -741,6 +753,9 @@ def _read_mesh(
         faces_out = read_link_rows(level_group, row_maps, cells=link_cells)
         if faces_out.shape[1] != link_width:
             faces_out = np.zeros((0, link_width), dtype=np.int64)
+        if cell_faces:
+            inner = row_of[np.concatenate(cell_faces)]
+            faces_out = np.concatenate((inner[(inner >= 0).all(axis=1)], faces_out))
 
         return {
             "vertices": positions_out,
@@ -1024,6 +1039,33 @@ def _empty_mesh_result(ndim: int, link_width: int) -> dict[str, Any]:
     }
 
 
+def read_draco_chunk(
+    level_group: Any,
+    chunk_coords: ChunkCoords,
+    dtype: np.dtype | str = np.float32,
+) -> tuple[npt.NDArray, npt.NDArray[np.int64]]:
+    """A Draco chunk's ``(V, 3)`` positions, in link and attribute row
+    order, and the ``(F, 3)`` chunk-local faces inside its bitstream."""
+    from zarr_vectors.encoding.draco import draco_decode_cell
+
+    key = _chunk_key(chunk_coords)
+    try:
+        raw = level_group.read_bytes(VERTICES, key)
+    except Exception as e:
+        raise ArrayError(f"Cannot read vertices chunk {key}: {e}") from e
+    if not len(raw):
+        return np.zeros((0, 3), dtype=dtype), np.zeros((0, 3), dtype=np.int64)
+    if level_group.read_array_meta(VERTICES).get("vertex_order") != "preserved":
+        warnings.warn(
+            "this Draco mesh was written without vertex order preserved "
+            "(zarr-vectors 0.10 or earlier): cross-chunk faces and vertex "
+            "attributes refer to the wrong vertices. Rewrite it from the source.",
+            stacklevel=2,
+        )
+    positions, faces = draco_decode_cell(bytes(raw))
+    return positions.astype(dtype), faces
+
+
 def _write_draco_chunk(
     level_group: Any,
     chunk_coords: ChunkCoords,
@@ -1044,7 +1086,6 @@ def _write_draco_chunk(
 
     # Store as raw bytes in the vertices chunk
     from zarr_vectors.constants import VERTEX_FRAGMENTS, VERTICES
-    from zarr_vectors.core.arrays import _chunk_key
     from zarr_vectors.encoding.fragments import encode_fragments
 
     key = _chunk_key(chunk_coords)

@@ -49,7 +49,8 @@ The `[gpu]` extras are Linux only.
 ### I get an error about `DracoPy`. What do I do?
 
 Install the Draco extra: `pip install "zarr-vectors[draco]"`. You need it to
-read a Draco-compressed store.
+write a Draco-compressed store, and to read one unless the `draco_decoder`
+tool is installed.
 
 ## Layout and pyramids
 
