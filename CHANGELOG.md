@@ -15,6 +15,8 @@ Versioning is described in
 - `compressor=` on `shard_store`, `unshard_store` and `reshard`.
 - Octree chunks carry vertex and fragment attributes through `to_octree` and
   `to_uniform`, and reads return them.
+- `EditSession.vertex_ref`, `vertex_at`, `writable_refs`, `writable_object` and
+  `current_id`. A session stays usable after `flush()`.
 - `py.typed`, so type checkers use the package's annotations.
 - A reader-support table in the codec pipeline docs, a performance page, a
   versioning page and a contributing guide.
@@ -31,6 +33,15 @@ Versioning is described in
 - A 0.10 store opened for writing raises and names `migrate_0_11`.
 - Decoding packed links on a GPU is not supported yet: `decode="auto"` decodes
   them on the host and `"device"` raises.
+- **`Dataset.editing()` edits in place by default** and honours `in_place=`.
+  Before, it always made copies of the edited objects under new ids.
+- `remove_object` deletes the object at every level and returns `None`.
+  `remove_vertex` removes one vertex, also with `atomic=False`.
+- Edits refuse positions outside the chunk grid, unknown attribute names, links
+  stored in `duplicate` mode, and adding vertices to a level chunked by an
+  attribute.
+- `vacuum` renumbers ids once for the whole store.
+- Octree-chunked levels return leaves in the order of their anchors.
 - Repacking and rebinning find cells by listing the store, keep each array's
   cell codecs, and raise on data they cannot read.
 - `set_octree` raises on an Icechunk store.
@@ -49,6 +60,13 @@ Versioning is described in
 
 ### Fixed
 
+- Moving, adding or removing a vertex keeps every other vertex, all vertex
+  attributes and all links in step. Before, edits could shift attributes onto
+  the wrong vertices and leave links pointing at the wrong rows.
+- Refreshing the pyramid after an edit rebuilds each level as it was built, or
+  refuses before removing anything.
+- `add_object` writes a polyline's cross-chunk links.
+- `write_polylines` records the columns of a multi-column vertex attribute.
 - `shard_store`, `unshard_store`, `reshard` and `rebin` can be interrupted at any
   point without losing data; the next call finishes or discards the work.
 - `to_octree` and `to_uniform` resume after a kill at any point.
