@@ -20,16 +20,18 @@ whole point of introducing it first.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 import numpy.typing as npt
+import zarr
 
 # One parser for the whole package.  There were two -- this and the one
 # in ``_api_version`` -- for a syntax that has to mean the same thing in
 # both.
 from zarr_vectors._api_version import parse_version as _parse_version
 from zarr_vectors._api_version import satisfies as _satisfies
+from zarr_vectors._query_nodes import HandleCache
 from zarr_vectors.api.level import Level
 from zarr_vectors.api.result import ReadResult
 from zarr_vectors.api.schema import Layout, Schema, SchemaConflict, StorageOptions
@@ -37,8 +39,7 @@ from zarr_vectors.api.select import Query
 from zarr_vectors.constants import GEOM_POLYLINE
 from zarr_vectors.exceptions import ArrayError, MetadataError, StoreError, ZVError
 
-if TYPE_CHECKING:  # pragma: no cover - typing only
-    from zarr_vectors.core.group import Group
+from zarr_vectors.core.group import Group
 
 __all__ = [
     "Dataset",
@@ -62,7 +63,7 @@ class Dataset:
     rather than by calling the constructor.
     """
 
-    __slots__ = ("_group", "_meta", "_levels", "_storage", "_url")
+    __slots__ = ("_cache", "_group", "_meta", "_levels", "_storage", "_url")
 
     def __init__(self, group: Group, *, storage: StorageOptions | None = None) -> None:
         self._group = group
@@ -70,6 +71,8 @@ class Dataset:
         self._meta: Any = None
         self._levels: dict[int, Level] = {}
         self._url: str | None = None
+        # Node metadata and shard indexes, kept while the handle is read-only.
+        self._cache = HandleCache()
 
     # ---------------- identity ----------------
 
@@ -223,6 +226,25 @@ class Dataset:
         return HeaderRegistry(self._group)
 
     # ---------------- reading ----------------
+
+    def refresh(self) -> None:
+        """Forget what this handle has read of the store's layout.
+
+        A read-only dataset keeps array metadata (which lists the cells that
+        hold data) and shard indexes between queries, so it does not see
+        what another writer does to the store afterwards: new cells are
+        missed, and a rewritten shard can fail to decode or decode wrongly.
+        Call this after the store has changed.  A writable (``mode="r+"``)
+        dataset keeps none of it.
+        """
+        root = self._group._zarr
+        if root.store.read_only:
+            self._group = Group._from_zarr(
+                zarr.open_group(store=root.store, path=root.path, mode="r"),
+            )
+        self._cache.clear()
+        self._meta = None
+        self._levels.clear()
 
     def select(self, **kw: Any) -> Query:
         # ``level=None`` is the documented "not specified" sentinel -- it is

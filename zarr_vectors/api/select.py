@@ -236,11 +236,9 @@ class Query:
 
     def read(self) -> ReadResult:
         """Execute and return the whole answer."""
-        from zarr_vectors import _query_nodes
-
         level = self._level
-        with _query_nodes.primed(level._dataset._group, level.index), level._held_store():
-            return self._level._execute(self._selection)
+        with level._primed(), level._held_store():
+            return level._execute(self._selection)
 
     async def aread(self) -> ReadResult:
         """Execute without ever blocking on zarr's ``sync()`` bridge.

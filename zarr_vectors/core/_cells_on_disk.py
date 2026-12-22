@@ -724,6 +724,21 @@ def read_indexes(src: CellSource, keys: list[str]) -> list[np.ndarray | None | E
     """
     if src.local_root is not None:
         return _batched(_read_index, [(src, _file(src, k)) for k in keys])
+    from zarr_vectors._query_nodes import keep_shard_index, shard_index
+
+    held = [shard_index(src.store, k) for k in keys]
+    missing = [k for k, index in zip(keys, held) if index is None]
+    if not missing:
+        return held
+    got = dict(zip(missing, _fetch_indexes(src, missing)))
+    for key, index in got.items():
+        if isinstance(index, np.ndarray):
+            keep_shard_index(src.store, key, index)
+    return [got[k] if index is None else index for k, index in zip(keys, held)]
+
+
+def _fetch_indexes(src: CellSource, keys: list[str]) -> list[np.ndarray | None | Exception]:
+    """:func:`read_indexes` through the store."""
     from zarr.abc.store import RangeByteRequest, SuffixByteRequest
 
     if src.index_format == "zarr_octree":

@@ -300,18 +300,25 @@ async def _fetch_listings(
     spinning.
     """
     from zarr_vectors._query_nodes import listing as primed_listing
-    from zarr_vectors._query_nodes import remember
+    from zarr_vectors._query_nodes import lookup, remember
 
     async def one(path: str) -> tuple[str, list[str]] | None:
         known = primed_listing(root.store, path)
         if known is not None:
             return path, known
+        primed = lookup(root.store, path) if path else None
         try:
-            node = await root.getitem(path) if path else root
+            if isinstance(primed, zarr.Group):
+                node = primed._async_group
+            else:
+                node = await root.getitem(path) if path else root
         except KeyError:
+            remember(root.store, path, _ABSENT)
             return path, []
         if not isinstance(node, zarr.AsyncGroup):
             return path, []
+        if path:
+            remember(root.store, path, zarr.Group(node))
         try:
             # One pass (each loads every child's zarr.json); children kept.
             names = set()

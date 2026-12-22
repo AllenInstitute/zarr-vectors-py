@@ -31,7 +31,7 @@ def _without(monkeypatch, names):
     if "held_level" in names:
         monkeypatch.setattr(Level, "_held_store", lambda self: contextlib.nullcontext())
     if "primed_nodes" in names:
-        monkeypatch.setattr(_query_nodes, "primed", lambda root, level: contextlib.nullcontext())
+        monkeypatch.setattr(_query_nodes, "primed", lambda root, level, **kw: contextlib.nullcontext())
     if "gathered_indexes" in names:
         monkeypatch.setattr(_cells_on_disk, "_prefetch_indexes", lambda requests: {})
 

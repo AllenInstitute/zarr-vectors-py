@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import numpy.typing as npt
 
+from zarr_vectors import _query_nodes
 from zarr_vectors.api.result import Attributes, ReadResult
 from zarr_vectors.api.select import Query, Selection
 from zarr_vectors.constants import (
@@ -121,6 +122,14 @@ _ATTR_GROUPS: dict[str, str] = {
     "group": GROUP_ATTRIBUTES,
     "link": LINK_ATTRIBUTES,
 }
+
+
+def _or_true(get: Any) -> bool:
+    """``get()``, or True when the level cannot say what it is."""
+    try:
+        return bool(get())
+    except (ZVError, KeyError):
+        return True
 
 
 def _narrows(selection: Selection) -> bool:
@@ -369,6 +378,17 @@ class Level:
             yield
         finally:
             self._held = None
+
+    @contextlib.contextmanager
+    def _primed(self) -> Iterator[None]:
+        """Resolve what a read of this level needs in one gather; a
+        read-only dataset starts from, and keeps, what earlier reads did."""
+        dataset = self._dataset
+        root = dataset._group
+        links = _or_true(lambda: self.kind in (GEOM_MESH, GEOM_GRAPH, GEOM_SKELETON))
+        cache = dataset._cache if root._zarr.store.read_only else None
+        with _query_nodes.primed(root, self._index, links=links, cache=cache):
+            yield
 
     def select(self, **kw: Any) -> Query:
         """Build a query against this level.  Nothing is read yet."""

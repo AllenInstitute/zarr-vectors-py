@@ -581,6 +581,10 @@ def _read_mesh(
     root_meta = read_root_metadata(root)
     level_group = get_resolution_level(root, level)
     ndim = root_meta.sid_ndim
+    # Every link array in one round-trip rather than one as each is met.
+    level_group.prime_nodes([
+        f"{links_group_path(0)}/{seg}" for seg in list_link_offsets(level_group, 0)
+    ])
 
     # Per-level chunk_shape may override root (v0.7+).
     try:
