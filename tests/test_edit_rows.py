@@ -8,7 +8,11 @@ import numpy as np
 import pytest
 
 import zarr_vectors as zv
-from zarr_vectors.core.arrays import read_all_groupings, read_object_attributes
+from zarr_vectors.core.arrays import (
+    read_all_groupings,
+    read_links,
+    read_object_attributes,
+)
 from zarr_vectors.core.store import get_resolution_level, open_store
 from zarr_vectors.exceptions import EditError
 from zarr_vectors.ops import EditSession
@@ -198,3 +202,17 @@ def test_copy_takes_the_originals_place_in_its_groups(tmp_path: Path) -> None:
     level = get_resolution_level(open_store(path), 0)
     assert read_all_groupings(level) == [[new, 1]]
     assert read_object_attributes(level, "len")[new] == 5.0
+
+
+def test_an_added_line_is_linked_across_chunks(tmp_path: Path) -> None:
+    path = _lines(tmp_path / "a.zv")
+    level = get_resolution_level(open_store(path), 0)
+    before = len(read_links(level))
+    with EditSession(open_store(path, mode="r+"), atomic=False) as ed:
+        ref = ed.add_object(
+            level=0, vertices=np.array([[5, 5, 5], [15, 5, 5], [25, 5, 5]], np.float32),
+        )
+    level = get_resolution_level(open_store(path), 0)
+    assert len(read_links(level)) == before + 2
+    np.testing.assert_array_equal(_line(path, ref.object_id)[:, 0], [5, 15, 25])
+    assert validate(path, level=5).ok

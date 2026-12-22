@@ -26,7 +26,6 @@ import numpy.typing as npt
 from zarr_vectors.exceptions import EditError
 from zarr_vectors.ops import _rows
 from zarr_vectors.ops.refs import ObjectRef
-from zarr_vectors.spatial.chunking import assign_chunks
 from zarr_vectors.typing import ChunkCoords, ObjectManifest
 
 if TYPE_CHECKING:
@@ -42,41 +41,29 @@ def add_object_in_session(
 ) -> ObjectRef:
     """Append a brand-new object with one fragment per touched chunk.
 
-    The vertex set is split across chunks via
-    :func:`~zarr_vectors.spatial.chunking.assign_chunks`; each touched
-    chunk gets a new fragment containing the rows assigned to it.  The
-    new OID is allocated via the session's prefix allocator (when set)
-    and the manifest is written at that OID.
+    Each run of consecutive vertices in one chunk becomes a fragment of
+    that chunk, so the manifest keeps the order of ``vertices``.  A
+    polyline is linked across its chunk boundaries.  A vertex outside the
+    store's chunk grid is refused.  The new OID is allocated via the
+    session's prefix allocator (when set).
 
     Per-vertex ``attrs`` are forwarded into each new fragment in the
     matching chunk-local order.  Per-object attrs are not handled here
     — call :meth:`EditSession.edit_attribute` after ``add_object``.
     """
-    from zarr_vectors.core.metadata import RootMetadata
-
     verts = np.atleast_2d(np.asarray(vertices, dtype=np.float64))
     if verts.size == 0:
         raise EditError("add_object: vertices must be non-empty")
-
-    meta = RootMetadata.from_dict(session.root.attrs.to_dict())
-    chunk_shape = tuple(meta.chunk_shape)
-    if verts.shape[1] != meta.sid_ndim:
-        raise EditError(
-            f"add_object: vertices arity {verts.shape[1]} != "
-            f"store ndim {meta.sid_ndim}"
-        )
-
-    by_chunk = assign_chunks(verts, chunk_shape)
+    # Every row is checked (arity, finite, inside the grid) before any is
+    # staged.
+    row_chunk = [
+        session._chunk_of(level, session._position(row)) for row in verts
+    ]
     # Manifest order follows the source row order of ``vertices`` so
     # implicit-sequential conventions get a stable parent->child chain.
     # Walk vertex rows and append to the matching chunk's fragment.
     # For multi-row fragments we group contiguous runs that share a
     # chunk so a single fragment captures them, preserving order.
-    row_chunk = np.empty(verts.shape[0], dtype=object)
-    for cc, idx in by_chunk.items():
-        for i in idx:
-            row_chunk[i] = cc
-
     manifest: ObjectManifest = []
     i = 0
     while i < verts.shape[0]:
@@ -98,7 +85,11 @@ def add_object_in_session(
         i = j
 
     new_oid = session._allocate_atomic_oid(level)
-    _rows.set_manifest(session, level, new_oid, manifest)
+    _rows.set_manifest(session, level, new_oid, [])
+    # A polyline crossing chunks needs its cross-chunk link records.
+    with _rows.relinking(session, level, [new_oid]):
+        _rows.set_manifest(session, level, new_oid, manifest)
+    session._new_points.extend(verts)
     session._fresh.add((level, new_oid))
     session._mark_edit(level)
     return ObjectRef(level=level, object_id=int(new_oid))
