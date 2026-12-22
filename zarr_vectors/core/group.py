@@ -561,6 +561,7 @@ class Group:
                 f"path. Per-chunk arrays must be allocated first (see "
                 f"arrays._ensure_array_dir / create_sharded_chunk_array)."
             )
+        self._refuse_shared_shard_write(array_name, sharded_arr)
         coords = _parse_chunk_coords(chunk_key)
         if coords is None:
             raise StoreError(
@@ -619,6 +620,7 @@ class Group:
                 f"path. Per-chunk arrays must be allocated first (see "
                 f"arrays._ensure_array_dir / create_sharded_chunk_array)."
             )
+        self._refuse_shared_shard_write(array_name, sharded_arr)
         origin = _grid_origin(sharded_arr)
         shape = sharded_arr.shape
         pending = self._pending_writes
@@ -2420,6 +2422,34 @@ class Group:
         if is_octree_level(self):
             refuse_octree_write(self, f"{verb} {name}")
 
+    def _refuse_shared_shard_write(self, array_name: str, arr: zarr.Array) -> None:
+        """Refuse a one-cell write that another worker's write could undo.
+
+        Writing a cell of a sharded array rewrites its whole shard.  A level
+        with presence deferred is being written by many workers, so there the
+        write must be in a :meth:`shard_transaction`, or the level declared
+        with ``defer_presence(..., whole_shards=True)``.
+        """
+        if self._shard_txn is not None or not self.presence_deferred():
+            return
+        if arr.shards is None or max(arr.shards) == 1:
+            return
+        level = self._zarr.attrs.get(_LEVEL_META_KEY) or {}
+        if level.get(_SHARD_WRITERS_ATTR) == _WHOLE_SHARDS:
+            return
+        from zarr_vectors.octree_chunks.guard import is_converting
+
+        if is_converting(self):   # a coordinator repacking or converting
+            return
+        raise StoreError(
+            f"Cannot write cells of the sharded array {array_name!r} one at a "
+            f"time while the level's presence is deferred: workers sharing a "
+            f"shard overwrite each other's cells. Write inside "
+            f"shard_transaction(), or, if every shard is written by one worker "
+            f"only, declare the level with defer_presence(level, "
+            f"whole_shards=True)"
+        )
+
     def _drop_level_claim(self, key: str) -> None:
         """Remove ``key`` from this level's metadata when it is set."""
         try:
@@ -2865,6 +2895,8 @@ _NONEMPTY_CHUNKS_ATTR = "nonempty_chunks"
 #: (top-level ``zarr_vectors_presence`` before format 0.10.0).
 _PRESENCE_DECL_ATTR = "presence"
 _PRESENCE_DEFERRED = "deferred"
+_SHARD_WRITERS_ATTR = "shard_writers"   # level key, only while deferred
+_WHOLE_SHARDS = "whole_shards"
 
 
 class PresenceEvent(NamedTuple):

@@ -67,7 +67,10 @@ separate from sharding and defaults to none.
 The shard is the unit of storage: writing one cell rewrites its shard.
 Parallel workers that write cells of the same shard can lose each other's
 updates, so give each worker whole shards, or write unsharded and run
-`shard_store` once at the end.
+`shard_store` once at the end. On a level with
+[presence deferred](../layout/level_groups.md), writing a cell of a sharded
+array raises `StoreError` unless it is inside `shard_transaction` or the level
+was declared with `defer_presence(level, whole_shards=True)`.
 
 ### On disk
 
