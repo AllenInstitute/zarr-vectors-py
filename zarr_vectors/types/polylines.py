@@ -35,7 +35,6 @@ from zarr_vectors.constants import (
 from zarr_vectors.core.arrays import (
     _read_chunk_fragments,
     _reshape_vertex_buffer,
-    attribute_layout,
     create_attribute_array,
     create_fragment_attribute_array,
     create_groupings_array,
@@ -43,8 +42,8 @@ from zarr_vectors.core.arrays import (
     create_object_attributes_array,
     create_object_index_array,
     create_vertices_array,
+    fragment_rows,
     read_all_object_manifests_csr,
-    read_chunk_attributes,
     read_fragment,
     read_group_object_ids,
     read_object_manifest_rows,
@@ -81,13 +80,14 @@ from zarr_vectors.core.store import (
     read_level_metadata,
     read_root_metadata,
 )
-from zarr_vectors.exceptions import ArrayError, ChunkingError, StoreError
+from zarr_vectors.exceptions import ArrayError, ChunkingError
 from zarr_vectors.spatial.boundary import (
     _pack_rows,
 )
 from zarr_vectors.spatial.chunking import (
     compute_bounds,
 )
+from zarr_vectors.types._cells import attribute_cell, attribute_layouts, columns, vertex_rows
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,
@@ -553,6 +553,7 @@ def read_polylines(
     bbox: BoundingBox | None = None,
     chunks: list[ChunkCoords] | None = None,
     attribute_filter: dict[str, Any] | None = None,
+    attribute_names: list[str] | None = None,
     backend: str | None = None,
 ) -> dict[str, Any]:
     """Read polylines/streamlines from a zarr vectors store.
@@ -577,6 +578,8 @@ def read_polylines(
             (the effective whitelist is the intersection of the two
             chunk sets). ``chunks=[]`` yields an empty result;
             ``chunks=None`` (default) applies no chunk filter.
+        attribute_names: Per-vertex attributes to read.  ``None`` reads
+            every one the level holds, ``[]`` none.
 
     Returns:
         Dict with:
@@ -616,6 +619,7 @@ def read_polylines(
             bbox=bbox,
             chunks=chunks,
             attribute_filter=attribute_filter,
+            attribute_names=attribute_names,
         )
 
 
@@ -628,6 +632,7 @@ def _read_polylines(
     bbox: BoundingBox | None,
     chunks: list[ChunkCoords] | None,
     attribute_filter: dict[str, Any] | None,
+    attribute_names: list[str] | None,
 ) -> dict[str, Any]:
     """Body of :func:`read_polylines`, against an already-open store.
 
@@ -753,27 +758,22 @@ def _read_polylines(
     result_polylines: list[list[npt.NDArray]] = []
     # One entry per emitted polyline, mirroring ``result_polylines``:
     # ``{name: [rows_per_fragment, ...]}``.
-    result_attrs: list[dict[str, list[npt.NDArray | None]]] = []
+    result_attrs: list[dict[str, list[npt.NDArray]]] = []
     result_object_ids: list[int] = []
     total_verts = 0
 
-    # Every per-vertex attribute the level carries.  Unlike read_points,
-    # this reader has no ``attribute_names`` term for a caller to narrow
-    # with, so it reads what is there -- the same choice read_lines makes.
-    attr_layouts: dict[str, tuple[np.dtype, int]] = {}
-    try:
-        _attr_names = sorted(level_group[VERTEX_ATTRIBUTES].children())
-    except Exception:
-        _attr_names = []
-    if _attr_names:
-        level_group.prime_nodes(
-            [f"{VERTEX_ATTRIBUTES}/{_n}" for _n in _attr_names],
+    # The asked-for per-vertex attributes; every one the level carries
+    # when the caller does not say.
+    if attribute_names is None:
+        attribute_names = (
+            sorted(level_group[VERTEX_ATTRIBUTES].children())
+            if VERTEX_ATTRIBUTES in level_group else []
         )
-    for _name in _attr_names:
-        try:
-            attr_layouts[_name] = attribute_layout(level_group, _name)
-        except Exception:
-            continue
+    if attribute_names:
+        level_group.prime_nodes(
+            [f"{VERTEX_ATTRIBUTES}/{_n}" for _n in attribute_names],
+        )
+    attr_layouts = attribute_layouts(level_group, list(attribute_names))
 
     # The whole level, unfiltered: vectorised fast path, else the loop below.
     if (
@@ -781,9 +781,10 @@ def _read_polylines(
         and target_chunks is None
         and chunk_whitelist is None
         and filter_bin is None
-        and not attr_layouts
     ):
-        whole = _read_whole_level(level_group, len(object_ids), dtype, ndim)
+        whole = _read_whole_level(
+            level_group, len(object_ids), dtype, ndim, attr_layouts, level,
+        )
         if whole is not None:
             return whole
 
@@ -899,52 +900,40 @@ def _read_polylines(
         # narrowed read, because a level-ordered column cannot be aligned
         # to a by-object assembly.  Read here and the two orders are the
         # same order by construction.
-        attr_cache: dict[tuple[str, ChunkCoords], list[npt.NDArray]] = {}
+        attr_cache: dict[tuple[str, ChunkCoords], npt.NDArray] = {}
 
         def _read_attr_fragment(
             name: str, cc: ChunkCoords, fragment_idx: int,
-        ) -> npt.NDArray | None:
-            key = (name, cc)
-            if key not in attr_cache:
+        ) -> npt.NDArray:
+            buf = attr_cache.get((name, cc))
+            index = read_vertex_fragment_index(level_group, cc)
+            if buf is None:
+                key = ".".join(str(c) for c in cc)
                 a_dtype, a_ncols = attr_layouts[name]
-                try:
-                    attr_cache[key] = read_chunk_attributes(
-                        level_group, name, cc, dtype=a_dtype, ncols=a_ncols,
-                    )
-                except (ArrayError, StoreError):
-                    attr_cache[key] = []
-            rows = attr_cache[key]
-            if 0 <= fragment_idx < len(rows):
-                return rows[fragment_idx]
-            return None
+                n_rows = vertex_rows(level_group, key, index, dtype, ndim, level)
+                buf = attr_cache[(name, cc)] = attribute_cell(
+                    level_group, name, key, n_rows, a_dtype, a_ncols, level,
+                )
+            rows = fragment_rows(buf, index, fragment_idx)
+            return rows.reshape(-1) if attr_layouts[name][1] == 1 else rows
 
         def _read_run(
             entries: list[FragmentRef],
-        ) -> tuple[list[npt.NDArray], dict[str, list[npt.NDArray | None]]]:
+        ) -> tuple[list[npt.NDArray], dict[str, list[npt.NDArray]]]:
             """One emitted polyline's fragments, with its attribute rows.
 
-            Kept in lockstep deliberately: a fragment that fails to read
-            is skipped, and skipping it in one list but not the other is
-            exactly how a column ends up describing the wrong vertices.
-            A fragment whose attribute rows are missing or the wrong
-            length records ``None``, which drops that column rather than
-            misaligning it.
+            Kept in lockstep: a fragment the chunk does not have is
+            skipped from both.
             """
             frags: list[npt.NDArray] = []
-            attrs: dict[str, list[npt.NDArray | None]] = {
-                name: [] for name in attr_layouts
-            }
+            attrs: dict[str, list[npt.NDArray]] = {name: [] for name in attr_layouts}
             for cc, fragment_index in entries:
                 fragment = _read_fragment(cc, fragment_index)
                 if fragment is None:
                     continue
                 frags.append(fragment)
                 for name in attr_layouts:
-                    rows = _read_attr_fragment(name, cc, fragment_index)
-                    attrs[name].append(
-                        None if rows is None or len(rows) != len(fragment)
-                        else rows
-                    )
+                    attrs[name].append(_read_attr_fragment(name, cc, fragment_index))
             return frags, attrs
 
         for oid in object_ids:
@@ -1018,21 +1007,10 @@ def _read_polylines(
     finally:
         _batched_reads_cm.__exit__(None, None, None)
 
-    # A column is returned only when every fragment of every emitted
-    # polyline supplied its rows, so it lines up with ``polylines``
-    # flattened in the same order.  Anything short is dropped rather than
-    # misaligned.
     attrs_out: dict[str, npt.NDArray] = {}
     for _name in attr_layouts:
-        parts: list[npt.NDArray] = []
-        complete = bool(result_attrs)
-        for per_poly in result_attrs:
-            rows = per_poly.get(_name) or []
-            if not rows or any(r is None for r in rows):
-                complete = False
-                break
-            parts.extend(rows)
-        if complete and parts:
+        parts = [rows for per_poly in result_attrs for rows in per_poly[_name]]
+        if parts:
             attrs_out[_name] = np.concatenate(parts, axis=0)
 
     return {
@@ -1143,6 +1121,8 @@ def _read_whole_level(
     num_objects: int,
     dtype: np.dtype,
     ndim: int,
+    attr_layouts: dict[str, tuple[np.dtype, int]],
+    level: int,
 ) -> dict[str, Any] | None:
     """The per-object full read of :func:`_read_polylines`, from CSR
     manifests; None for any case that loop handles specially (bad
@@ -1197,7 +1177,11 @@ def _read_whole_level(
     buffers: list[npt.NDArray] = []
     tables: list[npt.NDArray[np.int64]] = []
     base = 0
-    with level_group.batched_reads([(VERTICES, keys), (VERTEX_FRAGMENTS, keys)]):
+    attr_buffers: dict[str, list[npt.NDArray]] = {name: [] for name in attr_layouts}
+    with level_group.batched_reads([
+        (VERTICES, keys), (VERTEX_FRAGMENTS, keys),
+        *((f"{VERTEX_ATTRIBUTES}/{name}", keys) for name in attr_layouts),
+    ]):
         for cc, key in zip(chunk_list, keys):
             try:
                 raw = level_group.read_bytes(VERTICES, key)
@@ -1218,6 +1202,10 @@ def _read_whole_level(
             buffers.append(full)
             tables.append(table + np.array([base, 0], dtype=np.int64))
             base += full.shape[0]
+            for name, (a_dtype, a_ncols) in attr_layouts.items():
+                attr_buffers[name].append(attribute_cell(
+                    level_group, name, key, full.shape[0], a_dtype, a_ncols, level,
+                ))
     n_fragments = np.array([t.shape[0] for t in tables], dtype=np.int64)
     entry_fragment = fragment_idx[entries]
     if bool(
@@ -1235,6 +1223,15 @@ def _read_whole_level(
     fragments = [
         vertices[a:b] for a, b in zip(starts.tolist(), stops.tolist())
     ]
+    # Every emitted vertex's row in ``vertices``, fragment by fragment.
+    attrs_out: dict[str, npt.NDArray] = {}
+    if attr_layouts:
+        ends_at = np.cumsum(spans[:, 1])
+        take = np.repeat(starts - (ends_at - spans[:, 1]), spans[:, 1]) + np.arange(
+            int(spans[:, 1].sum()),
+        )
+        for name, (a_dtype, a_ncols) in attr_layouts.items():
+            attrs_out[name] = columns(attr_buffers[name], a_dtype, a_ncols)[take]
     bounds = [0, *ends.tolist()]
     polylines = [
         fragments[a:b] for a, b in zip(bounds[:-1], bounds[1:])
@@ -1242,7 +1239,7 @@ def _read_whole_level(
     return {
         "polylines": polylines,
         "object_ids": ids[rows].tolist(),
-        "vertex_attributes": {},
+        "vertex_attributes": attrs_out,
         "ndim": ndim,
         "polyline_count": len(polylines),
         "vertex_count": int(spans[:, 1].sum()),

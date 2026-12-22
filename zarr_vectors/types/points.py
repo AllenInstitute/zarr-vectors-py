@@ -38,7 +38,6 @@ from zarr_vectors.constants import (
 from zarr_vectors.core.arrays import (
     _chunk_key,
     _reshape_vertex_buffer,
-    attribute_buffer,
     create_attribute_array,
     create_fragment_attribute_array,
     create_groupings_array,
@@ -97,6 +96,7 @@ from zarr_vectors.encoding.categorical import (
 )
 from zarr_vectors.exceptions import ArrayError, StoreError, ZVDeprecationWarning
 from zarr_vectors.spatial.chunking import compute_bounds
+from zarr_vectors.types._cells import attribute_cell, vertex_rows
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,
@@ -620,6 +620,7 @@ def _read_points(
         attr_layouts = {
             name: _read_attribute_meta(level_group, name)
             for name in (attribute_names or ())
+            if level_group.array_exists(f"{VERTEX_ATTRIBUTES}/{name}")
         }
 
         # Every manifest in one coordinate selection, not one read per
@@ -691,38 +692,24 @@ def _read_points(
                 except (ArrayError, StoreError):
                     continue
                 full = _reshape_vertex_buffer(raw, dtype, ndim)
-                attr_full: dict[str, npt.NDArray | None] = {}
-                for name, (a_dtype, _a_ncols, _enc) in attr_layouts.items():
-                    try:
-                        attr_full[name] = attribute_buffer(
-                            level_group.read_bytes(
-                                f"{VERTEX_ATTRIBUTES}/{name}", key,
-                            ),
-                            fi, a_dtype,
-                            what=f"Attribute '{name}' chunk {key}",
-                        )
-                    except (ArrayError, StoreError):
-                        attr_full[name] = None
+                attr_full: dict[str, npt.NDArray] = {}
+                if attr_layouts:
+                    n_rows = vertex_rows(level_group, key, fi, dtype, ndim, level)
+                for name, (a_dtype, a_ncols, _enc) in attr_layouts.items():
+                    attr_full[name] = attribute_cell(
+                        level_group, name, key, n_rows, a_dtype, a_ncols, level,
+                    )
                 for slot, pos, fragment_index in entries:
                     if not 0 <= fragment_index < fi.num_fragments:
                         continue
                     rows = fragment_rows(full, fi, fragment_index)
                     per_object[slot][pos] = rows
-                    n_pts = len(rows)
                     # Same fragment, same order, so the attribute rows
-                    # line up with the positions without any further
-                    # bookkeeping.  A fragment whose attribute rows are
-                    # missing or the wrong length drops the whole column
-                    # rather than misaligning it -- see below.
+                    # line up with the positions.
                     for name, (_a_dtype, a_ncols, _enc) in attr_layouts.items():
-                        buf = attr_full[name]
-                        if buf is None:
-                            continue
-                        a_rows = shape_attribute_rows(
-                            fragment_rows(buf, fi, fragment_index), a_ncols,
+                        per_object_attrs[name][slot][pos] = shape_attribute_rows(
+                            fragment_rows(attr_full[name], fi, fragment_index), a_ncols,
                         )
-                        if len(a_rows) == n_pts:
-                            per_object_attrs[name][slot][pos] = a_rows
 
         for slot, oid in enumerate(kept_oids):
             for pos, rows in enumerate(per_object[slot]):
@@ -752,10 +739,7 @@ def _read_points(
 
         attrs_out: dict[str, npt.NDArray] = {}
         for name, parts in all_attrs.items():
-            # A column is returned only when every fragment supplied its
-            # rows.  A short column cannot be aligned to ``positions``,
-            # and a silently misaligned one is worse than an absent one.
-            if not parts or any(part is None for part in parts):
+            if not parts:
                 continue
             column = np.concatenate(parts, axis=0)
             if mask is not None:
@@ -1081,6 +1065,7 @@ def _read_points(
             return _empty_result(ndim)
 
         positions_out = np.concatenate(all_positions, axis=0)
+        n_rows_read = len(positions_out)
 
         # Apply precise bbox filter (chunk-level is coarse)
         if bbox is not None:
@@ -1097,6 +1082,8 @@ def _read_points(
         attrs_out: dict[str, npt.NDArray] = {}
         if attribute_names:
             for attr_name in attribute_names:
+                if not level_group.array_exists(f"{VERTEX_ATTRIBUTES}/{attr_name}"):
+                    continue
                 attr_dtype, attr_ncols, attr_encoding = _read_attribute_meta(
                     level_group, attr_name,
                 )
@@ -1147,6 +1134,10 @@ def _read_points(
                             continue
                         if len(rows) > 0:
                             attr_parts.append(rows)
+                if sum(len(part) for part in attr_parts) != n_rows_read:
+                    _refuse_attribute(
+                        level_group, attr_name, chunk_keys, dtype, ndim, level,
+                    )
                 if attr_parts:
                     attr_all = np.concatenate(attr_parts, axis=0)
                     if bbox is not None:
@@ -1164,6 +1155,29 @@ def _read_points(
         "vertex_attributes": attrs_out,
         "vertex_count": len(positions_out),
     }
+
+
+def _refuse_attribute(
+    level_group: Any,
+    name: str,
+    chunk_keys: list[ChunkCoords],
+    dtype: np.dtype,
+    ndim: int,
+    level: int,
+) -> None:
+    """Raise for the chunk whose rows of attribute ``name`` do not match its
+    vertex rows."""
+    a_dtype, a_ncols, _ = _read_attribute_meta(level_group, name)
+    for coords in chunk_keys:
+        key = _chunk_key(coords)
+        if not level_group.chunk_exists(VERTICES, key):
+            continue
+        fi = read_vertex_fragment_index(level_group, coords)
+        n_rows = vertex_rows(level_group, key, fi, dtype, ndim, level)
+        attribute_cell(level_group, name, key, n_rows, a_dtype, a_ncols, level)
+    raise StoreError(
+        f"level {level}: {VERTEX_ATTRIBUTES}/{name} does not line up with the vertices read"
+    )
 
 
 def _read_attribute_meta(
