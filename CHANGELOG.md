@@ -10,7 +10,7 @@ Versioning is described in
 
 - `building.migrate_0_11` brings a 0.10 or 0.9 store to format 0.11 in place;
   an interrupted run is finished by running it again.
-- `whole_shards=` on `building.defer_presence` and `shard_shape=` on
+- `whole_shards=` on `building.defer_presence` and `block_shape=` on
   `Grid.partition`, so that parallel workers can own whole shards.
 - `compressor=` on `shard_store`, `unshard_store` and `reshard`.
 - Octree chunks carry vertex and fragment attributes through `to_octree` and

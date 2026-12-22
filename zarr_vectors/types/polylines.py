@@ -429,9 +429,14 @@ def write_polylines(
         if vertex_attributes:
             for attr_name, attr_list in vertex_attributes.items():
                 sample = attr_list[0]
+                # Channel names carry the row shape of a (V, C) column.
                 create_attribute_array(
                     level_group, attr_name,
                     dtype=str(sample.dtype),
+                    channel_names=(
+                        [f"ch{i}" for i in range(sample.shape[1])]
+                        if np.ndim(sample) == 2 else None
+                    ),
                 )
         if object_attributes:
             for name in object_attributes:

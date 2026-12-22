@@ -71,7 +71,7 @@ def test_ending_the_deferral_drops_the_ownership_declaration(tmp_path):
 def test_partition_gives_every_shard_to_one_task(tmp_path):
     level = _level(tmp_path / "s.zv", shard_shape=3, whole_shards=True)
     grid = zv.Grid.plan(bounds=BOUNDS, cell_size=CHUNK)
-    parts = [grid.partition(t, 5, shard_shape=3) for t in range(5)]
+    parts = [grid.partition(t, 5, block_shape=3) for t in range(5)]
     assert sorted(c for part in parts for c in part) == sorted(grid)
     owned = [{zb.shard_of(level, c.coords) for c in part} for part in parts]
     assert sum(map(len, owned)) == len(set().union(*owned))

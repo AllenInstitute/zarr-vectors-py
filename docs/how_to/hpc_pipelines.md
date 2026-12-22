@@ -33,7 +33,7 @@ grid = zv.Grid.plan(bounds=((0., 0., 0.), (1000., 1000., 1000.)),
 task_id, n_tasks = 3, 16                          # e.g. from the scheduler
 
 partition = grid.partition(task_id, n_tasks)                  # unsharded
-partition = grid.partition(task_id, n_tasks, shard_shape=2)   # shard_shape=2
+partition = grid.partition(task_id, n_tasks, block_shape=2)   # shard_shape=2
 ```
 
 On a sharded level with presence deferred, a write outside

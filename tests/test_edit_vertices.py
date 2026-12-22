@@ -32,7 +32,7 @@ from zarr_vectors.ops import (
     edit_vertex,
     remove_vertex,
 )
-from zarr_vectors.types.points import write_points
+from zarr_vectors.types.points import read_points, write_points
 
 # ---------------------------------------------------------------------
 # Fixtures
@@ -461,15 +461,15 @@ class TestAddRemove:
         manifest = read_object_manifest(root["0"], new_oid)
         assert manifest == []
 
-    def test_remove_vertex_minimal_rejected(
+    def test_remove_vertex_in_place(
         self, single_chunk_store: tuple[str, np.ndarray],
     ) -> None:
-        from zarr_vectors.exceptions import EditError
-        path, _ = single_chunk_store
+        path, original = single_chunk_store
         root = open_store(path, mode="r+")
         ref = VertexRef.from_object(root, level=0, object_id=0, vertex_index=0)
-        with pytest.raises(EditError):
-            remove_vertex(root, ref, atomic=False)
+        report = remove_vertex(root, ref, atomic=False)
+        assert report.oid_remap == {}
+        assert read_points(path)["vertex_count"] == len(original) - 1
 
 
 # ---------------------------------------------------------------------

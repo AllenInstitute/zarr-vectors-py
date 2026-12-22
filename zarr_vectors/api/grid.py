@@ -264,28 +264,29 @@ class Grid:
         task_id: int,
         n_tasks: int,
         *,
-        shard_shape: int | Sequence[int] | None = None,
+        block_shape: int | Sequence[int] | None = None,
     ) -> CellSet:
         """Task ``task_id``'s share of the grid's cells, of ``n_tasks`` tasks.
 
-        Pass the store's ``shard_shape`` when it is sharded: whole shards are
-        then dealt out, so no two tasks write the same shard object.  Without
-        it single cells are dealt out, which is safe only unsharded.
+        ``block_shape`` is the number of cells per axis that stay with one
+        task.  For a sharded store pass its shard shape, so that no two tasks
+        write the same shard object.  By default single cells are dealt out,
+        which is safe only unsharded.
         """
         if not 0 <= task_id < n_tasks:
             raise ValueError(f"task_id {task_id} is not in 0..{n_tasks - 1}")
         rank = len(self.shape)
-        if shard_shape is None:
-            shard_shape = 1
-        if isinstance(shard_shape, int):
-            shard_shape = (shard_shape,) * rank
-        if len(shard_shape) != rank or any(s < 1 for s in shard_shape):
-            raise ValueError(f"shard_shape {shard_shape} does not fit a rank {rank} grid")
+        if block_shape is None:
+            block_shape = 1
+        if isinstance(block_shape, int):
+            block_shape = (block_shape,) * rank
+        if len(block_shape) != rank or any(s < 1 for s in block_shape):
+            raise ValueError(f"block_shape {block_shape} does not fit a rank {rank} grid")
         # Shards are counted from the grid's first cell, as the arrays count them.
         anchor = self.anchor
         shards: dict[tuple[int, ...], list[CellRef]] = {}
         for ref in self:
-            index = tuple((c - a) // s for c, a, s in zip(ref.coords, anchor, shard_shape))
+            index = tuple((c - a) // s for c, a, s in zip(ref.coords, anchor, block_shape))
             shards.setdefault(index, []).append(ref)
         return CellSet(
             ref for index in sorted(shards)[task_id::n_tasks] for ref in shards[index]

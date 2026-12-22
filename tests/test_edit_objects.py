@@ -106,15 +106,11 @@ class TestEditObject:
 
 class TestRemoveObject:
 
-    def test_remove_object_atomic_softdelete(self, small_store: str) -> None:
+    def test_remove_object_removes_under_atomic(self, small_store: str) -> None:
         root = open_store(small_store, mode="r+")
         report = remove_object(root, 0, level=0, atomic=True)
-        new_oid = report.oid_remap[0]
-        # New OID has an empty manifest; original OID still resolves
-        # to its pre-edit manifest (atomic guarantee).
-        assert read_object_manifest(root["0"], new_oid) == []
-        original = read_object_manifest(root["0"], 0)
-        assert original  # non-empty
+        assert report.oid_remap == {}
+        assert read_object_manifest(root["0"], 0) == []
 
     def test_remove_object_minimal_overwrites(self, small_store: str) -> None:
         root = open_store(small_store, mode="r+")
@@ -134,14 +130,12 @@ class TestSessionMultiObject:
             )
             added_ids.append(ref.object_id)
             ed.remove_object(2, level=0)
-        # The added object resolves; the removed object's new OID has
-        # an empty manifest.
+        # The added object resolves; the removed one is gone.
         new_verts = read_object_vertices(
             root["0"], added_ids[0], dtype=np.float32, ndim=3,
         )
         np.testing.assert_allclose(
             np.concatenate(new_verts), [[50.0, 50.0, 50.0]], atol=1e-5,
         )
-        remap = ed.report.oid_remap
-        assert 2 in remap
-        assert read_object_manifest(root["0"], remap[2]) == []
+        assert ed.report.oid_remap == {}
+        assert read_object_manifest(root["0"], 2) == []

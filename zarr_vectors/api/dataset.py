@@ -490,22 +490,21 @@ class Dataset:
         except Exception:
             return "local"
 
-    def editing(self, *, level: int = 0, in_place: bool = False, **kw: Any) -> Any:
+    def editing(self, *, level: int = 0, in_place: bool = True, **kw: Any) -> Any:
         """Open a batch of edits addressed by intent.
 
         ``with ds.editing() as edit: edit.move_vertex(object=7, index=3,
         to=...)`` -- no chunk coordinates, no fragment indices.
 
-        Edits are copy-on-write by default: the edited object is
-        reallocated under a new id and the original is left readable.
-        ``in_place=True`` asks for overwrite instead, but object-bearing
-        geometry may reallocate regardless -- always check
-        ``edit.renamed()``, or the object you edited will appear
-        unchanged.
+        Edits are made in place, so ids are stable.  With
+        ``in_place=False`` the first edit of an object copies it under a new
+        id (see ``edit.renamed()``) and leaves the original readable, so
+        reads of the whole store then return both versions.
+        ``remove_object`` removes the object in either mode.
         """
         from zarr_vectors.api.edit import EditPlan
 
-        return EditPlan(self, level=level, **kw)
+        return EditPlan(self, level=level, in_place=in_place, **kw)
 
     # ---------------- maintenance ----------------
 
@@ -709,7 +708,7 @@ def require_format(dataset: Dataset, spec: str) -> None:
     """Raise unless ``dataset``'s on-disk format satisfies ``spec``.
 
     ``spec`` is a comma-separated list of ``>=``/``>``/``<=``/``<``/``==``
-    clauses, e.g. ``">=0.9,<0.11"``.  Use it to state up front which store
+    clauses, e.g. ``">=0.10,<0.12"``.  Use it to state up front which store
     formats your code was written for.
     """
     found = dataset.format_version
@@ -717,9 +716,9 @@ def require_format(dataset: Dataset, spec: str) -> None:
         raise FormatError(
             f"{dataset.url} is on-disk format "
             f"{'.'.join(map(str, found))}, which does not satisfy "
-            f"{spec!r}. There is no backward-compatible reader: an "
-            f"older store must be rewritten from source, and a newer "
-            f"one needs a newer zarr-vectors."
+            f"{spec!r}. zarr_vectors.building.migrate_0_11 brings a 0.9 or "
+            f"0.10 store to 0.11 in place; a newer store needs a newer "
+            f"zarr-vectors."
         )
 
 

@@ -88,7 +88,11 @@ r = read_points(str(root / "points"))
 out["points"] = [int(r["vertex_count"]), digest(r["positions"])]
 for name in ("graph", "sharded", "octree"):
     g = read_graph(str(root / name))
-    out[name] = [int(g["edge_count"]), digest(g["positions"]), digest(g["edges"])]
+    pos, edges = np.asarray(g["positions"]), np.asarray(g["edges"])
+    if name == "octree":  # 0.11 returns leaves in another order: compare what is linked
+        edges = np.array(sorted(b"".join(p.tobytes() for p in pos[e]) for e in edges))
+        pos = np.array(sorted(p.tobytes() for p in pos))
+    out[name] = [int(g["edge_count"]), digest(pos), digest(edges)]
 g = read_graph(str(root / "sharded"), bbox=([20.0] * 3, [130.0] * 3))
 out["box"] = [int(g["edge_count"]), digest(g["edges"])]
 m = read_mesh(str(root / "mesh"))
@@ -143,6 +147,17 @@ def test_the_release_wrote_one_array_per_offset(stores):
 
 def test_a_0_10_store_reads_as_0_10_read_it(stores, written):
     assert _summary(stores) == written[1]
+
+
+def test_a_0_10_array_is_decoded_by_its_stored_has_perm(stores, monkeypatch):
+    import zarr_vectors.core.arrays as arrays
+
+    level = get_resolution_level(open_store(stores / "graph"), 0)
+    before = arrays.read_links(level)
+    assert before
+    # A rule that disagrees with the stamps must not change the decode.
+    monkeypatch.setattr(arrays, "links_has_perm", lambda *a, **k: False)
+    assert arrays.read_links(level) == before
 
 
 def test_a_migrated_store_reads_as_0_10_read_it(stores, written):

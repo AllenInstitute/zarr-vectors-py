@@ -509,10 +509,10 @@ class TestSchemaAndCreate:
 
 class TestFormatGate:
     def test_accepts_a_satisfied_range(self, points_store):
-        zv.require_format(zv.open(points_store), ">=0.9,<0.11")
+        zv.require_format(zv.open(points_store), ">=0.9,<0.12")
 
     def test_rejects_and_explains(self, points_store):
-        with pytest.raises(zv.FormatError, match="rewritten from source"):
+        with pytest.raises(zv.FormatError, match="needs a newer"):
             zv.require_format(zv.open(points_store), ">=99.0")
 
     def test_rejects_an_unparseable_clause(self, points_store):

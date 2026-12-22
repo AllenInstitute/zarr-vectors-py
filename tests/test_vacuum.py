@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+import zarr_vectors as zv
+from zarr_vectors.core import arrays
 from zarr_vectors.core.arrays import (
+    read_all_groupings,
     read_object_attributes,
     read_object_manifest,
 )
-from zarr_vectors.core.store import open_store
+from zarr_vectors.core.store import get_resolution_level, open_store
 from zarr_vectors.ops import (
     vacuum,
 )
 from zarr_vectors.types.points import write_points
+from zarr_vectors.types.polylines import read_polylines, write_polylines
+from zarr_vectors.validate import validate
 
 
 @pytest.fixture
@@ -156,3 +162,87 @@ class TestDryRun:
         np.testing.assert_array_equal(before_arr, after_arr)
         # Remap still computed.
         assert report.oid_remap
+
+
+def _grouped_pyramid(tmp_path: Path) -> str:
+    path = str(tmp_path / "lines.zv")
+    lines = [
+        np.array([[1, 1 + 4 * i, 1], [2, 2 + 4 * i, 2]], np.float32) for i in range(8)
+    ]
+    write_polylines(
+        path, lines, chunk_shape=(10.0,) * 3, bounds=([0.0] * 3, [40.0] * 3),
+        groups={0: [0, 1, 2], 1: [5, 6, 7]},
+        object_attributes={"label": np.arange(8) * 10},
+    )
+    zv.open(path, mode="r+").build_pyramid(factors=[(2.0, 2.0)])
+    return path
+
+
+def _state(path: str) -> list:
+    """Per level: each object's first vertex and label, and the groups."""
+    out = []
+    for level in (0, 1):
+        group = get_resolution_level(open_store(path), level)
+        result = read_polylines(path, level=level)
+        labels = read_object_attributes(group, "label")
+        names = {}
+        for oid, pieces in zip(result["object_ids"], result["polylines"]):
+            names[int(oid)] = (int(labels[oid]), float(pieces[0][0][1]))
+        members = [
+            sorted(int(labels[m]) for m in g) for g in read_all_groupings(group)
+        ] if level == 0 else None
+        out.append((names, members))
+    return out
+
+
+def test_one_remap_covers_every_level_and_the_groups(tmp_path: Path) -> None:
+    path = _grouped_pyramid(tmp_path)
+    with zv.open(path, mode="r+").editing() as edit:
+        edit.remove_object(1)
+        edit.remove_object(6)
+    before = _state(path)
+
+    remap = vacuum(open_store(path, mode="r+")).oid_remap
+
+    assert sorted(remap) == [0, 2, 3, 4, 5, 7]
+    after = _state(path)
+    for (names, members), (new_names, new_members) in zip(before, after):
+        assert new_names == {remap[oid]: v for oid, v in names.items()}
+        assert new_members == members
+    assert validate(path, level=5).ok
+
+
+def test_a_sparsified_level_alone_renumbers_nothing(tmp_path: Path) -> None:
+    path = _grouped_pyramid(tmp_path)
+    before = _state(path)
+    vacuum(open_store(path, mode="r+"))
+    assert _state(path) == before
+
+
+@pytest.mark.parametrize("dies_in", [
+    "write_object_attributes", "write_object_index_csr", "write_groupings",
+])
+def test_an_interrupted_vacuum_finishes_on_rerun(
+    tmp_path: Path, monkeypatch, dies_in: str,
+) -> None:
+    path = _grouped_pyramid(tmp_path / "a")
+    with zv.open(path, mode="r+").editing() as edit:
+        edit.remove_object(1)
+    shutil.copytree(path, tmp_path / "whole.zv")
+    vacuum(open_store(str(tmp_path / "whole.zv"), mode="r+"))
+
+    real = getattr(arrays, dies_in)
+
+    def die(*args, **kwargs):
+        real(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(arrays, dies_in, die)
+        with pytest.raises(KeyboardInterrupt):
+            vacuum(open_store(path, mode="r+"))
+
+    remap = vacuum(open_store(path, mode="r+")).oid_remap
+    assert remap[2] == 1
+    assert _state(path) == _state(str(tmp_path / "whole.zv"))
+    assert validate(path, level=5).ok

@@ -126,7 +126,7 @@ On this unsharded store a partition can be any set of whole cells, as long as
 no two partitions share a cell. With `shard_shape`, the unit of ownership is
 the shard: writing one cell rewrites its shard, so two partitions that share a
 shard lose data. Cut slabs on shard boundaries (or deal shards out with
-`Grid.partition(task, n_tasks, shard_shape=...)`) and declare it with
+`Grid.partition(task, n_tasks, block_shape=...)`) and declare it with
 `defer_presence(level, whole_shards=True)`; see [HPC
 pipelines](hpc_pipelines.md#partition-the-grid). Peak memory is about `cells_per_partition × vertices_per_cell ×
 bytes_per_vertex`, plus encode buffers.
