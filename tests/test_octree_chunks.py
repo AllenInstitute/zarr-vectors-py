@@ -43,11 +43,14 @@ from zarr_vectors.api.level import Level
 from zarr_vectors.constants import CAP_OCTREE_CHUNKS
 from zarr_vectors.core.arrays import (
     _parse_chunk_key,
+    create_fragment_attribute_array,
     list_link_offsets,
     read_all_object_manifests,
     read_chunk_vertices,
     read_link_arrays,
     read_object_id_table,
+    read_vertex_fragment_index,
+    write_chunk_fragment_attributes,
 )
 from zarr_vectors.core.store import get_resolution_level, open_store, read_root_metadata
 from zarr_vectors.octree_chunks import (
@@ -62,8 +65,10 @@ from zarr_vectors.octree_chunks import (
     to_octree,
     to_uniform,
 )
+from zarr_vectors.sharding import set_octree
 from zarr_vectors.types.graphs import read_graph, write_graph
 from zarr_vectors.types.points import read_points, write_points
+from zarr_vectors.validate import validate
 
 BOX = 400.0
 CELL = 25.0
@@ -1436,6 +1441,122 @@ def test_guard_marks_handles_and_reads_the_level_block(graph_store):
     assert not is_converting(lg)
     to_octree(path, target=300)
     assert is_octree_level(get_resolution_level(open_store(path), 0))
+
+
+# -- attributes, in each kind of shard ----------------------------------------
+
+def _attribute_graph(path, shard, *, n=2000, seed=7):
+    """A graph with objects, vertex attributes (scalar and 3-column) and a
+    fragment attribute."""
+    rng = np.random.default_rng(seed)
+    pos = np.clip(rng.normal(150, 60, (n, 3)), 1, BOX - 1).astype(np.float32)
+    pos = pos[np.lexsort(np.floor(pos / CELL).T[::-1])]
+    write_graph(path, pos, _short_edges(pos, reach=12.0, keep=1.0), chunk_shape=(CELL,) * 3,
+                bounds=([0.0] * 3, [BOX] * 3), object_ids=np.arange(n) // 40, shard_shape=shard,
+                vertex_attributes={"i": np.arange(n, dtype=np.float32),
+                                   "rgb": rng.integers(0, 255, (n, 3)).astype(np.uint8)})
+    level = get_resolution_level(open_store(path, mode="r+"), 0)
+    create_fragment_attribute_array(level, "tag", dtype="int64")
+    for key in level.list_chunks("vertices"):
+        cell = _parse_chunk_key(key)
+        count = read_vertex_fragment_index(level, cell).num_fragments
+        write_chunk_fragment_attributes(level, "tag", cell,
+                                        1000 * sum(cell) + np.arange(count), dtype=np.int64)
+
+
+def _attribute_state(path):
+    """Every per-cell array's bytes, cell by cell."""
+    level = get_resolution_level(open_store(path), 0)
+    names = ["vertices", "vertex_attributes/i", "vertex_attributes/rgb", "fragment_attributes/tag"]
+    return {name: {key: level.read_bytes(name, key) for key in level.list_chunks(name)}
+            for name in names}
+
+
+def _by_i(result):
+    """``i -> (position, rgb)`` of a read."""
+    a = result["vertex_attributes"]
+    return {int(i): (tuple(p), tuple(c))
+            for i, p, c in zip(a["i"], result["positions"].tolist(), a["rgb"].tolist())}
+
+
+@pytest.mark.parametrize("sharding", ["unsharded", "sharding_indexed", "octree_sharding"])
+def test_attributes_round_trip_in_each_kind_of_shard(tmp_path, sharding):
+    if sharding == "octree_sharding":
+        pytest.importorskip("zarr_octree")
+    path = tmp_path / "g.zv"
+    _attribute_graph(path, None if sharding == "unsharded" else 4)
+    if sharding == "octree_sharding":
+        set_octree(path, True)
+    before = _attribute_state(path)
+    expect = _by_i(_read_attributes(path))
+
+    to_octree(path, target=150)
+    codec = get_resolution_level(open_store(path), 0).zarr_group[
+        "vertex_attributes/rgb"].metadata.to_dict()["codecs"][0]["name"]
+    assert codec == {"unsharded": "vlen-bytes"}.get(sharding, sharding)
+    assert validate(str(path), level=3).errors == []
+
+    for read in (read_graph(path), zv.open(path).read()):
+        attrs = read["vertex_attributes"] if isinstance(read, dict) else read.attributes
+        positions = read["positions"] if isinstance(read, dict) else read.positions
+        assert _by_i({"positions": positions, "vertex_attributes": attrs}) == expect
+    box = ([100.0] * 3, [180.0] * 3)
+    inside = {i: v for i, v in expect.items() if all(100 <= c <= 180 for c in v[0])}
+    assert _by_i(read_graph(path, bbox=box)) == inside
+    assert _by_i(_read_attributes(path, bbox=box)) == inside
+    wanted = read_graph(path, object_ids=[3, 7])
+    assert sorted(_by_i(wanted)) == sorted([*range(120, 160), *range(280, 320)])
+    assert all(_by_i(wanted)[i] == expect[i] for i in _by_i(wanted))
+    assert read_octree(path)["vertex_attributes"] == {}
+
+    to_uniform(path)
+    assert _attribute_state(path) == before
+
+
+def _read_attributes(path, **kw):
+    return read_points(path, attribute_names=["i", "rgb"], **kw)
+
+
+@pytest.mark.parametrize("sharding", ["unsharded", "sharding_indexed", "octree_sharding"])
+def test_point_attributes_on_an_octree_level(tmp_path, sharding):
+    if sharding == "octree_sharding":
+        pytest.importorskip("zarr_octree")
+    path = tmp_path / "p.zv"
+    pos = _uneven(2000)
+    i = np.arange(len(pos), dtype=np.float32)
+    label = np.where(pos[:, 0] > 120, "high", "low")
+    write_points(path, pos, chunk_shape=(CELL,) * 3, bounds=([0.0] * 3, [BOX] * 3),
+                 shard_shape=None if sharding == "unsharded" else 4,
+                 vertex_attributes={"i": i, "label": label})
+    if sharding == "octree_sharding":
+        set_octree(path, True)
+
+    def rows(**kw):
+        r = read_points(path, attribute_names=["i", "label"], **kw)
+        a = r["vertex_attributes"]
+        order = np.argsort(a["i"])
+        return r["positions"][order], a["i"][order], a["label"][order].tolist()
+
+    box = ([100.0] * 3, [180.0] * 3)
+    whole, boxed = rows(), rows(bbox=box)
+    to_octree(path, target=150)
+    for got, want in ((rows(), whole), (rows(bbox=box), boxed)):
+        assert all(np.array_equal(g, w) for g, w in zip(got, want))
+    assert read_points(path)["vertex_attributes"] == {}
+    to_uniform(path)
+    assert all(np.array_equal(g, w) for g, w in zip(rows(), whole))
+
+
+def test_an_attribute_missing_from_a_cell_is_refused(tmp_path):
+    path = tmp_path / "g.zv"
+    _attribute_graph(path, None)
+    level = get_resolution_level(open_store(path, mode="r+"), 0)
+    key = level.list_chunks("vertex_attributes/i")[0]
+    level.write_bytes("vertex_attributes/i", key, b"")
+    before = _files(path)
+    with pytest.raises(OctreeError, match="vertex_attributes/i"):
+        to_octree(path, target=150)
+    assert _files(path) == before
 
 
 # -- kills that leave half-deleted directories ----------------------------------

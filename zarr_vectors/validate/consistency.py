@@ -463,6 +463,7 @@ def _validate_octree_level(lg: Any, ndim: int, prefix: str, result: ValidationRe
     evc = (lg.attrs.get("zarr_vectors") or {}).get("vertex_count")
     if evc is not None and int(evc) != total:
         result.add_error(f"{prefix}: metadata vertex_count={evc}, actual={total}")
+    _check_octree_attribute_rows(lg, anchors, stored, rows, frags, prefix, result)
 
     try:
         ids, manifests = read_object_manifest_rows(lg)
@@ -513,6 +514,39 @@ def _validate_octree_level(lg: Any, ndim: int, prefix: str, result: ValidationRe
     result.add_pass(
         f"{prefix}: octree chunks: {n_leaves} leaves, {total} vertices, {n_links} links validated"
     )
+
+
+def _check_octree_attribute_rows(
+    lg: Any, anchors: list[tuple[int, ...]], stored: set, rows: Any, frags: Any,
+    prefix: str, result: ValidationResult,
+) -> None:
+    """Each attribute array holds one row per vertex (or fragment) of every leaf."""
+    from zarr_vectors.constants import FRAGMENT_ATTRIBUTES, VERTEX_ATTRIBUTES
+
+    for family, counts in ((VERTEX_ATTRIBUTES, rows), (FRAGMENT_ATTRIBUTES, frags)):
+        if not lg.array_exists(family):
+            continue
+        for name in sorted(lg[family].children()):
+            path, size, bad = f"{family}/{name}", 0, []
+            for n, a in enumerate(anchors):
+                if a not in stored:
+                    continue
+                try:
+                    length = len(lg.read_bytes(path, ".".join(str(c) for c in a)))
+                except Exception:
+                    length = -1
+                count = int(counts[n])
+                q, r = divmod(length, count) if count else (0, length)
+                if r or (count and (q <= 0 or (size and q != size))):
+                    bad.append(n)
+                else:
+                    size = size or q
+            if bad:
+                result.add_error(
+                    f"{prefix}: octree chunks: {path} does not hold one row per "
+                    f"{'vertex' if family == VERTEX_ATTRIBUTES else 'fragment'} in "
+                    f"{len(bad)} leaves, e.g. leaf {bad[0]}"
+                )
 
 
 def _check_octree_shards(lg: Any, table: Any, prefix: str, result: ValidationResult) -> None:
