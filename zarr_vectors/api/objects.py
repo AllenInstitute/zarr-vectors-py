@@ -1,18 +1,10 @@
-"""Objects, addressed by id rather than by where their pieces landed.
+"""Objects, addressed by id rather than by where their pieces are stored.
 
-An object — a streamline, a skeleton, a mesh — is stored as fragments
-scattered across the chunks it passes through, plus a manifest naming
-them.  Reading one therefore means decoding its manifest and gathering
-what it points at.
-
-The existing entry point decodes *every* manifest in the store.  On a
-whole-brain tractography store that is twenty-one million Python objects
-built to answer a question about a hundred, and it is the step that
-hangs.  Downstream worked around it by importing a private block
-expander, a layout sentinel and a raw coordinate selection — three
-internals pinned purely to avoid an O(N) decode.
-
-:class:`ObjectCatalog` is the question they were trying to ask.
+An object (a streamline, a skeleton, a mesh) is stored as fragments spread
+over the chunks it passes through, with a manifest naming them.
+:class:`ObjectCatalog`, reached as ``level.objects``, decodes the manifests
+of the ids it is asked about and leaves the rest unread, so the cost of
+reading a few objects does not grow with the number of objects in the store.
 """
 
 from __future__ import annotations
