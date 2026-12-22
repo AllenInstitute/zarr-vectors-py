@@ -521,6 +521,7 @@ classes:
       - manifest_layout
       - manifest_block_dtype
       - coordinate_offset
+      - auto_layout
     slot_usage:
       kind: {equals_string: root}
       zv_version: {required: true}
@@ -591,6 +592,9 @@ classes:
       - presence
       - link_fragments_aligned
       - octree_chunks
+      - incomplete
+      - swapping
+      - coarsen_request
     slot_usage:
       kind: {equals_string: level}
       level: {required: true}
@@ -932,6 +936,12 @@ slots:
     range: float
     multivalued: true
     minimum_cardinality: 1
+  auto_layout:
+    description: >-
+      Present while the grid is still to be sized by the first write, which
+      removes it.  Readers ignore it.
+    range: OpenObject
+    inlined: true
   crs:
     description: Not used from format 0.10.0 (see `proj:projjson`).
     range: OpenObject
@@ -974,6 +984,20 @@ slots:
   presence: {range: PresenceState}
   link_fragments_aligned: {range: boolean}
   octree_chunks: {range: OpenObject, inlined: true}
+  incomplete:
+    description: >-
+      The writer that is filling the level.  A level that carries it is
+      unfinished, and readers refuse it.
+    pattern: ".+"
+  swapping:
+    description: >-
+      The arrays being replaced by rewritten copies.  Readers refuse the level
+      until the replacement is finished.
+    multivalued: true
+  coarsen_request:
+    description: The parameters that built the level from its parent, for rebuilding it.
+    range: OpenObject
+    inlined: true
 
   # -- arrays ---------------------------------------------------------------
   name:

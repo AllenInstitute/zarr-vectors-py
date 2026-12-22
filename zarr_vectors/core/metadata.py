@@ -15,7 +15,8 @@ convention validation, and parametric type registries.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import warnings
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
@@ -366,6 +367,21 @@ def _capability_list(value: Any) -> list[str]:
     if not isinstance(value, (list, tuple)):
         return []
     return [c for c in value if isinstance(c, str)]
+
+
+VACUUM_PENDING_KEY = "zarr_vectors_vacuum_pending"
+"""Root attribute set while :func:`~zarr_vectors.ops.vacuum.vacuum` applies
+its plan."""
+
+
+def warn_if_vacuum_pending(attrs: Mapping[str, Any]) -> None:
+    """Warn when a killed vacuum left object ids half renumbered."""
+    if attrs.get(VACUUM_PENDING_KEY):
+        warnings.warn(
+            "a vacuum of this store was interrupted, so object ids, attributes "
+            "and groups may not match; run zarr_vectors.ops.vacuum(root) again to finish it",
+            stacklevel=3,
+        )
 
 
 def check_root_layout(zv: Any) -> None:

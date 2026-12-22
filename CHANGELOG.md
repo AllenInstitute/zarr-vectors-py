@@ -112,6 +112,7 @@ Versioning is described in
   `read_mesh` decodes them. Reading a Draco mesh from 0.10 warns: its faces
   across chunks and its attributes refer to the wrong vertices.
 - `required_capabilities` is checked on every open.
+- Opening a store whose `vacuum` was interrupted warns and says how to finish it.
 - `read(limit=n)` returns the first `n` vertices of the whole read, and fetches
   only what it needs: `limit=10` on two million points reads 0.3 MB, not 79 MB.
 - A box read of points no longer fetches every object manifest.

@@ -87,6 +87,9 @@ Written only when set:
 | `fragments_tile` | `true` | Each chunk's vertex fragments are ranges covering the `vertices/` cell in order, so the cell reads without its fragment index |
 | `link_fragments_aligned` | `true` | Link fragment `k` of each intra-chunk link cell holds exactly the records whose first endpoint is in vertex fragment `k` |
 | `octree_chunks` | object | The level has [octree chunks](../chunking/octree_chunks.md) |
+| `coarsen_request` | object | The parameters that built this level from its parent, for rebuilding it |
+| `incomplete` | string | The writer still filling this level; see [below](#unfinished-levels) |
+| `swapping` | list | Arrays being replaced by rewritten copies; see [below](#unfinished-levels) |
 
 Level 0 has no `bin_ratio` or `bin_shape`: its bin is the root
 `base_bin_shape`. The level object is the only place a coarse level's
@@ -115,6 +118,11 @@ in the level's block before the first cell and remove it last. A level that
 still carries it was interrupted: opening or reading it raises `StoreError`,
 `validate` reports an error, and writing it again discards what is there and
 starts over. The streaming builders in `zarr_vectors.building` do not set it.
+
+Resharding, rebinning and `migrate_0_11` build rewritten arrays beside the old
+ones, then record `"swapping": [<array>, ...]` while they switch them. Opening a
+level that carries it raises `StoreError`; running any of these functions again
+finishes the switch.
 
 ### Build-time keys
 

@@ -51,6 +51,7 @@ from zarr_vectors.constants import (
     OBJECT_INDEX,
 )
 from zarr_vectors.core.arrays import FRAGMENT_OWNER_ATTR
+from zarr_vectors.core.metadata import VACUUM_PENDING_KEY
 from zarr_vectors.core.store import update_level_metadata
 from zarr_vectors.exceptions import EditError
 from zarr_vectors.ops.change_set import VacuumReport
@@ -59,7 +60,6 @@ if TYPE_CHECKING:
     from zarr_vectors.core.group import Group
 
 _JOURNAL = "_vacuum/journal"
-_PENDING = "zarr_vectors_vacuum_pending"
 
 
 def vacuum(
@@ -95,7 +95,7 @@ def vacuum(
     # Every level is rewritten below; refuse before the first one is.
     refuse_octree_levels(root, None, "vacuum")
 
-    if root.attrs.to_dict().get(_PENDING):
+    if root.attrs.to_dict().get(VACUUM_PENDING_KEY):
         if dry_run:
             raise EditError(
                 "an interrupted vacuum is waiting to be finished; run "
@@ -252,7 +252,7 @@ def _record(root: Group, plan: _Plan) -> None:
     root.write_array(
         _JOURNAL, np.frombuffer(buffer.getvalue(), dtype=np.uint8), attributes={},
     )
-    root.attrs.update({_PENDING: True})
+    root.attrs.update({VACUUM_PENDING_KEY: True})
 
 
 def _apply(root: Group) -> dict[int, int]:
@@ -292,7 +292,7 @@ def _apply(root: Group) -> dict[int, int]:
                 )
             if read_level_metadata(root, level).inherited_num_objects is not None:
                 update_level_metadata(group, inherited_num_objects=n_live)
-    root.attrs.update({_PENDING: False})
+    root.attrs.update({VACUUM_PENDING_KEY: False})
     root.delete_subtree(_JOURNAL.split("/")[0])
     return {old: new for old, new in facts["remap"]}
 

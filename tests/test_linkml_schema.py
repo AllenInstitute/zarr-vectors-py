@@ -45,7 +45,7 @@ SCHEMA_PATH = ROOT / "schema" / "zarr_vectors.schema.json"
 #: (sorted keys, no whitespace): the convention repository reformats it
 #: with Prettier, so equality is as JSON, not bytes.  This is the schema for
 #: convention v0.2.0, which must be tagged before format 0.11.0 is released.
-PUBLISHED_SHA256 = "467759909f39fecd16ad4e228cdf11075c5c9108782b1e21599bbeb425364247"
+PUBLISHED_SHA256 = "2a8c76550bc295041f58138848ec3dc0e8c7ad1ef79c10ec37b5263762540977"
 
 
 def canonical_sha256(doc: dict) -> str:

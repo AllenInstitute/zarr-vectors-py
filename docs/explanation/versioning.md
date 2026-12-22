@@ -22,16 +22,19 @@ under "Migration".
 |------------------|----------------|----------------|
 | before 0.9 | no; write it again from source | no; write it again from source |
 | 0.9.x | after migration | after migration |
-| 0.10.x | yes | yes |
+| 0.10.x | yes | yes; writing needs migration |
+| 0.11.x | no | yes |
 | newer than the package | no; upgrade the package | no; upgrade the package |
 
-Migration from 0.9.x rewrites metadata only, in place, and is safe to run
-again:
+A 0.10 store can be read as it is. Writing to it raises until it is migrated;
+a 0.9 store needs migrating to be read as well. Both are done in place by one
+call, and an interrupted run is finished by running it again:
 
 ```python
-from zarr_vectors.building import migrate_metadata_0_10
+from zarr_vectors.building import migrate_0_11
 
-migrate_metadata_0_10("my_store.zarrvectors")
+migrate_0_11("my_store.zarrvectors", dry_run=True)   # count what would change
+migrate_0_11("my_store.zarrvectors")
 ```
 
 An older package refuses a newer store with `UnsupportedFormatVersionError`.

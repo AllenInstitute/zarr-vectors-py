@@ -1071,12 +1071,21 @@
             "null"
           ]
         },
+        "coarsen_request": {
+          "$ref": "#/$defs/OpenObject",
+          "description": "The parameters that built the level from its parent, for rebuilding it."
+        },
         "coarsening_method": {
           "$ref": "#/$defs/CoarseningMethod"
         },
         "fragments_tile": {
           "description": "True when every chunk's fragments tile its vertex buffer.  Absent means false.",
           "type": "boolean"
+        },
+        "incomplete": {
+          "description": "The writer that is filling the level.  A level that carries it is unfinished, and readers refuse it.",
+          "pattern": ".+",
+          "type": "string"
         },
         "inherited_num_objects": {
           "minimum": 0,
@@ -1121,6 +1130,13 @@
         },
         "shared_fragments": {
           "type": "boolean"
+        },
+        "swapping": {
+          "description": "The arrays being replaced by rewritten copies.  Readers refuse the level until the replacement is finished.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "vertex_count": {
           "minimum": 0,
@@ -2399,6 +2415,10 @@
       "properties": {
         "attribute_specs": {
           "$ref": "#/$defs/AttributeSpecs"
+        },
+        "auto_layout": {
+          "$ref": "#/$defs/OpenObject",
+          "description": "Present while the grid is still to be sized by the first write, which removes it.  Readers ignore it."
         },
         "axes": {
           "description": "The store's coordinate axes; at least one is a space axis.",

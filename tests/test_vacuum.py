@@ -242,7 +242,9 @@ def test_an_interrupted_vacuum_finishes_on_rerun(
         with pytest.raises(KeyboardInterrupt):
             vacuum(open_store(path, mode="r+"))
 
-    remap = vacuum(open_store(path, mode="r+")).oid_remap
+    with pytest.warns(UserWarning, match="vacuum of this store was interrupted"):
+        root = open_store(path, mode="r+")
+    remap = vacuum(root).oid_remap
     assert remap[2] == 1
     assert _state(path) == _state(str(tmp_path / "whole.zv"))
     assert validate(path, level=5).ok

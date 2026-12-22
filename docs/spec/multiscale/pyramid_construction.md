@@ -102,7 +102,7 @@ While `per_object` builds a level, the level's `zarr_vectors` object holds
 `"incomplete": "building a pyramid level"`. `build_pyramid` clears the
 marker on its levels only after the cross-level pass, coarsest first, so a
 killed build leaves its finest level marked. `check_complete` in
-`zarr_vectors.multiresolution._incomplete` raises `StoreError` for a marked
+`zarr_vectors.core.store` raises `StoreError` for a marked
 level.
 
 Running the build again removes the first marked level (or one with no
