@@ -954,7 +954,7 @@ class Group:
                 :func:`zarr_vectors.encoding.compression.resolve_compressor`.
                 ``None``/``"none"``/``False`` means no compression,
                 ``"zstd"`` is zarr v3's default (level 0), ``"blosc"`` is
-                Blosc(Zstd, BitShuffle, l5), or pass an explicit codec list
+                Blosc(Zstd, byte shuffle, l5), or pass an explicit codec list
                 such as ``[{"name": "zstd", "configuration": {"level": 5}}]``.
 
         Example::
