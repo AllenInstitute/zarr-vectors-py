@@ -16,13 +16,16 @@ between objects, and per-object OIDs are preserved across levels.
 from __future__ import annotations
 
 import copy
+import json
 import math
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
+from zarr.abc.codec import BytesBytesCodec
 
 from zarr_vectors.constants import (
     CAP_MULTISCALE_LINKS,
@@ -45,21 +48,24 @@ from zarr_vectors.constants import (
     XLEVEL_NONE,
 )
 from zarr_vectors.core.arrays import (
+    _chunk_key,
     _leading_grid_axes,
+    _read_chunk_buffer,
     create_object_attributes_array,
     create_object_index_array,
     create_vertices_array,
     link_endpoints_to_rows,
     list_chunk_keys,
-    read_chunk_vertices,
+    object_ids_for_rows,
+    read_all_object_manifests_csr,
     read_link_arrays,
     read_object_attributes,
-    read_object_manifest_rows,
     vertices_dtype,
-    write_chunk_vertices,
+    write_chunk_vertex_runs,
     write_cross_level_links,
     write_object_attributes,
     write_object_index,
+    write_object_index_csr,
 )
 from zarr_vectors.core.metadata import (
     LevelMetadata,
@@ -76,7 +82,14 @@ from zarr_vectors.core.store import (
     read_root_metadata,
     remove_resolution_level,
 )
+from zarr_vectors.encoding.compression import resolve_compressor
 from zarr_vectors.exceptions import ArrayError, CoarseningError
+from zarr_vectors.multiresolution._incomplete import (
+    INCOMPLETE_KEY,
+    check_complete,
+    clear_incomplete,
+    mark_incomplete,
+)
 from zarr_vectors.multiresolution.object_selection import apply_sparsity
 from zarr_vectors.spatial.boundary import build_vertex_chunk_mapping
 from zarr_vectors.spatial.chunking import assign_chunks
@@ -105,6 +118,8 @@ def coarsen_level(
     options: dict[str, Any] | None = None,
     sparsity_attribute: str | None = None,
     sparsity_attribute_mode: str = "max",
+    compressor: Any = None,
+    _keep_incomplete: bool = False,
 ) -> dict[str, Any]:
     """Coarsen a single level and write it to the store.
 
@@ -123,10 +138,16 @@ def coarsen_level(
     root attributes it stamped.  A registered ``method`` gets the same
     guarantee.
 
+    A process killed part-way cannot clean up.  The built-in method marks
+    the target level ``incomplete`` until everything is written, and running
+    the step again replaces a marked level (and any level above it).  Each
+    level records its request as ``coarsen_request`` in its metadata.
+
     Args:
         store_path: Path to the zarr vectors store.
         source_level: Level to read from.
-        target_level: Level to write to.  Must not exist: raises
+        target_level: Level to write to.  Must not exist, unless it is
+            marked incomplete: raises
             :class:`~zarr_vectors.exceptions.CoarseningError` rather than
             merging into one that does.
         coarsen_factor: Per-object vertex aggregation factor (>= 1),
@@ -171,6 +192,12 @@ def coarsen_level(
             defeating the registry.  Ignored by the built-in
             ``"per_object"`` method, which takes no extra keywords; passing
             options with it raises rather than silently dropping them.
+        compressor: Codecs for every array the step creates (see
+            :func:`~zarr_vectors.encoding.compression.resolve_compressor`;
+            ``"none"`` switches compression off).  ``None`` (default) takes
+            the source level's vertex codecs, and zstd for cross-level link
+            arrays when the source is uncompressed.  Forwarded to a
+            registered method only when given.
 
     Returns:
         Summary dict.  Always includes ``method``,
@@ -195,6 +222,16 @@ def coarsen_level(
     # and the cross-level links they write would address its rows by
     # leaf -- which to_uniform then leaves naming the wrong vertices.
     _refuse_octree_levels(store_path, [source_level, target_level], "coarsening")
+    if not _keep_incomplete:
+        # Inside build_pyramid the source is the level it has just written.
+        _prepare_levels(store_path, source_level, target_level)
+    request = _coarsen_request(
+        method, coarsen_factor, sparsity_factor, options,
+        sparsity_strategy=sparsity_strategy, sparsity_seed=sparsity_seed,
+        sparsity_attribute=sparsity_attribute,
+        sparsity_attribute_mode=sparsity_attribute_mode,
+        chunk_scale_factor=chunk_scale_factor,
+    )
     kwargs = dict(
         store_path=store_path,
         source_level=source_level,
@@ -209,20 +246,183 @@ def coarsen_level(
     if sparsity_attribute is not None:
         kwargs["sparsity_attribute"] = sparsity_attribute
         kwargs["sparsity_attribute_mode"] = sparsity_attribute_mode
+    if compressor is not None:
+        kwargs["compressor"] = compressor
     if strategy is _per_object_coarsen:
-        summary = _per_object_coarsen(**kwargs)
+        summary = _per_object_coarsen(**kwargs, request=request)
         _refresh_arrays_present(store_path, (source_level, target_level))
+        if not _keep_incomplete:
+            _finish_levels(store_path, [target_level])
         return summary
     # A registered strategy writes through its own code, so the step's
     # rollback is the store-level one: whatever it created or rewrote is
     # undone if it raises, as the built-in step undoes its own.
     with _rollback_build_on_failure(store_path):
-        return strategy(**kwargs, **(options or {}))
+        summary = strategy(**kwargs, **(options or {}))
+        _record_registered_level(
+            store_path, target_level, request, marked=_keep_incomplete,
+        )
+        return summary
+
+
+def _record_registered_level(
+    store_path: Any, level: int, request: dict[str, Any], *, marked: bool,
+) -> None:
+    """Stamp the level a registered method wrote, if it wrote one."""
+    from zarr_vectors.exceptions import StoreError
+
+    try:
+        root = open_store(store_path, mode="r+")
+    except (StoreError, FileNotFoundError):
+        return
+    if level not in list_resolution_levels(root):
+        return
+    level_group = get_resolution_level(root, level)
+    _set_level_keys(level_group, coarsen_request=request)
+    if marked:
+        mark_incomplete(level_group, _BUILDING)
+
+_BUILDING = "building a pyramid level"
 
 
 def _check_factor(name: str, value: float) -> None:
     if not (math.isfinite(value) and value >= 1.0):
         raise ValueError(f"{name} must be a finite number >= 1, got {value!r}")
+
+
+def _set_level_keys(level_group: Group, **entries: Any) -> None:
+    """Set keys of a level's ``zarr_vectors`` object, keeping the rest."""
+    block = dict(level_group.attrs.to_dict().get("zarr_vectors", {}))
+    level_group.attrs.update({"zarr_vectors": {**block, **entries}})
+
+
+def _coarsen_request(
+    method: str,
+    factor: float,
+    sparsity_factor: float,
+    options: dict[str, Any] | None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """What a level records so the same build can be requested again.
+
+    ``factor`` is relative to the parent level.  Values JSON cannot hold
+    (a worker pool in ``options``) are left out and named in
+    ``options_dropped``.
+    """
+    kept: dict[str, Any] = {}
+    dropped: list[str] = []
+    for name, value in (options or {}).items():
+        try:
+            kept[name] = json.loads(json.dumps(value))
+        except (TypeError, ValueError):
+            dropped.append(name)
+    request: dict[str, Any] = {
+        "method": method,
+        "factor": float(factor),
+        "sparsity_factor": float(sparsity_factor),
+        "options": kept,
+    }
+    if dropped:
+        request["options_dropped"] = sorted(dropped)
+    defaults = {
+        "sparsity_strategy": "random", "sparsity_seed": None,
+        "sparsity_attribute": None, "sparsity_attribute_mode": "max",
+        "chunk_scale_factor": 1,
+    }
+    for name, value in extra.items():
+        if value != defaults[name]:
+            request[name] = list(value) if isinstance(value, tuple) else value
+    return request
+
+
+def _is_leftover(root, level: int) -> bool:
+    """A level a killed build left behind: marked, or with no metadata yet."""
+    block = get_resolution_level(root, level).attrs.to_dict().get("zarr_vectors")
+    return level > 0 and (not block or INCOMPLETE_KEY in block)
+
+
+def _discard_unfinished(root, from_level: int = 1) -> None:
+    """Remove the first unfinished level at or above ``from_level`` and every
+    level above it (which were built from it or in the same run)."""
+    levels = list_resolution_levels(root)
+    first = next(
+        (lv for lv in levels if lv >= from_level and _is_leftover(root, lv)), None,
+    )
+    if first is None:
+        return
+    for level in sorted((lv for lv in levels if lv >= first), reverse=True):
+        remove_resolution_level(root, level)
+
+
+def _prepare_levels(store_path: Any, source_level: int, target_level: int) -> None:
+    """Refuse an unfinished source; clear away an unfinished target."""
+    from zarr_vectors.exceptions import StoreError
+
+    try:
+        root = open_store(store_path, mode="r+")
+    except (StoreError, FileNotFoundError):
+        return
+    levels = list_resolution_levels(root)
+    if source_level in levels:
+        check_complete(get_resolution_level(root, source_level))
+    if target_level in levels and _is_leftover(root, target_level):
+        _discard_unfinished(root, target_level)
+
+
+def _discard_leftovers(store_path: Any) -> None:
+    """:func:`_discard_unfinished` for a whole store, if it opens."""
+    from zarr_vectors.exceptions import StoreError
+
+    try:
+        root = open_store(store_path, mode="r+")
+    except (StoreError, FileNotFoundError):
+        return
+    _discard_unfinished(root)
+
+
+def _finish_levels(store_path: Any, levels) -> None:
+    """Clear the markers, coarsest first: until the finest is cleared, a
+    rerun still sees the build as unfinished and replaces all of it."""
+    root = open_store(store_path, mode="r+")
+    present = set(list_resolution_levels(root))
+    for level in sorted(levels, reverse=True):
+        if level in present:
+            clear_incomplete(get_resolution_level(root, level))
+
+
+def _source_codecs(level_group: Group, array_name: str) -> list[dict[str, Any]]:
+    """The compressors of an existing array (inside its shards, if sharded)."""
+    codecs = level_group.zarr_group[array_name].metadata.codecs
+    for codec in codecs:
+        inner = getattr(codec, "codecs", None)
+        if inner is not None:  # a sharding codec
+            codecs = inner
+            break
+    return [c.to_dict() for c in codecs if isinstance(c, BytesBytesCodec)]
+
+
+def _cross_level_codecs(
+    level_group: Group, compressor: Any,
+) -> list[dict[str, Any]]:
+    """Codecs for cross-level link arrays.  They are about 50 times smaller
+    compressed, so an uncompressed store gets zstd unless ``compressor`` says
+    otherwise."""
+    if compressor is not None:
+        return resolve_compressor(compressor)
+    return resolve_compressor(_source_codecs(level_group, VERTICES) or "zstd")
+
+
+@dataclass
+class _NewLevelMetadata(LevelMetadata):
+    """:class:`LevelMetadata` plus keys written in the same metadata write
+    that creates the level."""
+
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        out = super().to_dict()
+        out["zarr_vectors"].update(self.extra)
+        return out
 
 
 def _refuse_octree_levels(store_path: Any, levels: list[int] | None, what: str) -> None:
@@ -252,6 +452,169 @@ def _refresh_arrays_present(
             refresh_arrays_present(get_resolution_level(root, level))
 
 
+@dataclass
+class _Source:
+    """One level's vertices as flat arrays.
+
+    ``pos`` holds every chunk's buffer end to end; chunk ``i`` owns rows
+    ``row_start[i]:row_start[i + 1]`` and fragments
+    ``frag_start[i]:frag_start[i + 1]``.  Fragment ``f`` is
+    ``rows[frag_ptr[f]:frag_ptr[f + 1]]``; ``rows`` is None when that is
+    just ``arange`` (every store as written in bulk).
+    """
+
+    keys: list[ChunkCoords]
+    pos: npt.NDArray[np.float32]
+    row_start: npt.NDArray[np.int64]
+    frag_start: npt.NDArray[np.int64]
+    frag_ptr: npt.NDArray[np.int64]
+    rows: npt.NDArray[np.int64] | None
+
+    def gather(self, frags: npt.NDArray[np.int64]) -> npt.NDArray[np.int64] | None:
+        """The rows of ``frags`` in order; None for "every row, in order"."""
+        lengths = self.frag_ptr[frags + 1] - self.frag_ptr[frags]
+        total = int(lengths.sum())
+        out = np.repeat(self.frag_ptr[frags] - (np.cumsum(lengths) - lengths), lengths)
+        out += np.arange(total, dtype=np.int64)
+        if self.rows is not None:
+            return self.rows[out]
+        if total == len(self.pos) and (total == 0 or np.all(out[1:] > out[:-1])):
+            return None
+        return out
+
+
+_READ_BATCH = 64
+
+
+def _read_source(src_group, src_keys: list[ChunkCoords], ndim: int) -> _Source:
+    dtype = vertices_dtype(src_group)
+    positions: list[np.ndarray] = []
+    lengths: list[np.ndarray] = []
+    rows: list[np.ndarray] = []
+    n_rows = np.zeros(len(src_keys), dtype=np.int64)
+    n_frags = np.zeros(len(src_keys), dtype=np.int64)
+    contiguous = True
+    offset = 0
+    for i, cc in enumerate(src_keys):
+        if i % _READ_BATCH == 0:
+            batch = [_chunk_key(k) for k in src_keys[i:i + _READ_BATCH]]
+            prefetch = _level_prefetch(src_group, batch)
+            prefetch.__enter__()
+        try:
+            full, fragments = _read_chunk_buffer(src_group, cc, dtype, ndim)
+        except ArrayError:
+            full = None
+        finally:
+            if i % _READ_BATCH == _READ_BATCH - 1 or i == len(src_keys) - 1:
+                prefetch.__exit__(None, None, None)
+        if full is None:
+            continue
+        starts, counts, _, explicit = fragments.flat()
+        is_range = starts >= 0
+        total = int(counts.sum())
+        ptr = np.cumsum(counts) - counts
+        identity = (
+            bool(is_range.all()) and total == len(full)
+            and np.array_equal(starts, ptr)
+        )
+        if identity:
+            local = np.arange(total, dtype=np.int64)
+        else:
+            contiguous = False
+            local = np.repeat(starts - ptr, counts) + np.arange(total, dtype=np.int64)
+            local[np.repeat(~is_range, counts)] = explicit
+        rows.append(local + offset)
+        positions.append(np.array(full, dtype=np.float32))
+        lengths.append(counts)
+        n_rows[i] = len(full)
+        n_frags[i] = len(counts)
+        offset += len(full)
+
+    pos = (
+        np.concatenate(positions) if positions
+        else np.empty((0, ndim), dtype=np.float32)
+    )
+    positions.clear()
+    frag_ptr = np.zeros(int(n_frags.sum()) + 1, dtype=np.int64)
+    if lengths:
+        np.cumsum(np.concatenate(lengths), out=frag_ptr[1:])
+    return _Source(
+        keys=src_keys,
+        pos=pos,
+        row_start=np.concatenate([[0], np.cumsum(n_rows)]),
+        frag_start=np.concatenate([[0], np.cumsum(n_frags)]),
+        frag_ptr=frag_ptr,
+        rows=None if contiguous else np.concatenate(rows),
+    )
+
+
+def _read_manifests(
+    src_group, source: _Source,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Every manifest as ``(offsets, fragment, has_blocks)``.
+
+    Object row ``o`` owns ``fragment[offsets[o]:offsets[o + 1]]``, global
+    fragment numbers in ``source``.  Blocks naming a fragment the level does
+    not have are left out; ``has_blocks`` still counts them.
+    """
+    offsets, coords, frags = read_all_object_manifests_csr(src_group)
+    has_blocks = np.diff(offsets)
+    cells, block_cell = np.unique(coords, axis=0, return_inverse=True)
+    index = {cc: i for i, cc in enumerate(source.keys)}
+    cell_index = np.asarray(
+        [index.get(tuple(c), -1) for c in cells.tolist()], dtype=np.int64,
+    )
+    chunk = cell_index[block_cell.reshape(-1)] if len(coords) else cell_index
+    n_in_chunk = np.diff(source.frag_start)
+    valid = (chunk >= 0) & (frags >= 0)
+    valid[valid] = frags[valid] < n_in_chunk[chunk[valid]]
+    fragment = source.frag_start[chunk[valid]] + frags[valid]
+    kept_before = np.concatenate([[0], np.cumsum(valid)])
+    return kept_before[offsets], fragment, has_blocks
+
+
+def _bin_keys(
+    pos: npt.NDArray[np.float32],
+    bin_shape: npt.NDArray[np.float64],
+    leading: npt.NDArray[np.int64] | None,
+) -> npt.NDArray:
+    """One sortable key per vertex for its (attribute bin, spatial bin).
+
+    The order is that of the little-endian bytes of the int64 bin
+    coordinates, which fixes the metavertex numbering.  It is built as one
+    int64 per vertex, axis by axis, not as an ``(N, D)`` table.
+    """
+    columns = [] if leading is None else [None]
+    columns += list(range(pos.shape[1]))
+    keys = np.zeros(len(pos), dtype=np.int64)
+    span = 1
+    for axis in columns:
+        col = (
+            leading if axis is None
+            else np.floor(pos[:, axis] / bin_shape[axis:axis + 1]).astype(np.int64)
+        )
+        values = np.unique(col)
+        order = np.argsort(values.view(np.uint64).byteswap(), kind="stable")
+        rank = np.empty(len(values), dtype=np.int64)
+        rank[order] = np.arange(len(values), dtype=np.int64)
+        span *= max(len(values), 1)
+        if span >= 2**63:
+            return _wide_bin_keys(pos, bin_shape, leading)
+        keys *= len(values)
+        keys += rank[np.searchsorted(values, col)]
+    return keys
+
+
+def _wide_bin_keys(pos, bin_shape, leading) -> npt.NDArray:
+    """:func:`_bin_keys` for bin grids too large for one int64."""
+    bins = np.floor(pos / bin_shape).astype(np.int64)
+    if leading is not None:
+        bins = np.concatenate([leading[:, None], bins], axis=1)
+    return np.ascontiguousarray(bins).view(
+        np.dtype((np.void, bins.dtype.itemsize * bins.shape[1]))
+    ).ravel()
+
+
 def _per_object_coarsen(
     *,
     store_path: str | Path | Group,
@@ -265,6 +628,8 @@ def _per_object_coarsen(
     cross_level_storage: str = XLEVEL_NONE,
     sparsity_attribute: str | None = None,
     sparsity_attribute_mode: str = "max",
+    compressor: Any = None,
+    request: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Per-object pyramid: aggregate within-bin source vertices into
     shared metavertices, preserving each surviving object's OID and
@@ -370,43 +735,32 @@ def _per_object_coarsen(
             )
         }
 
-    # --- Step 0: read source manifests + vertex positions ----------------
-    # Read source vertex positions, indexed by (chunk_coords, fragment_idx).
-    # One prefetch for the level: read chunk by chunk, each read opened
-    # its own one-cell prefetch, and two thousand of those cost 14 s of
-    # a 45 s pyramid -- more than the coarsening itself.
-    src_fragment_positions: dict[tuple[ChunkCoords, int], npt.NDArray] = {}
-    # The declared dtype once, not once per chunk: unasked, every read
-    # resolved the ``vertices`` node again to look it up.
-    src_dtype = vertices_dtype(src_group)
-    with _level_prefetch(src_group):
-        for cc in src_keys:
-            try:
-                fragments = read_chunk_vertices(src_group, cc, dtype=src_dtype, ndim=ndim)
-            except ArrayError:
-                continue
-            for fragment_idx, fragment in enumerate(fragments):
-                src_fragment_positions[(cc, fragment_idx)] = fragment
+    # --- Step 0: read source vertices + manifests -------------------------
+    # Everything as flat arrays: a Python object per fragment or per manifest
+    # entry costs many times the data they describe.
+    source = _read_source(src_group, src_keys, ndim)
+    n_rows = len(source.pos)
 
     src_has_objects = "object_index" in src_group
     src_ids: npt.NDArray[np.int64] | None = None
     if src_has_objects:
         # Ids alongside rows: ``keep_oids`` below indexes the manifest
-        # list, which is row order, and the object the coarse level must
-        # carry forward is named by the id at that row -- the same thing
-        # only while a level stores its objects densely from zero.
-        src_ids, src_manifests = read_object_manifest_rows(src_group)
+        # rows, and the object the coarse level must carry forward is named
+        # by the id at that row -- the same thing only while a level stores
+        # its objects densely from zero.
+        obj_blocks, fragment, has_blocks = _read_manifests(src_group, source)
+        src_ids = object_ids_for_rows(src_group)
+        if src_ids.size != has_blocks.size:
+            src_ids = np.arange(has_blocks.size, dtype=np.int64)
+    elif n_rows:
+        # No object_index — treat the level as one implicit object holding
+        # every fragment in chunk-major order.
+        fragment = np.arange(len(source.frag_ptr) - 1, dtype=np.int64)
+        obj_blocks = np.array([0, len(fragment)], dtype=np.int64)
+        has_blocks = np.array([len(fragment)], dtype=np.int64)
     else:
-        # No object_index — treat the level as one implicit object whose
-        # manifest enumerates every fragment in chunk-major order.
-        implicit: list[tuple[ChunkCoords, int]] = []
-        for cc in src_keys:
-            fragment_idx = 0
-            while (cc, fragment_idx) in src_fragment_positions:
-                implicit.append((cc, fragment_idx))
-                fragment_idx += 1
-        src_manifests = [implicit] if implicit else []
-    n_src_objects = len(src_manifests)
+        has_blocks = np.empty(0, dtype=np.int64)
+    n_src_objects = len(has_blocks)
     if n_src_objects == 0:
         return {
             "vertex_count": 0,
@@ -415,11 +769,16 @@ def _per_object_coarsen(
             "method": COARSEN_PER_OBJECT,
             "preserves_object_ids": True,
         }
+    # Object row o's vertices are occurrences obj_start[o]:obj_start[o + 1].
+    block_vertices = np.concatenate([
+        [0], np.cumsum(source.frag_ptr[fragment + 1] - source.frag_ptr[fragment]),
+    ])
+    obj_start = block_vertices[obj_blocks]
 
     # --- Step 1: drop a fraction of source objects ----------------------
     # Nested: draw only from objects the source level still holds.
-    keep_oids: list[int]
-    candidates = [row for row, m in enumerate(src_manifests) if m]
+    keep_oids: npt.NDArray[np.int64]
+    candidates = np.flatnonzero(has_blocks)
     # 1.0 unless a selection actually ran (a lone implicit object never is).
     sparsity_applied = sparsity_factor > 1.0 and len(candidates) > 1
     step_sparsity = (1.0 / sparsity_factor) if sparsity_applied else 1.0
@@ -428,7 +787,7 @@ def _per_object_coarsen(
         ctx: dict[str, Any] = {}
         if sparsity_strategy != "random":
             ctx = _selection_context(
-                src_group, candidates, src_manifests, src_fragment_positions,
+                src_group, candidates, source, fragment, obj_blocks,
                 ndim=ndim,
                 geometry_types=root_meta.geometry_types,
                 attribute=sparsity_attribute,
@@ -440,50 +799,28 @@ def _per_object_coarsen(
             attribute_mode=sparsity_attribute_mode,
             **ctx,
         )
-        keep_oids = sorted(candidates[int(i)] for i in kept)
+        keep_oids = np.sort(candidates[np.asarray(kept, dtype=np.int64)])
     else:
-        keep_oids = list(range(n_src_objects))
+        keep_oids = np.arange(n_src_objects, dtype=np.int64)
 
     # --- Step 2-3: build (source vertex → bin → metavertex) map ---------
-    # Per-object source-vertex counts, in ``keep_oids`` order, alongside
-    # the flat concatenation of the positions themselves.
-    #
-    # Only the counts are kept per object, not the positions: step 7
-    # below walks the flat array in per-object slices and needs the slice
-    # lengths, so holding each object's own copy as well meant a second
-    # full copy of the level's vertices alive at the same time as
-    # ``all_pos``. On a million vertices the peak was 68 times the data.
-    per_object_count: dict[int, int] = {}
-    flat_positions: list[np.ndarray] = []
-    # Each vertex's bin, as run lengths in ``all_pos`` order: the bin is
-    # the leading component of the key its fragment was read from, and a
-    # fragment lies in one cell, so one run per fragment.
-    run_bins: list[int] = []
-    run_lengths: list[int] = []
-    for oid in keep_oids:
-        manifest = src_manifests[oid]
-        parts: list[np.ndarray] = []
-        for cc, fragment_idx in manifest:
-            fragment = src_fragment_positions.get((cc, fragment_idx))
-            if fragment is None or len(fragment) == 0:
-                continue
-            parts.append(np.asarray(fragment, dtype=np.float32))
-            if leading:
-                run_bins.append(int(cc[0]))
-                run_lengths.append(len(fragment))
-        if not parts:
-            per_object_count[oid] = 0
-            continue
-        obj_positions = np.concatenate(parts, axis=0)
-        per_object_count[oid] = int(obj_positions.shape[0])
-        flat_positions.append(obj_positions)
+    # The source rows of every kept object, one after another (a shared
+    # fragment appears once per object).  None: every row once, in order.
+    keep_mask = np.zeros(n_src_objects, dtype=bool)
+    keep_mask[keep_oids] = True
+    kept_blocks = np.repeat(keep_mask, np.diff(obj_blocks))
+    occurrences = source.gather(fragment[kept_blocks])
+    kept_counts = np.diff(obj_start)[keep_oids]
+    n_occurrences = int(kept_counts.sum())
+    del fragment, kept_blocks, block_vertices
 
-    # The source fragments have been copied into the flat array and are
-    # not read again; releasing them here keeps the source level and the
-    # working copy from being resident at once.
-    src_fragment_positions.clear()
+    attr_names = []
+    if OBJECT_ATTRIBUTES in src_group:
+        # children() covers both layouts: legacy per-chunk-array groups
+        # under group_keys() and standalone arrays under array_keys().
+        attr_names = src_group[OBJECT_ATTRIBUTES].children()
 
-    if not flat_positions:
+    if not n_occurrences:
         # Surviving objects had no vertices.  Write an empty level.
         with _rollback_level_on_failure(root, source_level, target_level):
             _write_empty_preserve_level(
@@ -497,6 +834,8 @@ def _per_object_coarsen(
                 chunk_shape_override=target_chunk_shape_override,
                 leading=leading,
                 bin_meta=bin_meta,
+                request=request,
+                compressor=compressor,
             )
         return {
             "vertex_count": 0,
@@ -507,47 +846,44 @@ def _per_object_coarsen(
             "shared_fragments": True,
         }
 
-    all_pos = np.concatenate(flat_positions, axis=0)
-    # ``all_pos`` owns the data now; the per-object arrays were its only
-    # other reference.
-    flat_positions.clear()
-
-    # Target bin shape: source bin_shape × coarsen_factor.
     # Target bin shape: the SOURCE level's bin_shape x coarsen_factor, so the
     # factor is a per-level ratio and successive levels compound.
     target_bin_shape = tuple(float(b) * float(coarsen_factor) for b in base_bin)
-
-    # Compute per-vertex bin coords: (N, ndim) int64.
     bin_shape_arr = np.asarray(target_bin_shape, dtype=np.float64)
-    bin_coords = np.floor(all_pos / bin_shape_arr).astype(np.int64)
-    all_bins: npt.NDArray[np.int64] | None = None
+
+    # A level chunked by an attribute leads the grouping key with the bin, so
+    # vertices of two bins that share a spatial bin become two metavertices.
+    row_bin: npt.NDArray[np.int64] | None = None
     if leading:
-        # The attribute bin leads the grouping key, so vertices of two
-        # bins that share a spatial bin become two metavertices.
-        all_bins = np.repeat(
-            np.asarray(run_bins, dtype=np.int64),
-            np.asarray(run_lengths, dtype=np.int64),
+        row_bin = np.repeat(
+            np.asarray([cc[0] for cc in source.keys], dtype=np.int64),
+            np.diff(source.row_start),
         )
-        bin_coords = np.concatenate([all_bins[:, None], bin_coords], axis=1)
-    # Combine each bin coord tuple into a single sort-key for np.unique.
-    bin_keys = np.ascontiguousarray(bin_coords).view(
-        np.dtype((np.void, bin_coords.dtype.itemsize * bin_coords.shape[1]))
-    ).ravel()
-    unique_keys, inverse = np.unique(bin_keys, return_inverse=True)
-    inverse = inverse.astype(np.int64, copy=False)
-    n_metavertices = int(inverse.max()) + 1 if inverse.size > 0 else 0
+    keys = _bin_keys(source.pos, bin_shape_arr, row_bin)
+    unique_keys = np.unique(keys if occurrences is None else keys[occurrences])
+    n_metavertices = len(unique_keys)
+    # ``parent[row]``: the metavertex of each source row, -1 where its bin
+    # holds no kept vertex.  Every row, not only the kept objects': a dropped
+    # object's vertex in a surviving bin still has a parent.
+    parent = np.empty(n_rows, dtype=np.int32)
+    for at in range(0, n_rows, 1 << 20):
+        part = keys[at:at + (1 << 20)]
+        found = np.searchsorted(unique_keys, part)
+        np.minimum(found, n_metavertices - 1, out=found)
+        found[unique_keys[found] != part] = -1
+        parent[at:at + (1 << 20)] = found
+    del keys, unique_keys
+    # The metavertex of each occurrence, in per-object order.
+    inverse = parent if occurrences is None else parent[occurrences]
+
     # Each metavertex's attribute bin: all its members share one.
     mv_bin: npt.NDArray[np.int64] | None = None
-    if all_bins is not None:
+    if row_bin is not None:
         mv_bin = np.empty(n_metavertices, dtype=np.int64)
-        mv_bin[inverse] = all_bins
-        del all_bins
-    # bin_coords and the view over it are one int64 per axis per source
-    # vertex -- twice all_pos -- and were held to the end of the function
-    # purely so the cross-level step could recompute this np.unique on
-    # them. It is the same answer, so pass it and let the source-sized
-    # arrays go now.
-    del bin_coords, bin_keys
+        mv_bin[inverse] = (
+            row_bin if occurrences is None else row_bin[occurrences]
+        )
+        del row_bin
 
     # --- Step 3 (continued): centroid per bin --------------------------
     # Sum each bin's member positions, then divide by its population.
@@ -558,19 +894,26 @@ def _per_object_coarsen(
     # is the same reduction expressed as a histogram with weights, and
     # runs in C. The accumulation is in float64 so a densely populated
     # bin does not lose precision to float32 before the divide.
-    bin_counts = np.bincount(inverse, minlength=n_metavertices).astype(
-        np.int64, copy=False,
-    )
+    bin_counts = np.bincount(inverse, minlength=n_metavertices)
     meta_positions = np.empty((n_metavertices, ndim), dtype=np.float32)
     for _axis in range(ndim):
+        column = source.pos[:, _axis]
+        if occurrences is not None:
+            column = column[occurrences]
         meta_positions[:, _axis] = (
             np.bincount(
                 inverse,
-                weights=all_pos[:, _axis].astype(np.float64, copy=False),
+                weights=column.astype(np.float64, copy=False),
                 minlength=n_metavertices,
             )
             / np.maximum(bin_counts, 1)
         )
+    del column, bin_counts, occurrences
+
+    # Only the row layout of the source is needed from here.
+    source.pos = source.pos[:0].copy()
+    source.rows = None
+    source.frag_ptr = source.frag_ptr[:0].copy()
 
     # --- Step 4: chunk-assign metavertices ------------------------------
     chunk_assignments = assign_chunks(meta_positions, chunk_shape)
@@ -578,28 +921,27 @@ def _per_object_coarsen(
         chunk_assignments = _split_by_bin(chunk_assignments, mv_bin)
 
     # --- Step 5: per-chunk fragment layout (one fragment per metavertex) ------------
-    per_chunk_groups: dict[ChunkCoords, list[np.ndarray]] = {}
-    # Where each metavertex ended up, as two dense arrays rather than a
-    # dict with one tuple-valued entry per metavertex: at a million of
-    # them that dict was ~150 MB of interpreter objects to express a map
-    # from range(M).
-    mv_chunk_slot = np.full(n_metavertices, -1, dtype=np.int64)
-    mv_fragment_idx = np.full(n_metavertices, -1, dtype=np.int64)
-    chunk_slots: list[ChunkCoords] = []
-    for slot, (cc, indices) in enumerate(sorted(chunk_assignments.items())):
-        # ``indices`` are metavertex indices that fell in this chunk.
-        idx = np.asarray(indices, dtype=np.int64)
-        chunk_slots.append(cc)
-        mv_chunk_slot[idx] = slot
-        mv_fragment_idx[idx] = np.arange(idx.size, dtype=np.int64)
-        per_chunk_groups[cc] = list(np.split(meta_positions[idx], idx.size))
+    # Where each metavertex ended up: its chunk (a row of ``chunk_slots``)
+    # and its fragment index there, which is also its row there.
+    chunk_slots = np.asarray(sorted(chunk_assignments), dtype=np.int64)
+    mv_slot = np.empty(n_metavertices, dtype=np.int32)
+    mv_fragment_idx = np.empty(n_metavertices, dtype=np.int32)
+    for slot, cc in enumerate(sorted(chunk_assignments)):
+        idx = np.asarray(chunk_assignments[cc], dtype=np.int64)
+        mv_slot[idx] = slot
+        mv_fragment_idx[idx] = np.arange(idx.size, dtype=np.int32)
+
+    if compressor is None:
+        cell_codecs = _source_codecs(src_group, VERTICES)
+    else:
+        cell_codecs = resolve_compressor(compressor)
 
     # Everything from here writes.  A failure part-way used to leave a
     # half-built level behind, which a retry then merged into.
     with _rollback_level_on_failure(root, source_level, target_level):
         # --- Step 6: write per-chunk fragments --------------------------
         arrays_present = [VERTICES, "object_index"] if src_has_objects else [VERTICES]
-        level_meta_initial = LevelMetadata(
+        level_meta_initial = _NewLevelMetadata(
             level=target_level,
             vertex_count=int(n_metavertices),
             arrays_present=arrays_present,
@@ -619,11 +961,13 @@ def _per_object_coarsen(
             preserves_object_ids=src_has_objects,
             inherited_num_objects=n_src_objects if src_has_objects else 0,
             shared_fragments=True,
+            extra={INCOMPLETE_KEY: _BUILDING, "coarsen_request": request},
             **bin_meta,
         )
         level_group = create_resolution_level(root, target_level, level_meta_initial)
         with _coarse_grid(level_group, root_meta, chunk_shape, leading):
-            create_vertices_array(level_group, dtype="float32")
+            with level_group.chunk_array_codecs(cell_codecs):
+                create_vertices_array(level_group, dtype="float32")
             if src_has_objects:
                 create_object_index_array(level_group)
 
@@ -633,69 +977,54 @@ def _per_object_coarsen(
             # through this path and 262,144 did not finish in 25 minutes.
             # Batched, the cells go out in one gather and presence is stamped
             # once for the array.
-            with level_group.batched_writes():
-                for cc, groups in sorted(per_chunk_groups.items()):
-                    write_chunk_vertices(level_group, cc, groups, dtype=np.float32)
+            with level_group.batched_writes(compressor=cell_codecs):
+                for cc in sorted(chunk_assignments):
+                    idx = chunk_assignments[cc]
+                    write_chunk_vertex_runs(
+                        level_group, cc, meta_positions[idx],
+                        np.ones(len(idx), dtype=np.int64), dtype=np.float32,
+                    )
+        del meta_positions, chunk_assignments
 
-        # --- Step 7: emit per-object manifests ------------------------------
-        # We need to map each source vertex back to its metavertex_index.
-        # Walk per-object slices of the flat ``inverse`` array.
-        cursor = 0
-        new_manifests: dict[int, list[tuple[ChunkCoords, int]]] = {}
-
-        def _id_of(row: int) -> int:
-            """The object id at a source row -- the row itself when the
-            source stored its objects densely from zero."""
-            return int(src_ids[row]) if src_ids is not None else int(row)
-
-        for oid in keep_oids:
-            n = per_object_count[oid]
-            if n == 0:
-                cursor += 0
-                new_manifests[_id_of(oid)] = []
-                continue
-            mv_seq = inverse[cursor:cursor + n]
-            cursor += n
-            # Drop consecutive duplicates, preserving order -- vectorised,
-            # because this runs once per source vertex across the level.
-            if mv_seq.size > 1:
-                keep = np.concatenate(([True], mv_seq[1:] != mv_seq[:-1]))
-                mv_seq = mv_seq[keep]
-            new_manifests[_id_of(oid)] = [
-                (chunk_slots[slot], int(frag))
-                for slot, frag in zip(
-                    mv_chunk_slot[mv_seq].tolist(),
-                    mv_fragment_idx[mv_seq].tolist(),
-                )
-            ]
-
-        # --- Step 9: emit object_index (dropped OIDs stay addressable) ------
+        # --- Step 7-9: emit object_index (dropped OIDs stay addressable) ----
         if src_has_objects:
-            # Every source id gets a row, so a sparsified level keeps the
-            # ids it dropped addressable -- as empty manifests, exactly as
-            # the old slot padding did, but named rather than implied by
-            # position. ``total_objects`` is deliberately not passed: it
-            # declares the id space as range(n), which is only the source's
-            # id space when that source numbered its objects densely.
-            ids_for_index = (
-                src_ids.tolist() if src_ids is not None
-                else list(range(n_src_objects))
+            # Per object, the metavertices its vertices visit, consecutive
+            # repeats dropped.  Every source id gets a row, so a sparsified
+            # level keeps the ids it dropped addressable as empty manifests.
+            starts = np.concatenate([[0], np.cumsum(kept_counts)])
+            first = np.ones(n_occurrences, dtype=bool)
+            np.not_equal(inverse[1:], inverse[:-1], out=first[1:])
+            first[starts[:-1][kept_counts > 0]] = True
+            visited = np.flatnonzero(first)
+            del first
+            visits = np.zeros(n_src_objects, dtype=np.int64)
+            visits[keep_oids] = np.diff(np.searchsorted(visited, starts))
+            sequence = inverse[visited]
+            del visited
+            order = np.argsort(src_ids, kind="stable")
+            if np.any(order[1:] < order[:-1]):
+                ends = np.cumsum(visits)
+                sequence = np.concatenate(
+                    [sequence[ends[r] - visits[r]:ends[r]] for r in order]
+                )
+                src_ids, visits = src_ids[order], visits[order]
+            index_codecs = (
+                nullcontext() if compressor is None
+                else level_group.chunk_array_codecs(cell_codecs)
             )
-            write_object_index(
-                level_group,
-                {int(oid): new_manifests.get(int(oid), []) for oid in ids_for_index},
-                sid_ndim=key_ndim,
-            )
+            with index_codecs:
+                write_object_index_csr(
+                    level_group,
+                    src_ids,
+                    np.concatenate([[0], np.cumsum(visits)]),
+                    chunk_slots[mv_slot[sequence]],
+                    mv_fragment_idx[sequence].astype(np.int64),
+                    key_ndim,
+                )
+            del sequence
+        del inverse
 
         # --- Step 10: per-object attributes with present_mask ---------------
-        src_obj_attr_group_name = f"{OBJECT_ATTRIBUTES}"
-        if src_obj_attr_group_name in src_group:
-            src_obj_attr_group = src_group[src_obj_attr_group_name]
-            # children() covers both layouts: legacy per-chunk-array groups
-            # under group_keys() and standalone arrays under array_keys().
-            attr_names = src_obj_attr_group.children()
-        else:
-            attr_names = []
         for attr_name in attr_names:
             try:
                 src_data = read_object_attributes(src_group, attr_name)
@@ -705,16 +1034,19 @@ def _per_object_coarsen(
             # rows for survivors copied over.  Layout matches the source's
             # OID space (which already equals n_src_objects).
             out_data = np.zeros_like(src_data)
-            # One scatter each, rather than a Python iteration per surviving
-            # object over a column that is already an array.
-            keep_arr = np.asarray(keep_oids, dtype=np.int64)
-            keep_arr = keep_arr[keep_arr < len(src_data)]
+            keep_arr = keep_oids[keep_oids < len(src_data)]
             if keep_arr.size:
                 out_data[keep_arr] = src_data[keep_arr]
-            mask = np.zeros(n_src_objects, dtype=np.uint8)
-            mask[np.asarray(keep_oids, dtype=np.int64)] = 1
-            create_object_attributes_array(level_group, attr_name)
-            write_object_attributes(level_group, attr_name, out_data, present_mask=mask)
+            mask = keep_mask.astype(np.uint8)
+            path = f"{OBJECT_ATTRIBUTES}/{attr_name}"
+            attr_codecs = cell_codecs
+            if compressor is None and src_group.standalone_array_exists(path):
+                attr_codecs = _source_codecs(src_group, path)
+            with level_group.chunk_array_codecs(attr_codecs):
+                create_object_attributes_array(level_group, attr_name)
+                write_object_attributes(
+                    level_group, attr_name, out_data, present_mask=mask,
+                )
 
         # --- Step 12: stamp root capability tokens --------------------------
         if src_has_objects:
@@ -724,18 +1056,25 @@ def _per_object_coarsen(
         # --- Step 13: emit inline ±1 cross-level link arrays ----------------
         # Must stay after step 6's create_resolution_level: the anchor's
         # scale factors are read off the target level's metadata.
-        if cross_level_storage != XLEVEL_NONE and n_metavertices > 0:
-            _emit_inline_cross_level_links(
+        if cross_level_storage != XLEVEL_NONE:
+            fine = np.flatnonzero(parent >= 0)
+            chunk = np.searchsorted(source.row_start, fine, side="right") - 1
+            fine_cc = np.asarray(source.keys, dtype=np.int64)[chunk]
+            fine_vi = fine - source.row_start[chunk]
+            del chunk
+            mv = parent[fine]
+            del fine, parent
+            _write_cross_level_pair(
                 root,
-                src_group=src_group,
-                level_group=level_group,
-                source_level=source_level,
-                ndim=ndim,
-                n_leading=len(leading),
-                bin_shape_arr=bin_shape_arr,
-                unique_keys=unique_keys,
-                coarse_chunk_assignments_mv=chunk_assignments,
+                fine_level=source_level,
+                delta=1,
+                fine=(fine_cc, fine_vi),
+                coarse=(
+                    chunk_slots[mv_slot[mv]],
+                    mv_fragment_idx[mv].astype(np.int64),
+                ),
                 storage=cross_level_storage,
+                codecs=_cross_level_codecs(src_group, compressor),
             )
 
     return {
@@ -756,9 +1095,10 @@ _PATH_GEOMETRIES = frozenset({
 
 def _selection_context(
     src_group,
-    candidates: list[int],
-    manifests: list,
-    fragment_positions: dict[tuple[ChunkCoords, int], npt.NDArray],
+    candidates: npt.NDArray[np.int64],
+    source: _Source,
+    fragment: npt.NDArray[np.int64],
+    obj_blocks: npt.NDArray[np.int64],
     *,
     ndim: int,
     geometry_types: list[str],
@@ -771,14 +1111,12 @@ def _selection_context(
     rep = np.zeros((n, ndim), dtype=np.float64)
     lengths = np.zeros(n, dtype=np.float64)
     path_like = bool(set(geometry_types or ()) & _PATH_GEOMETRIES)
-    for slot, row in enumerate(candidates):
-        parts = [
-            fragment_positions[key] for key in manifests[row]
-            if key in fragment_positions and len(fragment_positions[key])
-        ]
-        if not parts:
+    for slot, row in enumerate(candidates.tolist()):
+        rows = source.gather(fragment[obj_blocks[row]:obj_blocks[row + 1]])
+        pts = source.pos if rows is None else source.pos[rows]
+        if not len(pts):
             continue
-        pts = np.concatenate(parts, axis=0).astype(np.float64, copy=False)
+        pts = pts.astype(np.float64, copy=False)
         rep[slot] = pts[len(pts) // 2]
         if path_like:
             lengths[slot] = float(
@@ -795,132 +1133,8 @@ def _selection_context(
                 f"sparsity_attribute {attribute!r} is not an object "
                 f"attribute of the source level"
             ) from exc
-        ctx["attribute_values"] = np.asarray(values)[
-            np.asarray(candidates, dtype=np.int64)
-        ]
+        ctx["attribute_values"] = np.asarray(values)[candidates]
     return ctx
-
-
-def _emit_inline_cross_level_links(
-    root,
-    *,
-    src_group,
-    level_group,
-    source_level: int,
-    ndim: int,
-    n_leading: int = 0,
-    bin_shape_arr: npt.NDArray[np.float64],
-    unique_keys: npt.NDArray,
-    coarse_chunk_assignments_mv: dict[ChunkCoords, npt.NDArray[np.int64]],
-    storage: str,
-) -> None:
-    """Emit the ``±1`` link families for one coarsen step.
-
-    Re-walks the source level in chunk-major order, re-bins each
-    vertex against ``bin_shape_arr`` -- prefixed with the first
-    ``n_leading`` components of its chunk key, the attribute bin, exactly
-    as the grouping key was built -- and looks up the matching
-    metavertex via the ``bin_key`` ↔ ``mv_idx`` map implicit in
-    ``np.unique(bin_keys, return_inverse=inverse)``.  Translates
-    metavertex IDs to chunk-major-flat coarse indices via the
-    just-written coarse-level chunks, then dispatches to
-    :func:`_write_cross_level_edges`.
-
-    ORDERING CONSTRAINT: the target level must already exist on disk
-    with its ``LevelMetadata`` — including any ``chunk_shape`` override
-    — before this runs.  ``write_links`` derives ``(r_src, r_trg)`` via
-    ``arrays._derive_level_scales``, which falls back to ALL-ONES when it
-    cannot read the target level.  All-ones is right only for a pyramid
-    built at the default ``chunk_scale_factor=1``; on a scaled pyramid it
-    silently mis-anchors every cross-level record.  Callers must keep
-    this after the ``create_resolution_level`` for ``source_level + 1``
-    (step 6 of :func:`_per_object_coarsen`).
-    """
-    # ``unique_keys`` arrives from the caller, which already computed it
-    # binning the source. Metavertex ids are positions in it, which is
-    # what lets the per-vertex lookup below be a searchsorted rather than
-    # a dict with one bytes key per metavertex.
-
-    # mv_idx → chunk-major-flat coarse index.
-    coarse_chunk_assignments, n_coarse = _reconstruct_chunk_assignments(
-        level_group, ndim,
-    )
-    # Dense map, so an array rather than a dict with one entry per
-    # metavertex: at a million metavertices the dict was ~150 MB of
-    # interpreter objects to express a permutation of range(M).
-    mv_to_coarse_global = np.full(len(unique_keys), -1, dtype=np.int64)
-    for cc, mv_indices_for_chunk in sorted(coarse_chunk_assignments_mv.items()):
-        mv_idx_arr = np.asarray(mv_indices_for_chunk, dtype=np.int64)
-        if mv_idx_arr.size == 0:
-            continue
-        mv_to_coarse_global[mv_idx_arr] = np.asarray(
-            coarse_chunk_assignments[cc], dtype=np.int64,
-        )[: mv_idx_arr.size]
-
-    # Build fine→coarse parent[] by re-walking source in chunk-major order.
-    fine_chunk_assignments, n_fine = _reconstruct_chunk_assignments(
-        src_group, ndim,
-    )
-    parent = np.full(n_fine, -1, dtype=np.int64)
-    cursor = 0
-    key_dtype = np.dtype((
-        np.void,
-        (int(bin_shape_arr.shape[0]) + n_leading) * np.dtype(np.int64).itemsize,
-    ))
-    # Read at the declared dtype, then binned in float32 as the grouping
-    # was: a float64 level read as float32 decodes to garbage.
-    src_dtype = vertices_dtype(src_group)
-    with _level_prefetch(src_group):
-        for cc in list_chunk_keys(src_group, VERTICES):
-            try:
-                fragments = read_chunk_vertices(
-                    src_group, cc, dtype=src_dtype, ndim=ndim,
-                )
-            except ArrayError:
-                continue
-            for fragment in fragments:
-                n_local = int(fragment.shape[0])
-                if n_local == 0:
-                    continue
-                local_bins = np.floor(
-                    np.asarray(fragment, dtype=np.float32) / bin_shape_arr,
-                ).astype(np.int64)
-                if n_leading:
-                    local_bins = np.concatenate([
-                        np.broadcast_to(
-                            np.asarray(cc[:n_leading], dtype=np.int64),
-                            (n_local, n_leading),
-                        ),
-                        local_bins,
-                    ], axis=1)
-                local_keys = np.ascontiguousarray(local_bins).view(key_dtype).ravel()
-                # One searchsorted per fragment, not one dict lookup per
-                # vertex. ``unique_keys`` is np.unique output and therefore
-                # sorted, so the position it returns IS the metavertex index.
-                # The old form allocated a bytes object per vertex, which was
-                # the hottest Python loop in the coarsener.
-                pos = np.searchsorted(unique_keys, local_keys)
-                np.clip(pos, 0, len(unique_keys) - 1, out=pos)
-                # A key the coarse level never produced has no parent; the
-                # caller relies on those staying -1.
-                hit = unique_keys[pos] == local_keys
-                if hit.any():
-                    parent[cursor + np.flatnonzero(hit)] = mv_to_coarse_global[
-                        pos[hit]
-                    ]
-                cursor += n_local
-
-    _write_cross_level_edges(
-        root,
-        fine_level=source_level,
-        delta=1,
-        fine_chunk_assignments=fine_chunk_assignments,
-        coarse_chunk_assignments=coarse_chunk_assignments,
-        n_fine=n_fine,
-        n_coarse=n_coarse,
-        parent=parent,
-        storage=storage,
-    )
 
 
 def _write_empty_preserve_level(
@@ -937,6 +1151,8 @@ def _write_empty_preserve_level(
     chunk_shape_override: tuple[float, ...] | None,
     leading: tuple[int, ...] = (),
     bin_meta: dict[str, Any] | None = None,
+    request: dict[str, Any] | None = None,
+    compressor: Any = None,
 ) -> None:
     """Write an empty ID-preserving level when no surviving object has vertices.
 
@@ -949,8 +1165,9 @@ def _write_empty_preserve_level(
     """
     ndim = len(base_bin)
     target_bin_shape = tuple(float(b) * float(coarsen_factor) for b in base_bin)
-    level_meta = LevelMetadata(
+    level_meta = _NewLevelMetadata(
         level=target_level,
+        extra={INCOMPLETE_KEY: _BUILDING, "coarsen_request": request},
         vertex_count=0,
         arrays_present=[VERTICES, "object_index"],
         bin_shape=target_bin_shape,
@@ -969,15 +1186,25 @@ def _write_empty_preserve_level(
         shared_fragments=True,
         **(bin_meta or {}),
     )
+    src_group = get_resolution_level(root, source_level)
+    cell_codecs = (
+        _source_codecs(src_group, VERTICES) if compressor is None
+        else resolve_compressor(compressor)
+    )
     level_group = create_resolution_level(root, target_level, level_meta)
     with _coarse_grid(level_group, root_meta, chunk_shape, leading):
-        create_vertices_array(level_group, dtype="float32")
+        with level_group.chunk_array_codecs(cell_codecs):
+            create_vertices_array(level_group, dtype="float32")
         create_object_index_array(level_group)
     # Empty object_index with the inherited size — all manifests are [].
-    write_object_index(
-        level_group, {}, sid_ndim=ndim + len(leading),
-        total_objects=inherited_num_objects,
-    )
+    with (
+        nullcontext() if compressor is None
+        else level_group.chunk_array_codecs(cell_codecs)
+    ):
+        write_object_index(
+            level_group, {}, sid_ndim=ndim + len(leading),
+            total_objects=inherited_num_objects,
+        )
     _stamp_root_capability(root, CAP_PRESERVED_OBJECT_IDS)
 
 
@@ -1248,17 +1475,17 @@ def _stamp_root_cross_level(
     root_group.attrs.update({"zarr_vectors": zv})
 
 
-def _level_prefetch(level_group):
-    """One batched read of every ``vertices`` and ``vertex_fragments``
-    cell in the level, for a loop that would otherwise open one
-    single-cell prefetch per chunk.
+def _level_prefetch(level_group, keys: list[str]):
+    """One batched read of the ``vertices`` and ``vertex_fragments`` cells
+    ``keys``, for a loop that would otherwise open one single-cell prefetch
+    per chunk.  Read one chunk at a time, each read opened its own, and two
+    thousand of those cost 14 s of a 45 s pyramid.
 
     A no-op inside an outer prefetch or an offline replay, like
     :func:`~zarr_vectors.core.arrays._maybe_batched_reads`.
     """
-    from zarr_vectors.core.arrays import _chunk_key, _maybe_batched_reads
+    from zarr_vectors.core.arrays import _maybe_batched_reads
 
-    keys = [_chunk_key(cc) for cc in list_chunk_keys(level_group, VERTICES)]
     return _maybe_batched_reads(level_group, [
         (VERTICES, keys), (VERTEX_FRAGMENTS, keys),
     ])
@@ -1347,11 +1574,12 @@ def _finalize_cross_level_for_store(
     *,
     cross_level_depth: int,
     cross_level_storage: str,
+    compressor: Any = None,
 ) -> None:
     """Persist root cross-level metadata and emit ``±N`` (N ≥ 2) link arrays.
 
     Adjacent ``±1`` arrays are emitted inline during coarsening (see
-    :func:`_emit_inline_cross_level_links`).  This finalize pass walks
+    :func:`_per_object_coarsen`).  This finalize pass walks
     every adjacent (fine, coarse) level pair, decodes the on-disk
     ``+1`` parent map back into a flat fine→coarse array, then composes
     step-by-step to produce ``+N``/``-N`` link arrays for N ≥ 2 up to
@@ -1374,12 +1602,6 @@ def _finalize_cross_level_for_store(
 
     _stamp_root_capability(root, CAP_MULTISCALE_LINKS)
 
-    # Build per-level chunk_assignments + total counts once.
-    per_level: dict[int, tuple[dict[ChunkCoords, npt.NDArray[np.int64]], int]] = {}
-    for lvl in levels:
-        lg = get_resolution_level(root, lvl)
-        per_level[lvl] = _reconstruct_chunk_assignments(lg, ndim)
-
     max_delta = (
         max(levels) - min(levels)
         if cross_level_depth == -1
@@ -1387,6 +1609,12 @@ def _finalize_cross_level_for_store(
     )
     if max_delta < 2:
         return  # +1/-1 was already emitted inline
+
+    # Build per-level chunk_assignments + total counts once.
+    per_level: dict[int, tuple[dict[ChunkCoords, npt.NDArray[np.int64]], int]] = {}
+    for lvl in levels:
+        lg = get_resolution_level(root, lvl)
+        per_level[lvl] = _reconstruct_chunk_assignments(lg, ndim)
 
     # Cache each adjacent (fine_level, fine_level+1) parent array.
     adjacent_parent: dict[int, npt.NDArray[np.int64]] = {}
@@ -1443,6 +1671,7 @@ def _finalize_cross_level_for_store(
                 n_coarse=n_coarse,
                 parent=parent,
                 storage=cross_level_storage,
+                codecs=_cross_level_codecs(fine_lg, compressor),
             )
 
 
@@ -1457,6 +1686,7 @@ def _write_cross_level_edges(
     n_coarse: int,
     parent: npt.NDArray[np.int64],
     storage: str,
+    codecs: list[dict[str, Any]] | None = None,
 ) -> None:
     """Materialize ``delta``-step cross-level edges between two adjacent levels.
 
@@ -1477,7 +1707,7 @@ def _write_cross_level_edges(
     to difference chunk coords when ``chunk_scale_factor > 1`` gives the
     levels different chunk grids.  Both calls therefore require the
     level they reference across to already carry its metadata — see the
-    ordering note on :func:`_emit_inline_cross_level_links`.
+    ordering note on :func:`_write_cross_level_pair`.
     """
     if storage == XLEVEL_NONE or delta == 0:
         return
@@ -1497,27 +1727,59 @@ def _write_cross_level_edges(
         coarse_chunk_assignments, n_coarse, sorted(coarse_chunk_assignments.keys()),
     )
 
-    # Kept as arrays. build_vertex_chunk_mapping already returns the
-    # per-vertex chunk and local indices as int64 arrays, so taking them
-    # apart into a Python tuple per endpoint -- once per fine vertex, and
-    # again for the mirrored family -- only to have the partitioner put
-    # them back together was the dominant cost of a pyramid build.
+    # Kept as arrays: a Python tuple per endpoint, only for the partitioner
+    # to put them back together, was the dominant cost of a pyramid build.
     fine_chunk_arr = np.asarray(fine_chunk_list, dtype=np.int64)
     coarse_chunk_arr = np.asarray(coarse_chunk_list, dtype=np.int64)
+    _write_cross_level_pair(
+        root_group,
+        fine_level=fine_level,
+        delta=delta,
+        fine=(fine_chunk_arr[fine_vchunks[fine_global]], fine_vlocal[fine_global]),
+        coarse=(
+            coarse_chunk_arr[coarse_vchunks[parent_valid]],
+            coarse_vlocal[parent_valid],
+        ),
+        storage=storage,
+        codecs=codecs or _cross_level_codecs(
+            get_resolution_level(root_group, fine_level), None,
+        ),
+    )
+
+
+def _write_cross_level_pair(
+    root_group,
+    *,
+    fine_level: int,
+    delta: int,
+    fine: tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]],
+    coarse: tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]],
+    storage: str,
+    codecs: list[dict[str, Any]],
+) -> None:
+    """Write ``+delta`` at the fine level and, when ``storage`` is explicit,
+    ``-delta`` at the coarse one.  ``fine`` and ``coarse`` are each
+    ``(chunk_coords (N, D), local_vertex_index (N,))``, one row per edge.
+
+    ORDERING CONSTRAINT: both levels must already exist on disk with their
+    ``LevelMetadata`` -- including any ``chunk_shape`` override.  The link
+    writer anchors the gap between an edge's two chunks on the levels'
+    scales, and falls back to all-ones when it cannot read the other level.
+    """
+    fine_cc, fine_vi = fine
+    coarse_cc, coarse_vi = coarse
+    if not len(fine_vi):
+        return
     # The key rank, read off the keys rather than the root's sid_ndim: a
     # level chunked by an attribute has one more axis than the spatial
     # rank, and both ends of a link must have the same number.
-    sid_ndim = int(fine_chunk_arr.shape[1])
-    if coarse_chunk_arr.shape[1] != sid_ndim:
+    sid_ndim = int(fine_cc.shape[1])
+    if coarse_cc.shape[1] != sid_ndim:
         raise CoarseningError(
             f"level {fine_level} has rank-{sid_ndim} chunk keys but level "
-            f"{fine_level + delta} has rank-{coarse_chunk_arr.shape[1]}; "
+            f"{fine_level + delta} has rank-{coarse_cc.shape[1]}; "
             f"cross-level links need both ends on one grid rank"
         )
-    fine_cc = fine_chunk_arr[fine_vchunks[fine_global]]
-    fine_vi = fine_vlocal[fine_global]
-    coarse_cc = coarse_chunk_arr[coarse_vchunks[parent_valid]]
-    coarse_vi = coarse_vlocal[parent_valid]
 
     # Endpoint 0 leads and stays at the owning level, so each call's
     # anchor uses that level's scale as ``r_src``.  ``directed=True``:
@@ -1528,7 +1790,7 @@ def _write_cross_level_edges(
     # writing C cells costs O(C^2) -- the same bug already fixed for
     # this module's vertex writes and for shard_store, and the reason
     # the comment on step 6 records 207 s for 32k cells.
-    with fine_lg.batched_writes():
+    with fine_lg.batched_writes(compressor=codecs):
         write_cross_level_links(
             fine_lg, fine_cc, fine_vi, coarse_cc, coarse_vi, sid_ndim,
             delta=delta,
@@ -1540,7 +1802,7 @@ def _write_cross_level_edges(
         # by hand — write_links re-derives the offsets from the coarse
         # grid, which is what the fine-side split cannot speak to.
         coarse_lg = get_resolution_level(root_group, fine_level + delta)
-        with coarse_lg.batched_writes():
+        with coarse_lg.batched_writes(compressor=codecs):
             write_cross_level_links(
                 coarse_lg, coarse_cc, coarse_vi, fine_cc, fine_vi, sid_ndim,
                 delta=-delta,
@@ -1564,6 +1826,7 @@ def build_pyramid(
     options: dict[str, Any] | None = None,
     sparsity_attribute: str | None = None,
     sparsity_attribute_mode: str = "max",
+    compressor: Any = None,
 ) -> dict[str, Any]:
     """Build a multi-resolution pyramid for an existing store.
 
@@ -1580,6 +1843,12 @@ def build_pyramid(
     levels' attributes and cross-level link families (including a stale
     ``links/+1`` left by a half-removed pyramid) are put back as they were
     before the call, before the error propagates.
+
+    A process that is killed cannot do that.  The levels it was building
+    stay marked ``incomplete`` until the very end, and running the build
+    again removes them (with any level above) and starts over.  (A
+    registered ``method`` marks each level once it has written it, so a
+    kill inside the method itself can leave that level unmarked.)
 
     Args:
         store_path: Path to the store with level 0.
@@ -1612,6 +1881,10 @@ def build_pyramid(
             ``"explicit"`` materializes both ``+N`` (at the finer level)
             and ``-N`` (at the coarser level); ``"implicit"`` writes
             only ``+N``.  Default ``"explicit"``.
+        compressor: Codecs for every array the build creates (see
+            :func:`coarsen_level`).  ``None`` (default) takes the source
+            level's codecs, and zstd for cross-level link arrays when the
+            store is uncompressed.
 
     Returns:
         Summary dict.
@@ -1641,6 +1914,7 @@ def build_pyramid(
     # Every level, not only those coarsened: the cross-level pass below
     # writes links into any level pair it finds.
     _refuse_octree_levels(store_path, None, "building a pyramid")
+    _discard_leftovers(store_path)
 
     with _rollback_build_on_failure(store_path):
         summaries = _build_levels(
@@ -1655,7 +1929,9 @@ def build_pyramid(
             options=options,
             sparsity_attribute=sparsity_attribute,
             sparsity_attribute_mode=sparsity_attribute_mode,
+            compressor=compressor,
         )
+        _finish_levels(store_path, range(1, len(factors) + 1))
 
     return {
         "levels_created": len(summaries),
@@ -1683,6 +1959,7 @@ def _build_levels(
     options: dict[str, Any] | None,
     sparsity_attribute: str | None,
     sparsity_attribute_mode: str,
+    compressor: Any,
 ) -> list[dict[str, Any]]:
     """The steps and finalize pass of :func:`build_pyramid`, unguarded."""
     summaries: list[dict[str, Any]] = []
@@ -1710,6 +1987,8 @@ def _build_levels(
             options=options,
             sparsity_attribute=sparsity_attribute,
             sparsity_attribute_mode=sparsity_attribute_mode,
+            compressor=compressor,
+            _keep_incomplete=True,
         ))
 
     # Compose deeper-delta cross-level links from the inline-emitted +1
@@ -1719,6 +1998,7 @@ def _build_levels(
         store_path,
         cross_level_depth=cross_level_depth,
         cross_level_storage=cross_level_storage,
+        compressor=compressor,
     )
     # The finalize pass adds deeper link families after the per-step refresh.
     if cross_level_depth not in (0, 1) and cross_level_storage != XLEVEL_NONE:

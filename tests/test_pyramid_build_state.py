@@ -1,0 +1,200 @@
+"""What a pyramid build leaves in the store: codecs, the recorded request,
+and the ``incomplete`` marker of a killed build."""
+
+from __future__ import annotations
+
+import os
+import shutil
+
+import numpy as np
+import pytest
+import zarr
+from zarr.abc.codec import BytesBytesCodec
+
+import zarr_vectors as zv
+from zarr_vectors.core.store import (
+    get_resolution_level,
+    list_resolution_levels,
+    open_store,
+)
+from zarr_vectors.exceptions import StoreError
+from zarr_vectors.multiresolution._incomplete import INCOMPLETE_KEY, check_complete
+from zarr_vectors.multiresolution.coarsen import build_pyramid, coarsen_level
+from zarr_vectors.types.points import write_points
+from zarr_vectors.types.polylines import write_polylines
+
+FACTORS = [(2.0, 1.0), (2.0, 1.0)]
+
+
+def _store(path: str) -> str:
+    rng = np.random.default_rng(0)
+    lines = [
+        np.clip(
+            rng.uniform(0, 100, 3) + np.cumsum(rng.normal(0, 5, (12, 3)), axis=0),
+            0, 99.9,
+        ).astype(np.float32)
+        for _ in range(40)
+    ]
+    write_polylines(
+        path, lines, chunk_shape=(50.0,) * 3, bounds=([0.0] * 3, [100.0] * 3),
+        object_attributes={"oid": np.arange(40, dtype=np.float32)},
+    )
+    return path
+
+
+def _compressors(path: str, array: str) -> list[str]:
+    codecs = zarr.open_array(f"{path}/{array}", mode="r").metadata.codecs
+    codecs = getattr(codecs[0], "codecs", codecs)
+    return [c.to_dict()["name"] for c in codecs if isinstance(c, BytesBytesCodec)]
+
+
+def _cross_arrays(path: str) -> list[str]:
+    out = []
+    for family in ("0/links/+1", "1/links/-1", "1/links/+1", "0/links/+2"):
+        if os.path.isdir(f"{path}/{family}"):
+            out += [
+                f"{family}/{name}" for name in os.listdir(f"{path}/{family}")
+                if os.path.isdir(f"{path}/{family}/{name}")
+            ]
+    assert out
+    return out
+
+
+def _block(path: str, level: int) -> dict:
+    return get_resolution_level(open_store(path), level).attrs.to_dict()["zarr_vectors"]
+
+
+@pytest.mark.parametrize(
+    "source,given,coarse,links",
+    [
+        ("none", None, [], ["zstd"]),
+        ("zstd", None, ["zstd"], ["zstd"]),
+        ("blosc", None, ["blosc"], ["blosc"]),
+        ("none", "zstd", ["zstd"], ["zstd"]),
+        ("zstd", "none", [], []),
+    ],
+)
+def test_new_arrays_take_the_source_codecs(tmp_path, source, given, coarse, links):
+    path = str(tmp_path / "s.zv")
+    write_points(
+        path, np.random.default_rng(0).uniform(0, 100, (500, 3)).astype(np.float32),
+        chunk_shape=(50.0,) * 3, compressor=source,
+    )
+    ds = zv.open(path, mode="r+")
+    assert _compressors(path, "0/vertices") == ([source] if source != "none" else [])
+
+    kwargs = {} if given is None else {"compressor": given}
+    ds.build_pyramid(factors=FACTORS, cross_level_depth=2, **kwargs)
+
+    for array in ("1/vertices", "1/vertex_fragments", "2/vertices"):
+        assert _compressors(path, array) == coarse, array
+    for array in _cross_arrays(path):
+        assert _compressors(path, array) == links, array
+
+
+def test_each_level_records_its_request(tmp_path):
+    path = _store(str(tmp_path / "s.zv"))
+    build_pyramid(path, factors=[(2.0, 1.0), (1.5, 2.0)], sparsity_seed=7)
+    assert _block(path, 1)["coarsen_request"] == {
+        "method": "per_object", "factor": 2.0, "sparsity_factor": 1.0,
+        "options": {}, "sparsity_seed": 7,
+    }
+    assert _block(path, 2)["coarsen_request"] == {
+        "method": "per_object", "factor": 1.5, "sparsity_factor": 2.0,
+        "options": {}, "sparsity_seed": 7,
+    }
+    assert INCOMPLETE_KEY not in _block(path, 1) | _block(path, 2)
+
+
+class _Killed(BaseException):
+    pass
+
+
+def _run_killed_at(monkeypatch, fn, n: int) -> int:
+    """Run ``fn``, failing the ``n``-th file commit and every one after it, so
+    that nothing (rollback included) reaches disk past that point.  Returns
+    the number of commits attempted."""
+    count = 0
+
+    def guard(real):
+        def commit(*args, **kwargs):
+            nonlocal count
+            count += 1
+            if count >= n:
+                raise _Killed
+            return real(*args, **kwargs)
+
+        return commit
+
+    with monkeypatch.context() as patch:
+        for name in ("replace", "rename", "unlink", "remove"):
+            patch.setattr(os, name, guard(getattr(os, name)))
+        patch.setattr(shutil, "rmtree", guard(shutil.rmtree))
+        try:
+            fn()
+        except _Killed:
+            pass
+    return count
+
+
+def _state(path: str) -> list:
+    ds = zv.open(path)
+    return [
+        (i, ds.level(i).vertex_count, ds.read(level=i).positions.tobytes())
+        for i in ds.levels
+    ]
+
+
+def test_a_killed_build_is_marked_and_a_rerun_replaces_it(tmp_path, monkeypatch):
+    base = _store(str(tmp_path / "base.zv"))
+    path = str(tmp_path / "s.zv")
+
+    def build():
+        build_pyramid(open_store(path, mode="r+"), factors=FACTORS)
+
+    shutil.copytree(base, path)
+    total = _run_killed_at(monkeypatch, build, 10**9)
+    finished = _state(path)
+
+    marked = 0
+    for n in range(1, total + 1, max(1, total // 30)):
+        shutil.rmtree(path)
+        shutil.copytree(base, path)
+        _run_killed_at(monkeypatch, build, n)
+
+        root = open_store(path)
+        done = True
+        for level in list_resolution_levels(root)[1:]:
+            group = get_resolution_level(root, level)
+            if "zarr_vectors" not in group.attrs.to_dict():
+                done = False  # killed before the level had metadata
+                continue
+            try:
+                check_complete(group)
+            except StoreError:
+                marked += 1
+                done = False
+            else:
+                # A level without the marker reads as the finished one.
+                assert _state(path)[level] == finished[level], n
+
+        try:
+            build()
+        except Exception as error:
+            # Only a build killed after its last marker was cleared stays.
+            assert done and "already exists" in str(error), n
+        assert _state(path) == finished, n
+    assert marked
+
+
+def test_coarsen_level_refuses_an_unfinished_source(tmp_path):
+    path = _store(str(tmp_path / "s.zv"))
+    coarsen_level(path, 0, 1, coarsen_factor=2.0)
+    group = get_resolution_level(open_store(path, mode="r+"), 1)
+    block = group.attrs.to_dict()["zarr_vectors"]
+    group.attrs.update({"zarr_vectors": {**block, INCOMPLETE_KEY: "test"}})
+
+    with pytest.raises(StoreError, match="incomplete"):
+        coarsen_level(path, 1, 2, coarsen_factor=2.0)
+    coarsen_level(path, 0, 1, coarsen_factor=2.0)  # replaces the marked level
+    check_complete(get_resolution_level(open_store(path), 1))
