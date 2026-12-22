@@ -25,7 +25,7 @@ import numpy.typing as npt
 
 from zarr_vectors import _query_nodes
 from zarr_vectors.api.result import Attributes, ReadResult
-from zarr_vectors.api.select import Query, Selection
+from zarr_vectors.api.select import Query, Selection, _check_terms
 from zarr_vectors.constants import (
     FRAGMENT_ATTRIBUTES,
     GEOM_GRAPH,
@@ -397,6 +397,7 @@ class Level:
     def select(self, **kw: Any) -> Query:
         """Build a query against this level.  Nothing is read yet."""
         kw.setdefault("level", self._index)
+        _check_terms(kw, self._dataset.ndim)
         return Query(self, Selection(**kw))
 
     def read(self, **kw: Any) -> ReadResult:
@@ -430,9 +431,12 @@ class Level:
         outcome -- and is said here in the caller's own terms rather
         than as a reader parameter they never passed.
         """
+        self._check_attribute_names(selection)
         if selection.objects is None and selection.groups is None:
             return
         self._check_has_objects(selection)
+        if selection.objects is not None:
+            self._check_object_ids(selection)
         if selection.groups is None:
             return
         if self.kind not in (GEOM_MESH, GEOM_GRAPH, GEOM_SKELETON):
@@ -558,6 +562,44 @@ class Level:
                     out.append(int(oid))
                     break
         return np.unique(np.asarray(out, dtype=np.int64))
+
+    def _check_attribute_names(self, selection: Selection) -> None:
+        """Refuse an attribute the level does not hold."""
+        from zarr_vectors.api.select import SelectionError
+
+        asked = selection.attributes
+        if asked == "all" or not asked:
+            return
+        target = self._target(selection)
+        known = target.attribute_names("vertex")
+        unknown = [n for n in ([asked] if isinstance(asked, str) else asked) if n not in known]
+        if unknown:
+            raise SelectionError(
+                f"level {target.index} has no vertex attribute {unknown}; it has "
+                f"{list(known) or 'none'}"
+            )
+
+    def _check_object_ids(self, selection: Selection) -> None:
+        """Refuse an id that neither this level nor level 0 knows.
+
+        An id a sparser level dropped is known at level 0 and reads empty.
+        """
+        from zarr_vectors.api.select import SelectionError
+        from zarr_vectors.core.arrays import object_rows_for_ids
+
+        ids = np.asarray([int(i) for i in (selection.objects or ())], dtype=np.int64)
+        if not ids.size:
+            return
+        target = self._target(selection)
+        unknown = np.setdiff1d(ids, object_rows_for_ids(target.store, ids)[0])
+        if unknown.size and target.index != 0 and 0 in self._dataset.levels:
+            base = self._dataset.level(0).store
+            unknown = np.setdiff1d(unknown, object_rows_for_ids(base, unknown)[0])
+        if unknown.size:
+            raise SelectionError(
+                f"level {target.index} has no object id {unknown[:10].tolist()}; "
+                f"level.objects.ids() lists the ids"
+            )
 
     def _check_has_objects(self, selection: Selection) -> None:
         """Refuse ``objects=`` / ``groups=`` on a level that has none."""
@@ -1024,7 +1066,7 @@ class Level:
             return result
 
         _, supports, _ = self._reader()
-        keep = np.ones(result.vertex_count, dtype=bool)
+        keep = np.full(result.vertex_count, not selection.matches_nothing())
         if selection.cells is not None and not selection.cells_pushed_down(
             supports=supports
         ):
@@ -1073,7 +1115,12 @@ class Level:
         if selection.near is not None:
             centre, radius = selection.near
             offset = result.positions - np.asarray(centre, dtype=result.positions.dtype)
-            keep &= (offset ** 2).sum(axis=1) <= float(radius) ** 2
+            inside = (offset ** 2).sum(axis=1) <= float(radius) ** 2
+            if self.kind in (GEOM_LINE, GEOM_POLYLINE, GEOM_STREAMLINE):
+                # Whole lines, as bbox= returns them.
+                for part in result.parts:
+                    inside[part] = inside[part].any()
+            keep &= inside
 
         truncated = False
         if selection.limit is not None:

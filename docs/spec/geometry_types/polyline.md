@@ -101,6 +101,10 @@ the box touches. A `chunks=` read returns only the runs in the named
 chunks, each unbroken stretch as its own polyline, so `polyline_count` can
 exceed the number of objects.
 
+Through `Dataset.read()`, `near=(centre, radius)` likewise returns whole
+polylines: every one with a vertex inside the sphere. For only the vertices
+inside, mask `result.positions` by their distance from the centre.
+
 ### Validation
 
 Only the [common checks](index.md#validation) apply. No level checks that
