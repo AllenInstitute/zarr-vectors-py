@@ -4,9 +4,11 @@
 
 ### Can I open a Zarr Vectors store with plain `zarr`?
 
-Yes. A store is a valid Zarr v3 group, so `zarr.open_group(path)` opens every
-array. You then decode fragments, manifests and links yourself, so use
-`zv.open(path).read()` to read data; see [Core concepts](concepts.md).
+Yes, with zarr-python: a store is a Zarr v3 group, so `zarr.open_group(path)`
+opens its arrays. You then decode fragments, manifests and links yourself, so
+use `zv.open(path).read()` to read data; see [Core concepts](concepts.md).
+Readers other than zarr-python cannot read the geometry arrays; see
+[Reader support](../spec/foundations/codec_pipeline.md#reader-support).
 
 ### How does Zarr Vectors relate to OME-Zarr?
 
@@ -28,17 +30,25 @@ module's tier. See the {doc}`API reference <../api/index>`.
 
 ### Will a newer version read my store?
 
-Only if the on-disk format matches. There is no backward-compatible reader: a
-store in an older format must be rewritten from source, and a store in a newer
-format needs a newer `zarr-vectors`. `zv.require_format(ds, ">=0.9")` turns a
-mismatch into a `FormatError`. The package is Alpha, so the format still
-changes.
+A release reads the formats named in [Versioning](versioning.md). A store
+written by 0.9.x is refused until you migrate it in place, which rewrites only
+its metadata:
+
+```python
+from zarr_vectors.building import migrate_metadata_0_10
+
+migrate_metadata_0_10("my_store.zarrvectors")
+```
+
+Stores older than 0.9 must be written again from source, and a store in a
+newer format needs a newer `zarr-vectors`. The package is Alpha, so the format
+still changes.
 
 ## Installation
 
 ### Which Python versions are supported?
 
-Python 3.11 or later; the tests run on 3.11 and 3.12. The `[icechunk]` extra
+Python 3.11 or later; the tests run on 3.11, 3.12 and 3.13. The `[icechunk]` extra
 needs Python 3.12 or later. See [Installation](../getting_started/installation.md).
 
 ### Does it work on Windows?
@@ -92,6 +102,10 @@ Zarr Vectors plugin reads local stores and URLs. See
 [Zarr Vectors and Neuroglancer precomputed](comparisons/neuroglancer_precomputed.md).
 
 ## Performance
+
+### Which layout and compression should I use?
+
+See [Performance](../how_to/performance.md).
 
 ### My writes are slow. What should I check?
 
