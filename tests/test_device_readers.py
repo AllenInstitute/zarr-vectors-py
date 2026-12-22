@@ -62,7 +62,7 @@ def test_cuda_without_the_extension_is_an_error(graph, monkeypatch):
 
 
 @pytest.mark.parametrize("reader", ["read_link_arrays", "read_link_attributes"])
-def test_link_reads_prefetch_every_segment_once(graph, monkeypatch, reader):
+def test_link_reads_prefetch_their_array_once(graph, monkeypatch, reader):
     lg = get_resolution_level(open_store(graph), 0)
     expected = (
         arrays.read_link_arrays(lg) if reader == "read_link_arrays"
@@ -80,7 +80,7 @@ def test_link_reads_prefetch_every_segment_once(graph, monkeypatch, reader):
         arrays.read_link_arrays(lg) if reader == "read_link_arrays"
         else arrays.read_link_attributes(lg, "w")
     )
-    assert len(calls) == 1 and calls[0] > 1  # one prefetch, several segments
+    assert calls == [1]  # one prefetch of the one array
     if isinstance(expected, tuple):
         for a, b in zip(got, expected):
             np.testing.assert_array_equal(a, b)

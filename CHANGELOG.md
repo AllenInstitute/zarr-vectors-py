@@ -57,6 +57,8 @@ Versioning is described in
   because each shard stores an index entry for every chunk it covers.
 - The `"blosc"` preset shuffles bytes, not bits, which compresses positions
   better.
+- Writing Draco meshes needs DracoPy; the command-line encoder is no longer used,
+  because it reorders vertices.
 - `write_parametric_objects` appends, as documented; it replaced every object.
 - An unknown URL scheme raises instead of writing to a local folder of that name.
 - A 0.10 store opened for writing raises and names `migrate_0_11`.
