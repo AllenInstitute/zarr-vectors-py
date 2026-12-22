@@ -36,8 +36,13 @@ sparse regions become a few large chunks and dense regions stay fine. A
 single cell heavier than `target` stays one leaf.
 
 Octree chunks convert to and from uniform chunks without loss. They
-apply to 3-D point clouds and graphs. The module `zarr_vectors.octree_chunks` has stability tier
+apply to 3-D point clouds and graphs, with their vertex and fragment
+attributes. The module `zarr_vectors.octree_chunks` has stability tier
 `undecided`.
+
+Octree *chunks* (this page) size the chunks themselves. Octree *shards*
+(the [`octree_sharding` codec](#with-octree-shards)) group uniform or
+octree chunks into files. Either can be used without the other.
 
 ---
 
@@ -89,6 +94,8 @@ During a conversion the block is `{"converting": "to_octree"}` or
 | `<level>/octree_chunks/leaves` | `(N, 5)` int64: `depth, i, j, k, weight` per stored leaf |
 | `<level>/octree_chunks/cells` | `(C, 6)` int64: `i, j, k` (cell), `leaf`, `vertices`, `fragments`, in storage order |
 | `vertices`, `vertex_fragments`, `object_index` | As for uniform chunks, keyed by each leaf's anchor. Manifest entries name `(anchor, fragment)` |
+| `vertex_attributes/<name>` | Keyed by anchor, one row per vertex in the leaf's vertex order |
+| `fragment_attributes/<name>` | Keyed by anchor, one row per fragment in the leaf's fragment order |
 | `links/0/<segment>` | Keyed by the source leaf's anchor; see [Links](#links) |
 
 A leaf holds its cells' vertices and fragments end to end, in Z order.
@@ -126,6 +133,35 @@ The segment name is `o` as for uniform links, with `^Δ` appended when
 at most 26 + 26 segments besides `0.0.0`. Links must join adjacent
 cells, and the level must not link to other levels.
 
+### With octree shards
+
+A level with octree chunks may be unsharded, sharded with
+`sharding_indexed`, or sharded with zarr-octree's codec. `to_octree` and
+`to_uniform` keep the level's packing and the store's octree-shard
+setting, so [`set_octree`](sharding.md#converting-a-store) may be called
+before or after them. An octree-sharded array's `zarr.json` holds, as
+written by zarr-octree 0.4:
+
+```json
+{
+  "name": "octree_sharding",
+  "configuration": {
+    "chunk_shape": [1, 1, 1],
+    "codecs": [{"name": "vlen-bytes", "configuration": {}},
+               {"name": "zarr_vectors_octree_chunks"}],
+    "layout": {"name": "octree",
+               "configuration": {"target": 100000.0, "unit": "bytes"}}
+  }
+}
+```
+
+zarr-octree 0.3 and earlier wrote the name `zarr_octree_sharding`, which
+is still read. The store's root `octree_sharding` block holds only the
+settings given to `set_octree` or `create_store` (`{}` for the defaults).
+Only Python with the zarr-octree package reads these arrays; other Zarr
+readers cannot open them. Without the package, `zarr_vectors` raises
+`ValueError` with the command that installs it.
+
 ### API
 
 | Function | What it does |
@@ -133,7 +169,7 @@ cells, and the level must not link to other levels.
 | `to_octree(store, *, target, level=0, balanced=True, max_leaf_cells=None, fit_shards=True, compressor="inherit", backend=None)` | Converts a uniform level; returns a summary dict |
 | `to_uniform(store, *, level=0, compressor="inherit", backend=None)` | Converts back, restoring every cell's rows, fragments, manifest entries and links |
 | `plan_leaves(cells, weights, *, target, origin_cell=None, max_depth=None, balanced=True, max_leaf_cells=None, shard_shape=None, shard_origin=None, fit_shards=True)` | Returns the `LeafTable` a conversion would use, without touching a store |
-| `read_octree(store, *, level=0, leaves=None, bbox=None, object_ids=None, halo=0, backend=None)` | Reads by leaf index or address, box or object. `halo=1` with `leaves` adds adjacent leaves. Returns `positions`, `leaf`, `row`, `edges` (graphs) and `object_ids` (object reads) |
+| `read_octree(store, *, level=0, leaves=None, bbox=None, object_ids=None, halo=0, attribute_names=None, backend=None)` | Reads by leaf index or address, box or object. `halo=1` with `leaves` adds adjacent leaves. Returns `positions`, `leaf`, `row`, `vertex_attributes` (those named in `attribute_names`), `edges` (graphs) and `object_ids` (object reads). Leaves come in the order of their anchors' cell coordinates |
 | `read_seams(store, leaf, *, level=0, backend=None)` | Links between one leaf and its neighbours, as `row`, `other_leaf`, `other_row` |
 | `leaf_table`, `cell_table`, `octree_meta` | Take a level group; return the tables and the block |
 
@@ -147,7 +183,9 @@ to_uniform("points.zarrvectors")
 ```
 
 `read_points` and `read_graph` also read an octree level: whole, by
-`bbox` or by `object_ids`.
+`bbox` or by `object_ids`. `read_points` returns the attributes named in
+`attribute_names` under `vertex_attributes`; `read_graph` returns every
+vertex attribute there.
 
 ### Rules
 
@@ -160,7 +198,10 @@ for a level that:
 
 - is in a store whose `geometry_types` are not all `point_cloud` or
   `graph`, or that is not 3-D;
-- has `vertex_attributes`, `fragment_attributes` or `link_attributes`;
+- has `link_attributes`;
+- has a vertex or fragment attribute that lacks a row for some vertex or
+  fragment, holds rows in a cell with no vertices, or whose rows differ
+  in size between cells;
 - has directed links, links of width other than 2, or links not stored
   once (`canonical`);
 - is [attribute-chunked](attribute_chunking.md);
@@ -195,8 +236,7 @@ changing anything, saying to run `to_uniform` first:
 - `rechunk`, `rechunk_spatial` and `rebin_level`;
 - `Level.cells()`, `Query.cells()`, `read_neighbourhood`,
   `read_chunk_vertices` and `read_chunk_links`;
-- `read_points` and `read_graph` with `chunks=` or `attribute_filter=`,
-  and `read_points` with `attribute_names=`.
+- `read_points` and `read_graph` with `chunks=` or `attribute_filter=`.
 
 `shard_store`, `unshard_store` and `set_octree` refuse a store with a
 level mid-conversion.
@@ -209,7 +249,9 @@ block to `{"converting": ...}`. It then swaps the staged arrays in and
 removes the staging group. If it stops before the commit, the next call
 discards the staging group. After the commit, reads raise `OctreeError`
 until the same conversion is called again, which finishes it and returns
-`"resumed": True`.
+`"resumed": True`. A conversion stopped while only the root capability
+lists or the staging group were left to tidy reads normally, and the same
+call tidies them and returns `"resumed": True`.
 
 ### Validation
 
@@ -221,6 +263,7 @@ an octree level in place of the uniform ones:
 | 2 | Capability lists name `octree_chunks` exactly when a level has an octree block (`refresh_capabilities(store)` fixes them) | warning |
 | 3 | The level is mid-conversion | error |
 | 3 | Leaf and cell tables are readable and match the stored chunks, counts and `vertex_count` | error |
+| 3 | Every vertex and fragment attribute holds one row per vertex or fragment of each leaf | error |
 | 3 | Every manifest entry and link names a stored leaf and a fragment or row in it; no links to other levels; `num_physical_records` matches | error |
 | 3 | `vertices` carries the marker codec | warning |
 | 3 | No leaf is wider than `max_leaf_cells` | error |

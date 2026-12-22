@@ -11,6 +11,7 @@ Converting safely).
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from zarr_vectors.constants import (
 from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core.arrays import (
     _chunk_key,
+    _ensure_array_dir,
     _ensure_link_array,
     _link_segment_cells,
     _parse_chunk_key,
@@ -89,7 +91,8 @@ LEAVES_TABLE = f"{TABLES}/leaves"    # (N, 5): depth, i, j, k, weight
 CELLS_TABLE = f"{TABLES}/cells"      # (C, 6): cell i, j, k, leaf, vertices, fragments
 STAGING = "octree_chunks_staging"    # group a conversion writes into before the swap
 _STAGING_KEY = "octree_chunks_staging"  # its record: direction, arrays, final metadata
-_PER_CHUNK = (VERTICES, VERTEX_FRAGMENTS, LINKS, LINK_FRAGMENTS, OBJECT_INDEX)
+_ROW_FAMILIES = (VERTEX_ATTRIBUTES, FRAGMENT_ATTRIBUTES)   # one row per vertex / fragment
+_PER_CHUNK = (VERTICES, VERTEX_FRAGMENTS, *_ROW_FAMILIES, LINKS, LINK_FRAGMENTS, OBJECT_INDEX)
 _SWAPPED = (*_PER_CHUNK, TABLES)     # every array a conversion replaces or removes
 _REQUIRED = "required_capabilities"  # the root list a reader must implement all of
 
@@ -199,9 +202,8 @@ def _check_convertible(root: Any, level_group: Any, level: int) -> tuple[Any, tu
         )
     if meta.sid_ndim != 3:
         raise OctreeError(f"octree chunks need 3 spatial index dimensions, not {meta.sid_ndim}")
-    for name in (VERTEX_ATTRIBUTES, FRAGMENT_ATTRIBUTES, LINK_ATTRIBUTES):
-        if level_group.array_exists(name):
-            raise OctreeError(f"converting a level with {name} is not supported yet")
+    if level_group.array_exists(LINK_ATTRIBUTES):
+        raise OctreeError(f"converting a level with {LINK_ATTRIBUTES} is not supported yet")
     if level_group.array_exists(f"{LINKS}/0"):
         fam = level_group.read_array_meta(f"{LINKS}/0") or {}
         if (
@@ -363,6 +365,54 @@ def _read_cells(
                 start += fi.range(f)[1]
             out.append(read_chunk_vertices(level_group, cc, dtype=dtype, ndim=3, _leaf=True))
     return out
+
+
+# -- attribute arrays ------------------------------------------------------------
+
+def _row_arrays(level_group: Any, family: str) -> list[str]:
+    """Paths of the level's attribute arrays under ``family``."""
+    if not level_group.array_exists(family):
+        return []
+    return [f"{family}/{name}" for name in sorted(level_group[family].children())]
+
+
+def _read_blobs(
+    level_group: Any, paths: list[str], cells: list[tuple[int, ...]]
+) -> dict[str, list[bytes]]:
+    """Each array's stored bytes for each of ``cells``."""
+    keys = [_chunk_key(c) for c in cells]
+    with level_group.batched_reads([(path, keys) for path in paths]):
+        return {path: [level_group.read_bytes(path, k) for k in keys] for path in paths}
+
+
+def _row_size(
+    path: str, blobs: list[bytes], rows: npt.NDArray[np.int64], cells: list[tuple[int, ...]]
+) -> int:
+    """Bytes per row of the array at ``path``; raises unless every cell holds
+    exactly its ``rows`` rows, all of one size."""
+    size = 0
+    for blob, n, cell in zip(blobs, rows.tolist(), cells):
+        q, r = divmod(len(blob), n) if n else (0, len(blob))
+        if r or (n and (not q or (size and q != size))):
+            raise OctreeError(
+                f"{path}: cell {cell} holds {len(blob)} bytes for {n} rows; octree chunks "
+                f"need one row of the same size for every one, in every cell"
+            )
+        size = size or q
+    return size
+
+
+def _create_row_arrays(stage: Any, level_group: Any, paths: list[str]) -> None:
+    """Allocate ``paths`` in ``stage`` with the metadata they have in ``level_group``."""
+    for family in _ROW_FAMILIES:
+        if level_group.array_exists(family):
+            stage.require_group(family).attrs.update(level_group[family].attrs.to_dict())
+    for path in paths:
+        meta = dict(level_group.read_array_meta(path))
+        for key in ("nonempty_chunks", "chunk_grid_origin"):   # the new array stamps its own
+            meta.pop(key, None)
+        _ensure_array_dir(stage, path)
+        stage.write_array_meta(path, meta)
 
 
 # -- the object layer ------------------------------------------------------------
@@ -553,7 +603,7 @@ def read_octree_link_cells(
 
 def _open_staging(level_group: Any) -> Any:
     """A fresh staging group carrying the level's metadata minus its octree block."""
-    level_group.delete_subtree(STAGING)
+    _remove(level_group, STAGING)
     stage = level_group.require_group(STAGING)
     attrs = dict(level_group.attrs.to_dict())
     level = dict(attrs.get(LEVEL_META_KEY) or {})
@@ -586,6 +636,24 @@ def _summary(rec: dict[str, Any]) -> dict[str, Any]:
             for k, v in (rec.get("summary") or {}).items()}
 
 
+def _remove(group: Any, name: str) -> None:
+    """Delete ``<group>/<name>`` whole, including what a cut-short delete left
+    behind: files under a node that has lost its ``zarr.json``, which is no
+    longer a member but would stop a rename onto it."""
+    from zarr.storage import LocalStore
+
+    from zarr_vectors.core._zarr_compat import sync
+
+    group._invalidate_node(name)
+    zg = group.zarr_group
+    store = zg.store
+    path = "/".join(p for p in (zg.path.strip("/"), name) if p)
+    if not isinstance(store, LocalStore):
+        sync(store.delete_dir(path))
+    elif (Path(store.root) / path).exists():
+        shutil.rmtree(Path(store.root) / path)
+
+
 def _move(level_group: Any, stage: Any, name: str) -> None:
     """Put ``<level>/<STAGING>/<name>`` where ``<level>/<name>`` was; idempotent across
     a kill (a rename locally; elsewhere copy, record ``moved``, then delete, so a
@@ -598,7 +666,7 @@ def _move(level_group: Any, stage: Any, name: str) -> None:
     base = level_group.zarr_group.path.strip("/")
     src = "/".join(p for p in (base, STAGING, name) if p)
     dst = "/".join(p for p in (base, name) if p)
-    level_group.delete_subtree(name)
+    _remove(level_group, name)
     stage._invalidate_node(name)
     if isinstance(store, LocalStore):
         os.replace(Path(store.root) / src, Path(store.root) / dst)
@@ -630,16 +698,16 @@ def _swap(root: Any, level_group: Any, stage: Any) -> dict[str, Any]:
                 if name in stage and name not in rec.get("moved", ()):
                     _move(level_group, stage, name)
             else:
-                level_group.delete_subtree(name)
+                _remove(level_group, name)
         level_group.attrs.update({LEVEL_META_KEY: rec["level"]})
-        level_group.delete_subtree(STAGING)
         level_group.__dict__.pop("_octree_leaf_table", None)
         _set_capability(root, _any_octree_level(root))
+        _remove(level_group, STAGING)
     return rec
 
 
 def _resume(root: Any, level_group: Any) -> dict[str, Any] | None:
-    """Finish a swap an interrupted conversion started (returning its record), or
+    """Finish a conversion stopped after its commit (returning its record), or
     discard a staging group whose swap never started (returning ``None``)."""
     block = octree_meta(level_group)
     marked = block is not None and "converting" in block
@@ -649,23 +717,25 @@ def _resume(root: Any, level_group: Any) -> dict[str, Any] | None:
                 f"this level was part way through {block['converting']} but its staged "
                 f"arrays ({STAGING}) are gone, so it cannot be finished"
             )
+        _remove(level_group, STAGING)   # what a cut-short cleanup left
         return None
     stage = level_group[STAGING]
-    if not marked:
-        with converting(level_group):
-            level_group.delete_subtree(STAGING)
-        return None
     rec = stage.attrs.get(_STAGING_KEY)
-    if not (
-        isinstance(rec, dict)
-        and rec.get("complete")
-        and rec.get("direction") == block["converting"]
-    ):
-        raise OctreeError(
-            f"this level was part way through {block['converting']} but its staged arrays "
-            f"are incomplete, so it cannot be finished"
-        )
-    _swap(root, level_group, stage)
+    complete = isinstance(rec, dict) and bool(rec.get("complete"))
+    if marked:
+        if not (complete and rec.get("direction") == block["converting"]):
+            raise OctreeError(
+                f"this level was part way through {block['converting']} but its staged arrays "
+                f"are incomplete, so it cannot be finished"
+            )
+        _swap(root, level_group, stage)
+    elif complete and rec["level"].get(LEVEL_KEY) == block:
+        # Swapped, and stopped before the root update or the cleanup.
+        _set_capability(root, _any_octree_level(root))
+        _remove(level_group, STAGING)
+    else:
+        _remove(level_group, STAGING)
+        return None
     _finalize_write(root, f"{rec['direction']} (resumed)")
     return rec
 
@@ -717,6 +787,16 @@ def to_octree(store: Any, *, target: float, level: int = 0, balanced: bool = Tru
     counts = counts[keep]
     cell_arr = np.asarray(cells, dtype=np.int64).reshape(-1, 3)
     objs = _read_objects(level_group)
+    vertex_attrs = _row_arrays(level_group, VERTEX_ATTRIBUTES)
+    fragment_attrs = _row_arrays(level_group, FRAGMENT_ATTRIBUTES)
+    n_frag = np.array([len(g) for g in groups], dtype=np.int64)
+    paths = [*vertex_attrs, *fragment_attrs]
+    blobs = _read_blobs(level_group, paths, cells)
+    for path in paths:
+        stray = sorted(set(level_group.list_chunks(path)) - {_chunk_key(c) for c in cells})
+        if any(level_group.read_bytes(path, k) for k in stray):
+            raise OctreeError(f"{path} holds rows in cells with no vertices, e.g. {stray[0]}")
+        _row_size(path, blobs[path], counts if path in vertex_attrs else n_frag, cells)
     had_links = level_group.array_exists(f"{LINKS}/0")
     links = read_link_arrays(level_group, delta=0) if list_link_offsets(level_group, 0) else None
 
@@ -729,12 +809,13 @@ def to_octree(store: Any, *, target: float, level: int = 0, balanced: bool = Tru
     order = np.lexsort((_morton(rel, max(table.max_depth, 1)), leaf_of))
 
     # Lay each leaf's cells end to end.
-    n_frag = np.array([len(g) for g in groups], dtype=np.int64)
     row_off = np.zeros(len(cells), dtype=np.int64)
     frag_off = np.zeros(len(cells), dtype=np.int64)
     leaf_groups: dict[int, list[npt.NDArray]] = {}
+    leaf_cells: dict[int, list[int]] = {}
     for c in order.tolist():
         leaf = int(leaf_of[c])
+        leaf_cells.setdefault(leaf, []).append(c)
         gl = leaf_groups.setdefault(leaf, [])
         row_off[c] = sum(len(g) for g in gl)
         frag_off[c] = len(gl)
@@ -804,6 +885,13 @@ def to_octree(store: Any, *, target: float, level: int = 0, balanced: bool = Tru
                 create_vertices_array(stage, dtype=str(dtype))
                 for leaf, gl in sorted(leaf_groups.items()):
                     write_chunk_vertices(stage, tuple(anchors[leaf].tolist()), gl, dtype=dtype)
+                _create_row_arrays(stage, level_group, paths)
+                for path in paths:
+                    stage.write_cells(path, [
+                        (_chunk_key(tuple(anchors[leaf].tolist())),
+                         b"".join(blobs[path][c] for c in cs))
+                        for leaf, cs in sorted(leaf_cells.items())
+                    ])
                 if link_plan is not None:
                     _write_octree_links(stage, table, link_plan)
                 if objs is not None:
@@ -869,6 +957,21 @@ def to_uniform(store: Any, *, level: int = 0, compressor: Any = "inherit",
                     frag_off[n] : frag_off[n] + cells_t[n, 5]
                 ]
 
+    vertex_attrs = _row_arrays(level_group, VERTEX_ATTRIBUTES)
+    paths = [*vertex_attrs, *_row_arrays(level_group, FRAGMENT_ATTRIBUTES)]
+    anchor_cells = [tuple(a) for a in anchors.tolist()]
+    leaf_blobs = _read_blobs(level_group, paths, anchor_cells)
+    cell_blobs: dict[str, dict[tuple[int, ...], bytes]] = {}
+    for path in paths:
+        column, offset = (4, row_off) if path in vertex_attrs else (5, frag_off)
+        per_leaf = np.bincount(leaf_col, weights=cells_t[:, column],
+                               minlength=len(table)).astype(np.int64)
+        size = _row_size(path, leaf_blobs[path], per_leaf, anchor_cells)
+        cell_blobs[path] = {
+            tuple(row[:3]): leaf_blobs[path][row[3]][at * size:(at + row[column]) * size]
+            for row, at in zip(cells_t.tolist(), offset.tolist())
+        }
+
     def run_of(leaf: npt.NDArray[np.int64], at: npt.NDArray[np.int64], start: npt.NDArray[np.int64],
                size: npt.NDArray[np.int64], what: str) -> npt.NDArray[np.int64]:
         """Cell row holding position ``at`` (a row or a fragment) of ``leaf``."""
@@ -913,6 +1016,11 @@ def to_uniform(store: Any, *, level: int = 0, compressor: Any = "inherit",
                 create_vertices_array(stage, dtype=str(dtype))
                 for cc in sorted(cell_groups):
                     write_chunk_vertices(stage, cc, cell_groups[cc], dtype=dtype)
+                _create_row_arrays(stage, level_group, paths)
+                for path in paths:
+                    stage.write_cells(path, [
+                        (_chunk_key(cc), cell_blobs[path][cc]) for cc in sorted(cell_groups)
+                    ])
                 if len(src):
                     write_links(stage, [], 3, delta=0, link_width=2, _arrays=(
                         np.stack([cells_t[na, :3], cells_t[nb, :3]], axis=1),

@@ -1,14 +1,21 @@
-"""The ``zarr_vectors_octree_chunks`` codec, carried by an octree level's per-chunk arrays.
+"""Octree codecs known to :mod:`zarr_vectors`: the chunk marker, and a stand-in for zarr-octree.
+
+``zarr_vectors_octree_chunks`` is carried by an octree level's per-chunk arrays.
 
 An identity bytes-to-bytes codec: a zarr reader that does not know octree
 chunks fails to open the arrays (``UnknownCodecError``) instead of reading
 leaves as uniform cells.  Importing :mod:`zarr_vectors` registers it.  See
 ``docs/spec/chunking/octree_chunks.md`` (Compatibility).
+
+Without the zarr-octree package, its codec names are registered to
+:class:`MissingOctreeCodec`, so that opening an octree-sharded array says
+what to install.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 from zarr.abc.codec import BytesBytesCodec
@@ -22,6 +29,19 @@ if TYPE_CHECKING:
 
 #: The codec's name in ``zarr.json``.
 OCTREE_MARKER_CODEC = "zarr_vectors_octree_chunks"
+
+OCTREE_INSTALL = (
+    "this store is marked octree (zarr-octree's octree codec): pip install "
+    "git+https://github.com/Andrew-Keenlyside/zarr-octree"
+)
+
+
+class MissingOctreeCodec(BytesBytesCodec):
+    """Stands for zarr-octree's codec where the package is not installed."""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MissingOctreeCodec:
+        raise ValueError(OCTREE_INSTALL)
 
 
 @dataclass(frozen=True)
@@ -74,6 +94,25 @@ def has_marker(array: Any) -> bool:
     return any(is_marker(c) for c in cell_codecs(array))
 
 
-register_codec(OCTREE_MARKER_CODEC, OctreeChunksMarker)
+def _zarr_octree_installed() -> bool:
+    """Whether zarr-octree can be found, without importing it."""
+    try:
+        return find_spec("zarr_octree") is not None
+    except (ImportError, ValueError):   # blocked, or already in sys.modules as absent
+        return False
 
-__all__ = ["OCTREE_MARKER_CODEC", "OctreeChunksMarker", "cell_codecs", "has_marker", "is_marker"]
+
+register_codec(OCTREE_MARKER_CODEC, OctreeChunksMarker)
+if not _zarr_octree_installed():
+    for _name in OCTREE_CODEC_NAMES:
+        register_codec(_name, MissingOctreeCodec)
+
+__all__ = [
+    "OCTREE_INSTALL",
+    "OCTREE_MARKER_CODEC",
+    "MissingOctreeCodec",
+    "OctreeChunksMarker",
+    "cell_codecs",
+    "has_marker",
+    "is_marker",
+]
