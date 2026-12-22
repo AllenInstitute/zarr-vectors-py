@@ -142,6 +142,8 @@ class EditSession:
         # loaded cells naming each chunk as (level, source chunk, cell).
         self._linked: set[tuple[int, ChunkCoords]] = set()
         self._link_index: dict[tuple[int, ChunkCoords], set] = {}
+        # The link cells on disk, by (level, delta).
+        self._stored_links: dict[tuple[int, int], list] = {}
         # Stored row count of each loaded link cell, by (level, chunk, cell).
         self._link_rows: dict[tuple, int] = {}
         self._bins: dict[int, tuple[int, ...] | None] = {}
@@ -916,7 +918,28 @@ class EditSession:
         return self._report
 
     def _write_pending(self) -> None:
-        """Write the change set to the store and start an empty one."""
+        """Write the change set to the store and start an empty one.
+
+        A process that dies on the way leaves the store as it was, or with
+        everything needed to complete the edit when it is next opened for
+        writing; see :mod:`zarr_vectors.core._journal`.
+        """
+        from zarr_vectors.core._journal import all_or_nothing
+
+        live = self.root
+        with all_or_nothing(live) as self.root:
+            try:
+                self._write_changes()
+            finally:
+                self.root = live
+
+        touched = self._touched_levels
+        self._reset()
+        self._touched_levels = touched if self.refresh_pyramid != True else set()  # noqa: E712
+
+    def _write_changes(self) -> None:
+        from contextlib import ExitStack
+
         from zarr_vectors.constants import FRAGMENT_ATTRIBUTES
         from zarr_vectors.core.arrays import (
             FRAGMENT_OWNER_ATTR,
@@ -997,11 +1020,16 @@ class EditSession:
         # or is re-pointed leaves the family's totals as they were.
         link_change: dict[tuple[int, int], int] = {}
         vertex_change: dict[int, int] = {}
-        with self.root.batched_writes():
+        with ExitStack() as batches:
+            # Fresh handles: the link arrays above may be new.
+            writing = {}
+            for level in sorted({lv for (lv, _), b in self._builders.items() if b.is_dirty()}):
+                writing[level] = get_resolution_level(self.root, level)
+                batches.enter_context(writing[level].batched_writes())
             for (level, cc), builder in self._builders.items():
                 if not builder.is_dirty():
                     continue
-                level_group = get_resolution_level(self.root, level)
+                level_group = writing[level]
                 if builder.vertices_dirty:
                     write_chunk_vertices(
                         level_group, cc, builder.vertex_groups,
@@ -1054,10 +1082,6 @@ class EditSession:
         self._flush_manifest_ops()
         self._flush_object_tables()
         self._flush_level_facts(vertex_change, new_families)
-
-        touched = self._touched_levels
-        self._reset()
-        self._touched_levels = touched if self.refresh_pyramid != True else set()  # noqa: E712
 
     def _flush_manifest_ops(self) -> None:
         if not self._manifest_ops:

@@ -70,6 +70,15 @@ def exclusive(units: Iterable[tuple[str, Hashable]]) -> Iterator[None]:
             _changed.notify_all()
 
 
+def wrote(arrays: Iterable[str]) -> None:
+    """Record writes of these arrays that did not go through :func:`exclusive`."""
+    with _changed:
+        for array in set(arrays):
+            counts = _versions.setdefault(array, [0, 0])
+            counts[0] += 1
+            counts[1] += 1
+
+
 def version(array: str) -> tuple[int, int]:
     """How often this process has written ``array``'s metadata and cells."""
     meta, cells = _versions.get(array, (0, 0))

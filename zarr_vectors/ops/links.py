@@ -52,6 +52,7 @@ from zarr_vectors.constants import (
     LINKS_IMPLICIT_BRANCHES,
     LINKS_IMPLICIT_SEQUENTIAL,
 )
+from zarr_vectors.core._journal import all_or_nothing, journalled
 from zarr_vectors.exceptions import EditError
 from zarr_vectors.ops.change_set import LinkCell, link_cell
 from zarr_vectors.ops.refs import LinkRef
@@ -522,6 +523,7 @@ def remove_cross_chunk_link_in_session(
 # Materialise implicit-sequential as explicit branch table
 # ---------------------------------------------------------------------
 
+@journalled
 def materialise_object_links_explicit(
     root,
     level: int,
@@ -652,6 +654,7 @@ def materialise_object_links_explicit(
 # Reorder vertices so explicit links collapse to implicit_sequential_with_branches
 # ---------------------------------------------------------------------
 
+@journalled
 def reorder_vertices_implicit(
     root,
     level: int,
@@ -1617,27 +1620,29 @@ def _auto_materialise_to_explicit(
     from zarr_vectors.core.arrays import read_object_manifest_rows
     from zarr_vectors.core.store import get_resolution_level
 
-    level_group = get_resolution_level(session.root, level)
-    try:
-        ids, manifests = read_object_manifest_rows(level_group)
-    except Exception:
-        ids, manifests = np.zeros(0, dtype=np.int64), []
-    n_added = 0
-    n_objects = 0
-    for oid, manifest in zip(ids.tolist(), manifests):
-        if not manifest:
-            continue
-        n_objects += 1
-        # ``flip_convention=False`` per call — we flip once at the end
-        # so partial state is never visible to readers.
-        n_added += materialise_object_links_explicit(
-            session.root, level=level, object_id=oid, flip_convention=False,
-        )
-    # Flip the convention now that every object has its rows.
-    attrs = session.root.attrs.to_dict()
-    zv = dict(attrs.get("zarr_vectors", {}))
-    zv["links_convention"] = LINKS_EXPLICIT
-    session.root.attrs.update({"zarr_vectors": zv})
+    with all_or_nothing(session.root) as root:
+        level_group = get_resolution_level(root, level)
+        try:
+            ids, manifests = read_object_manifest_rows(level_group)
+        except Exception:
+            ids, manifests = np.zeros(0, dtype=np.int64), []
+        n_added = 0
+        n_objects = 0
+        for oid, manifest in zip(ids.tolist(), manifests):
+            if not manifest:
+                continue
+            n_objects += 1
+            # ``flip_convention=False`` per call — we flip once at the end
+            # so partial state is never visible to readers.
+            n_added += materialise_object_links_explicit(
+                root, level=level, object_id=oid, flip_convention=False,
+            )
+        # Flip the convention now that every object has its rows.
+        attrs = root.attrs.to_dict()
+        zv = dict(attrs.get("zarr_vectors", {}))
+        zv["links_convention"] = LINKS_EXPLICIT
+        root.attrs.update({"zarr_vectors": zv})
+    session._stored_links.clear()
 
     warnings.warn(
         f"zarr-vectors: auto-materialised {n_added} branch-table rows "

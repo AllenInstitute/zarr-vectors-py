@@ -318,8 +318,13 @@ class ChunkChangeBuilder:
         delta: int = 0,
         link_width: int = 2,
         offsets: Sequence[ChunkCoords] | None = None,
+        *,
+        level_group: Group | None = None,
     ) -> list[npt.NDArray[np.integer]]:
         """Lazily decode one ``links/<delta>/<offsets>/`` cell for this chunk.
+
+        ``level_group`` is a handle on this builder's level to read through,
+        one that has the cells prefetched when many are loaded.
 
         ``offsets`` names the array; ``None`` (default) is the all-zero
         intra one.  This chunk is always the cell -- i.e. the **source**
@@ -348,7 +353,8 @@ class ChunkChangeBuilder:
         from zarr_vectors.core.paths import intra_offsets
         from zarr_vectors.core.store import get_resolution_level
 
-        level_group = get_resolution_level(root, self.level)
+        if level_group is None:
+            level_group = get_resolution_level(root, self.level)
 
         # The family group carries the policy every cell under it shares.
         # Absent means the family is this session's to create.

@@ -67,7 +67,7 @@ from zarr_vectors.core._concurrency import gather
 from zarr_vectors.core._consolidated import drop_before_next_write
 from zarr_vectors.core._zarr_compat import async_array, async_group
 from zarr_vectors.core.group import _ABSENT, Group
-from zarr_vectors.core.metadata import check_root_layout, warn_if_vacuum_pending
+from zarr_vectors.core.metadata import check_root_layout, warn_if_unfinished
 
 T = TypeVar("T")
 
@@ -120,7 +120,7 @@ async def open_store_async(
     block = async_group.attrs.get("zarr_vectors")
     if block is not None:
         check_root_layout(block)
-        warn_if_vacuum_pending(async_group.attrs)
+        warn_if_unfinished(async_group.attrs)
     return Group._from_zarr(zarr.Group(async_group))
 
 

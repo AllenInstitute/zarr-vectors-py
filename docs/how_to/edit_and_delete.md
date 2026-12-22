@@ -83,6 +83,23 @@ made by a method that did not record them is refused before anything is
 removed. A level that drops objects chooses them again at random unless the
 build recorded a `sparsity_seed`.
 
+## If an edit is interrupted
+
+An edit is prepared in memory, saved in the store as one array
+(`_edit_journal`), and only then made. A process that is killed before the
+save leaves the store as it was. One killed later leaves a store that warns
+when it is opened for reading and fails validation; opening it for writing
+completes the edit:
+
+```python
+zv.open("store.zarrvectors", mode="r+")
+```
+
+This covers a process that dies or a write that fails, not a power cut, after
+which the file system may have saved the writes in another order. As with every
+store without transactions, only one process may edit at a time. Icechunk
+stores commit each edit by themselves.
+
 ## Edits that are refused
 
 These raise `EditError` and write nothing:

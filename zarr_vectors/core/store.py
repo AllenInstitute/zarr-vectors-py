@@ -57,6 +57,7 @@ from zarr_vectors.core._consolidated import drop_before_next_write, open_write_g
 from zarr_vectors.core._fork import renew_after_fork
 from zarr_vectors.core.group import Group, check_octree_sharding
 from zarr_vectors.core.metadata import (
+    EDIT_PENDING_KEY,
     LevelMetadata,
     NgffAxis,
     ParametricTypeDef,
@@ -66,7 +67,7 @@ from zarr_vectors.core.metadata import (
     deserialise_parametric_types,
     normalise_shard_shape,
     serialise_parametric_types,
-    warn_if_vacuum_pending,
+    warn_if_unfinished,
 )
 from zarr_vectors.exceptions import ArrayError, MetadataError, StoreError
 
@@ -1475,7 +1476,12 @@ def _open_store(
     root._zarr = zg
 
     attrs = root.attrs.to_dict()
-    warn_if_vacuum_pending(attrs)
+    if mode != "r" and attrs.get(EDIT_PENDING_KEY):
+        from zarr_vectors.core._journal import finish
+
+        finish(root)
+        attrs = root.attrs.to_dict()
+    warn_if_unfinished(attrs)
     if "zarr_vectors" not in attrs:
         if not require_zv:
             # The one caller that passes False is the structural

@@ -35,6 +35,10 @@ Versioning is described in
   versioning page and a contributing guide.
 - CI on Python 3.13, macOS, Windows and the newest zarr, and a reader interop
   test.
+- An interrupted edit can be completed. An edit is saved in the store before it
+  is made, and opening the store for writing finishes what was left. It used to
+  leave a store that could not be read.
+- `ops.vacuum` takes a path as well as an open group.
 
 ### Changed
 
@@ -98,6 +102,19 @@ Versioning is described in
 
 ### Fixed
 
+- One-dimensional stores could be written but not read with a box, not read at
+  all when they held lines, and never validated. Positions now always have shape
+  `(N, D)`, also for `D == 1`, and one space axis is enough.
+- The chunk grid covers the bounds a store declares. It was cut to the extent of
+  the first write, so an edit could not move a vertex elsewhere inside the
+  bounds, and an edit of a grid that does not start at chunk 0 was checked
+  against the wrong cells.
+- An empty selection has the attributes, edge attributes and dtypes a full one
+  has. It had none, and `float32` positions.
+- Octree-sharded stores on Icechunk, which refuses a byte range longer than the
+  object.
+- A forked process no longer hangs on a lock that another thread held at the
+  time of the fork.
 - A network error while opening a store no longer leads to it being overwritten.
 - Writing to a store with consolidated metadata removes the stale copy first;
   before, chunks could vanish from presence lists and new levels stay hidden.

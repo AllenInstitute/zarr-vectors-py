@@ -20,11 +20,16 @@ import numpy as np
 import numpy.typing as npt
 
 from zarr_vectors.constants import (
+    LINK_ATTRIBUTES,
     LINKS_EXPLICIT,
     LINKS_IMPLICIT_BRANCHES,
     OBJECT_INDEX,
 )
-from zarr_vectors.core.paths import links_group_path, parse_offsets
+from zarr_vectors.core.paths import (
+    link_attributes_group_path,
+    links_group_path,
+    parse_offsets,
+)
 from zarr_vectors.exceptions import EditError
 from zarr_vectors.ops.change_set import LinkCell, link_cell
 from zarr_vectors.spatial.boundary import anchor_chunk, apply_perm_inverse
@@ -199,59 +204,99 @@ def _replace_entry(
 # Link records
 # ---------------------------------------------------------------------
 
+def _stored_link_cells(
+    session: EditSession, level: int, delta: int, ndim: int, width: int,
+) -> list[tuple[tuple, set[ChunkCoords]]]:
+    """``(offsets, source chunks)`` of each stored segment of a link family.
+
+    Listing them reads every cell of the family, so it is done once between
+    two flushes.
+    """
+    known = session._stored_links.get((level, delta))
+    if known is None:
+        from zarr_vectors.core.arrays import list_link_offsets
+
+        lg = _level_group(session, level)
+        with lg.cached_nodes():
+            known = [
+                (parse_offsets(seg, sid_ndim=ndim, link_width=width), {
+                    _cc(k.split("."))
+                    for k in lg.list_chunks(f"{links_group_path(delta)}/{seg}")
+                })
+                for seg in list_link_offsets(lg, delta)
+            ]
+        session._stored_links[(level, delta)] = known
+    return known
+
+
+def _load_naming_cells(
+    session: EditSession, lg, src_level: int, delta: int, width: int,
+    level: int, cc: ChunkCoords,
+) -> None:
+    """Load the cells of one link family that name a row of chunk ``cc``."""
+    from zarr_vectors.core.arrays import _link_scales
+
+    wanted: list[tuple[tuple, ChunkCoords]] = []
+    for offsets, present in _stored_link_cells(session, src_level, delta, len(cc), width):
+        sources: set[ChunkCoords] = set()
+        if delta == 0:
+            sources.add(cc)
+            sources.update(tuple(a - b for a, b in zip(cc, off)) for off in offsets)
+        elif src_level == level:
+            sources.add(cc)
+        else:
+            scales = _link_scales(lg, delta, len(cc))
+            for s in present:
+                anchor = anchor_chunk(s, *scales)
+                if any(tuple(a + b for a, b in zip(anchor, off)) == cc for off in offsets):
+                    sources.add(s)
+        for s in sorted(sources & present):
+            loaded = session._builders.get((src_level, s))
+            if loaded is None or link_cell(delta, offsets) not in loaded.link_groups:
+                wanted.append((offsets, s))
+    if not wanted:
+        return
+    keys = [".".join(map(str, s)) for s in sorted({s for _, s in wanted})]
+    arrays = [links_group_path(delta)]
+    if lg.array_exists(LINK_ATTRIBUTES):
+        arrays += [
+            path for path in (
+                link_attributes_group_path(name, delta)
+                for name in lg[LINK_ATTRIBUTES].children()
+            ) if lg.array_exists(path)
+        ]
+    builders = {s: session._builder(src_level, s) for _, s in wanted}
+    with lg.batched_reads([(array, keys) for array in arrays]):
+        for offsets, s in wanted:
+            builders[s].require_links(
+                session.root, delta=delta, link_width=width, offsets=offsets,
+                level_group=lg,
+            )
+
+
 def _load_linked(session: EditSession, level: int, cc: ChunkCoords) -> None:
     """Load every link cell, at any level, with an endpoint in this chunk."""
     if (level, cc) in session._linked:
         return
-    from zarr_vectors.core.arrays import (
-        _link_scales,
-        link_family_policy,
-        list_link_deltas,
-        list_link_offsets,
-    )
+    from zarr_vectors.core.arrays import link_family_policy, list_link_deltas
     from zarr_vectors.core.store import list_resolution_levels
 
-    for src_level in list_resolution_levels(session.root):
-        lg = _level_group(session, src_level)
-        for delta in list_link_deltas(lg):
-            if src_level != level and src_level + delta != level:
-                continue
-            policy = link_family_policy(lg, delta)
-            if policy is None:
-                continue
-            width, _sid, _directed, store = policy
-            if store == "duplicate":
-                raise EditError(
-                    f"links/{delta} is stored in 'duplicate' mode, which "
-                    f"vertex edits cannot keep consistent"
-                )
-            for seg in list_link_offsets(lg, delta):
-                offsets = parse_offsets(seg, sid_ndim=len(cc), link_width=width)
-                present = {
-                    _cc(k.split("."))
-                    for k in lg.list_chunks(f"{links_group_path(delta)}/{seg}")
-                }
-                sources: set[ChunkCoords] = set()
-                if delta == 0:
-                    sources.add(cc)
-                    sources.update(
-                        tuple(a - b for a, b in zip(cc, off)) for off in offsets
+    with session.root.cached_nodes():
+        for src_level in list_resolution_levels(session.root):
+            lg = _level_group(session, src_level)
+            for delta in list_link_deltas(lg):
+                if src_level != level and src_level + delta != level:
+                    continue
+                policy = link_family_policy(lg, delta)
+                if policy is None:
+                    continue
+                width, _sid, _directed, store = policy
+                if store == "duplicate":
+                    raise EditError(
+                        f"links/{delta} is stored in 'duplicate' mode, which "
+                        f"vertex edits cannot keep consistent"
                     )
-                elif src_level == level:
-                    sources.add(cc)
-                else:
-                    scale_src, scale_trg = _link_scales(lg, delta, len(cc))
-                    for s in present:
-                        anchor = anchor_chunk(s, scale_src, scale_trg)
-                        if any(
-                            tuple(a + b for a, b in zip(anchor, off)) == cc
-                            for off in offsets
-                        ):
-                            sources.add(s)
-                for s in sorted(sources & present):
-                    session._builder(src_level, s).require_links(
-                        session.root, delta=delta, link_width=width, offsets=offsets,
-                    )
+                _load_naming_cells(session, lg, src_level, delta, width, level, cc)
     session._linked.add((level, cc))
 
 

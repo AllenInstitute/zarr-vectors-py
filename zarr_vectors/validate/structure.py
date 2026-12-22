@@ -19,6 +19,7 @@ from zarr_vectors.constants import (
     VERTEX_FRAGMENTS,
     VERTICES,
 )
+from zarr_vectors.core.metadata import EDIT_PENDING_KEY, VACUUM_PENDING_KEY
 from zarr_vectors.core.paths import format_delta
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -96,6 +97,13 @@ def validate_structure(store_path: str | Path | Group) -> ValidationResult:
         result.add_error(f"Cannot open store: {e}")
         return result
     result.add_pass("Store root opened")
+
+    if root.attrs.get(EDIT_PENDING_KEY):
+        result.add_error(
+            "an edit was interrupted; open the store for writing to complete it"
+        )
+    if root.attrs.get(VACUUM_PENDING_KEY):
+        result.add_error("a vacuum was interrupted; run vacuum again to complete it")
 
     if "zarr_vectors" in root.attrs:
         result.add_pass("Root metadata file found")

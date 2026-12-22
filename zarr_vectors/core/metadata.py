@@ -371,8 +371,20 @@ VACUUM_PENDING_KEY = "zarr_vectors_vacuum_pending"
 its plan."""
 
 
-def warn_if_vacuum_pending(attrs: Mapping[str, Any]) -> None:
-    """Warn when a killed vacuum left object ids half renumbered."""
+EDIT_PENDING_KEY = "zarr_vectors_edit_pending"
+"""Root attribute set while the writes of an edit are being made; see
+:mod:`zarr_vectors.core._journal`."""
+
+
+def warn_if_unfinished(attrs: Mapping[str, Any]) -> None:
+    """Warn when a killed vacuum left object ids half renumbered, or a killed
+    edit left some of its writes to be made."""
+    if attrs.get(EDIT_PENDING_KEY):
+        warnings.warn(
+            "an edit of this store was interrupted, so parts of it may not match; "
+            "open the store for writing (mode='r+') to complete the edit",
+            stacklevel=3,
+        )
     if attrs.get(VACUUM_PENDING_KEY):
         warnings.warn(
             "a vacuum of this store was interrupted, so object ids, attributes "
