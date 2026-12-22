@@ -78,6 +78,11 @@ Moving, adding and removing vertices changes level 0 only. The report lists
 the levels left behind in `dirty_pyramid_levels`; pass
 `refresh_pyramid="batch"` to rebuild them when the plan is written.
 
+A refresh rebuilds each level with the parameters it was built with. A level
+made by a method that did not record them is refused before anything is
+removed. A level that drops objects chooses them again at random unless the
+build recorded a `sparsity_seed`.
+
 ## Edits that are refused
 
 These raise `EditError` and write nothing:
