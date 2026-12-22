@@ -87,8 +87,12 @@ def test_validate_notices_an_array_without_its_metadata(store, node):
     assert any(node in e for e in report.errors), report.errors
 
 
-def test_validate_ignores_an_empty_directory(store):
+def test_validate_ignores_an_empty_directory_and_a_working_copy(store):
     (store / "0" / "leftover").mkdir()
+    copy = store / "0" / "__set_octree"
+    (copy / "vertices").mkdir(parents=True)
+    (copy / "zarr.json").write_bytes((store / "0" / "vertex_attributes" / "zarr.json").read_bytes())
+    (copy / "vertices" / "c").write_bytes(b"x")
     assert validate(store, level=1).ok
 
 

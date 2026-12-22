@@ -213,6 +213,7 @@ def _unreadable_nodes(level: Group) -> list[tuple[str, str]]:
     """``(path, error)`` for every node under ``level`` that fails to open
     or holds data but no ``zarr.json``: readers take that one for absent."""
     from zarr_vectors.core._zarr_compat import sync
+    from zarr_vectors.sharding.swap import SCRATCH
 
     zg = level.zarr_group
     store_path = zg.store_path
@@ -241,7 +242,10 @@ def _unreadable_nodes(level: Group) -> list[tuple[str, str]]:
             try:
                 node = zg[child]
             except KeyError:
-                if sync(_holds_data(f"{prefix}/{raw}/" if prefix else f"{raw}/")):
+                # The working copy of an interrupted rewrite is not the level's
+                # data: no reader opens it, and the next run removes it.
+                at = f"{prefix}/{raw}/" if prefix else f"{raw}/"
+                if child.split("/")[0] != SCRATCH and sync(_holds_data(at)):
                     out.append((child, "it holds data but has no zarr.json"))
                 continue
             except Exception as e:

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import zarr_vectors as zv
-from zarr_vectors.core.store import get_resolution_level
+from zarr_vectors.core.store import get_resolution_level, open_store
 from zarr_vectors.exceptions import EditError
 from zarr_vectors.ops.vacuum import vacuum
 from zarr_vectors.validate import validate
@@ -235,3 +235,19 @@ def test_a_pyramid_over_positions_on_a_bound_that_float32_rounds_out(tmp_path):
     coarse = zv.open(path).level(1).read()
     np.testing.assert_allclose(np.sort(coarse.positions[:, 0]), [low, 0.05], atol=1e-6)
     assert validate(path, level=5).ok
+
+
+def test_deriving_the_presence_of_a_link_segment_lists_only_its_own_chunks(tmp_path):
+    path = tmp_path / "s.zv"
+    ds = zv.create(path, schema=zv.Schema(
+        ndim=1, bounds=([0.0], [40.0]), kind="graph", layout=zv.Layout(cells=[4])))
+    # Chunk 0 holds a link within itself, chunk 1 one to chunk 2.
+    ds.add_graph(np.array([[1.0], [2.0], [15.0], [25.0]]), np.array([[0, 1], [2, 3]]))
+    level = get_resolution_level(open_store(path, mode="r+"), 0)
+    segments = level.link_segments("links/0")
+    assert list(segments) == sorted(segments) and len(segments) == 2
+    for segment in segments:
+        name = f"links/0/{segment}"
+        listed = level.list_chunks(name)
+        assert len(listed) == 1
+        assert level.derive_nonempty_chunks(name) == listed

@@ -881,7 +881,7 @@ class Group:
                 for own in known.values():
                     del own[key]
         if known != before:
-            update["segments"] = known
+            update["segments"] = dict(sorted(known.items()))
         if update:
             _merge_attributes(node, _json_safe(update))
 
@@ -3135,7 +3135,9 @@ class Group:
         """
         segment = self._split_segment(array_name)
         if segment is not None:
-            array_name = segment[0]
+            # The list is the array's; the answer is the segment's own.
+            self.derive_nonempty_chunks(segment[0], on_sharded=on_sharded)
+            return self.list_chunks(array_name)
         arr = self._sharded_chunk_array(array_name)
         if arr is None:
             raise StoreError(

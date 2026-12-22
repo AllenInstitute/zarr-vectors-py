@@ -128,6 +128,9 @@ Versioning is described in
 - Editing a graph with many cross-chunk links read every link cell once per
   neighbour direction. Moving 50 vertices of a graph with 40,000 edges took more
   than 40 s and takes about 3 s.
+- `derive_nonempty_chunks` on one segment of a links array returns that segment's
+  chunks, not the whole array's. Building the same pyramid twice gives the same
+  bytes again.
 - Building a pyramid over `float64` positions on the lower bound could fail with
   "out of grid", because coarse positions are rounded to `float32`.
 - The first write keeps the compression given to `create()`. `"none"` and
