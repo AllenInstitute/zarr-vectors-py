@@ -48,6 +48,7 @@ import zarr
 from zarr.storage import LocalStore
 
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._fork import renew_after_fork
 from zarr_vectors.core._zarr_compat import (
     UnstableSpecificationWarning,
     async_array,
@@ -351,6 +352,7 @@ def _encode_direct(spec: _DirectWriteSpec, data: bytes) -> bytes:
 
 
 _MADE_DIRS_LOCK = threading.Lock()
+renew_after_fork(globals(), _MADE_DIRS_LOCK=threading.Lock)
 
 
 def _direct_write_one(

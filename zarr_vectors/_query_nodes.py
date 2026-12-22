@@ -29,9 +29,11 @@ from zarr_vectors.constants import (
     VERTEX_FRAGMENTS,
     VERTICES,
 )
+from zarr_vectors.core._fork import renew_after_fork
 from zarr_vectors.core._zarr_compat import async_group
 
 _lock = threading.Lock()
+renew_after_fork(globals(), _lock=threading.Lock)
 # (id(store), root-relative path) -> node, or _ABSENT for a path that is not there.
 _nodes: dict[tuple[int, str], Any] = {}
 # (id(store), root-relative group path) -> its children's names, sorted.

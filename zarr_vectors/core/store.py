@@ -54,6 +54,7 @@ from zarr_vectors.constants import (
     VERTICES,
 )
 from zarr_vectors.core._consolidated import drop_before_next_write, open_write_group
+from zarr_vectors.core._fork import renew_after_fork
 from zarr_vectors.core.group import Group, check_octree_sharding
 from zarr_vectors.core.metadata import (
     LevelMetadata,
@@ -1713,6 +1714,7 @@ INCOMPLETE_KEY = "incomplete"
 #: Stores this process is building levels of, by URL, with a count each.
 _building: dict[str, int] = {}
 _building_lock = threading.Lock()
+renew_after_fork(globals(), _building_lock=threading.Lock)
 
 
 @contextmanager

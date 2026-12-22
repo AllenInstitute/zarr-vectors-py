@@ -16,6 +16,8 @@ from typing import Any
 
 import zarr
 
+from zarr_vectors.core._fork import renew_after_fork
+
 try:
     from zarr.core import sync as _zarr_sync
     from zarr.core.array import AsyncArray
@@ -76,6 +78,7 @@ def async_group(node: Any) -> Any:
 
 
 _quiet_lock = threading.Lock()
+renew_after_fork(globals(), _quiet_lock=threading.Lock)
 _quiet_depth = 0
 _quiet_filters: warnings.catch_warnings | None = None
 

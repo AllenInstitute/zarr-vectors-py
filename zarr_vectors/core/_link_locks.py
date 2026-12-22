@@ -18,12 +18,24 @@ import threading
 from collections.abc import Hashable, Iterable, Iterator
 from contextlib import contextmanager
 
+from zarr_vectors.core._fork import renew_after_fork
+
 #: The unit that stands for an array's ``zarr.json``.
 META = "zarr.json"
 
 _changed = threading.Condition()
-_busy: set[tuple[str, Hashable]] = set()
+#: What is held, and by which section.
+_busy: dict[tuple[str, Hashable], object] = {}
 _held = threading.local()
+
+
+def _held_here() -> dict[tuple[str, Hashable], object]:
+    """After a fork: only what the thread that survives it was holding."""
+    mine = _held.__dict__.get("units", ())
+    return {unit: section for unit, section in _busy.items() if unit in mine}
+
+
+renew_after_fork(globals(), _changed=threading.Condition, _busy=_held_here)
 
 #: ``{array: [metadata writes, cell writes]}`` of this process, by which a
 #: handle knows that what it cached about the array is out of date.
@@ -39,18 +51,22 @@ def exclusive(units: Iterable[tuple[str, Hashable]]) -> Iterator[None]:
     if not need:
         yield
         return
-    with _changed:
-        _changed.wait_for(lambda: _busy.isdisjoint(need))
-        _busy.update(need)
-    mine |= need
+    section = object()
+    # Everything from the first unit taken is under the ``try``: an interrupt
+    # that left a unit taken would stop every later write of that cell.
     try:
+        with _changed:
+            _changed.wait_for(lambda: need.isdisjoint(_busy))
+            _busy.update(dict.fromkeys(need, section))
+            mine |= need
         yield
     finally:
-        mine -= need
         with _changed:
-            for array, unit in need:
-                _versions.setdefault(array, [0, 0])[unit != META] += 1
-            _busy.difference_update(need)
+            for unit in need:
+                if _busy.get(unit) is section:
+                    _versions.setdefault(unit[0], [0, 0])[unit[1] != META] += 1
+                    del _busy[unit]
+                    mine.discard(unit)
             _changed.notify_all()
 
 
