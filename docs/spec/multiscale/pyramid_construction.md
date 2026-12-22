@@ -119,7 +119,7 @@ level unmarked. Remove it with `remove_resolution_level` before rebuilding.
 Every array a build creates takes the codecs of the source level's
 `vertices` array. Object attributes keep their own codecs. Cross-level link
 arrays of an uncompressed store are zstd-compressed, because they are about
-50 times smaller that way. `compressor=` (`"zstd"`, `"blosc"`, `"none"` or
+ten times smaller that way. `compressor=` (`"zstd"`, `"blosc"`, `"none"` or
 a codec list) overrides all of these.
 
 ### `build_pyramid` and `coarsen_level`

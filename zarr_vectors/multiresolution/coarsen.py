@@ -404,7 +404,7 @@ def _source_codecs(level_group: Group, array_name: str) -> list[dict[str, Any]]:
 def _cross_level_codecs(
     level_group: Group, compressor: Any,
 ) -> list[dict[str, Any]]:
-    """Codecs for cross-level link arrays.  They are about 50 times smaller
+    """Codecs for cross-level link arrays.  They are about ten times smaller
     compressed, so an uncompressed store gets zstd unless ``compressor`` says
     otherwise."""
     if compressor is not None:
