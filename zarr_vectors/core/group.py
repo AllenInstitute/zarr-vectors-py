@@ -146,7 +146,7 @@ def _octree_codec_class() -> Any:
 
 
 def check_octree_sharding(octree: Any, ndim: int) -> dict[str, Any]:
-    """An octree marker (the ``zarr_octree_sharding`` configuration, ``{}`` for its
+    """An octree marker (the ``octree_sharding`` codec's configuration, ``{}`` for its
     defaults), checked by building the codec once before anything is written.
 
     Raises:
@@ -162,7 +162,7 @@ def check_octree_sharding(octree: Any, ndim: int) -> dict[str, Any]:
 
     if not isinstance(octree, Mapping):
         raise MetadataError(
-            f"octree_sharding must be the zarr_octree_sharding codec's configuration "
+            f"octree_sharding must be the octree_sharding codec's configuration "
             f"(a mapping, {{}} for its defaults), got {octree!r}"
         )
     config = dict(octree)
@@ -175,7 +175,7 @@ def check_octree_sharding(octree: Any, ndim: int) -> dict[str, Any]:
         codec_class(chunk_shape=(1,) * ndim, **config)
     except (TypeError, ValueError) as exc:
         raise MetadataError(
-            f"invalid octree_sharding {config!r} for zarr_octree_sharding: {exc}"
+            f"invalid octree_sharding {config!r}: {exc}"
         ) from exc
     return config
 
@@ -2548,7 +2548,7 @@ class Group:
             attributes: Per-array metadata merged into the array's
                 ``zarr.json`` ``attributes`` block (the standard Zarr
                 v3 location for user metadata).
-            octree: The ``zarr_octree_sharding`` configuration, or ``None`` for
+            octree: The ``octree_sharding`` codec's configuration, or ``None`` for
                 ``sharding_indexed`` (for :func:`zarr_vectors.sharding.set_octree`);
                 omitted, the store's marker decides (:meth:`_store_octree`).
         """

@@ -87,10 +87,11 @@ differs from `FORMAT_VERSION`.
 `MetadataError` for a store whose `zv_version` is older than `0.10.0`,
 the oldest layout this package reads, and reading a 0.9.x root raises
 `UnsupportedFormatVersionError`. A breaking change moves that bound and
-its RFC must say how users rewrite their stores. When only metadata
-moves, ship an in-place migration, as
-`zarr_vectors.building.migrate_metadata_0_10` does for 0.9.x stores (see
-[Root metadata](../layout/root_metadata.md#migrating-from-09x)). An
+its RFC must say how users rewrite their stores. Ship an in-place
+migration where one is possible, as `zarr_vectors.building.migrate_0_11`
+does for 0.10.x stores (see
+[Root metadata](../layout/root_metadata.md#migrating-from-010)). If the old
+layout can still be read, keep reading it and refuse only writes. An
 additive change should offer an in-place upgrade where it can, as
 `zarr_vectors.building.stamp_ome_node` adds the 0.9.2 `ome` node without
 rewriting data.

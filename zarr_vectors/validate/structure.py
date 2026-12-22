@@ -189,7 +189,7 @@ def _check_level(
             names = ",".join(format_delta(d) for d in deltas)
             result.add_pass(f"{ln}/links/ exists (deltas: {names})")
         else:
-            result.add_warning(f"{ln}/links/ exists but has no <delta> subdirs")
+            result.add_warning(f"{ln}/links/ exists but has no <delta> array")
 
     _check_chunk_ranks(root, lv, level, result)
 

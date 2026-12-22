@@ -43,7 +43,7 @@ stores it when the caller passes the matching argument.
 | Property | `point_cloud` | `line` | `polyline` | `streamline` | `graph` | `skeleton` | `mesh` |
 |----------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | `links_convention` | not written | `implicit_sequential` | `implicit_sequential` | `implicit_sequential` | `explicit` | `implicit_sequential_with_branches` | `explicit` |
-| `links/0/` family | — | when a line crosses a chunk | when a polyline crosses a chunk | when a streamline crosses a chunk | ✓ | ✓ | ✓ |
+| `links/0/` | — | when a line crosses a chunk | when a polyline crosses a chunk | when a streamline crosses a chunk | ✓ | ✓ | ✓ |
 | `link_width` | — | 2 | 2 | 2 | 2 | 2 | face size, ≥ 3 |
 | Intra-chunk links (`0.0.0`) | — | — | — | — | ✓ | branch records | ✓ (raw encoding) |
 | Family `directed` | — | false | false | false | false | see [Skeleton](skeleton.md) | false |
@@ -101,11 +101,9 @@ These checks apply to every type; the type pages list only their own. See
 |-------|-------|
 | L1 | `vertices/` missing at a level is an error; `vertex_fragments/` missing is a warning. `links/` and `object_index/` are not required |
 | L3 | Each manifest entry names a chunk present at the level and a fragment below that chunk's fragment count |
-| L3 | Each `links/0/` offsets name parses under the family's `sid_ndim` and `link_width`; `num_physical_records` matches the rows on disk; each record's source chunk exists at the level, and at delta 0 every endpoint's chunk |
-| L3 | In an undirected canonical family, no offset is lexicographically negative and the offsets are non-decreasing |
+| L3 | Each `links/0/` segment name parses under the array's `sid_ndim` and `link_width`; `num_physical_records` matches the rows on disk; each record's endpoints name chunks and vertex rows that exist |
+| L3 | In an undirected canonical array, no offset is lexicographically negative and the offsets are non-decreasing |
 | L4 | `links_convention` is one the type allows; see [Level 4](../validation/overview.md#level-4-geometry-conventions) |
-
-No level checks that a link's vertex index exists within its chunk.
 
 ## Type selection guide
 

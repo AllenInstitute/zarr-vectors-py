@@ -88,8 +88,8 @@ shape is the chunk grid and whose Zarr chunks are single cells. Its
 }
 ```
 
-`nonempty_chunks` lists the absolute coordinates of chunks that hold
-data. `chunk_grid_origin` is present only when the origin is not all
+`nonempty_chunks` names the chunks that hold data by absolute coordinate
+([compressed](../layout/chunk_arrays.md#long-presence-lists) beyond 256). `chunk_grid_origin` is present only when the origin is not all
 zeros. The Zarr chunk shape `[1, 1, 1]` counts array cells, unlike
 `chunk_shape`. The chunk at absolute coordinate `(-1, -1, 2)` is
 stored at `0/vertices/c/0/0/3`. Empty chunks have no file.

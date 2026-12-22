@@ -11,7 +11,7 @@ type, and which paths each writer creates.
   `.zarrvectors`; `.zv` is an accepted short form. Nothing reads the
   extension.
 
-Level groups, per-chunk arrays and link families are defined on
+Level groups, per-chunk arrays and links are defined on
 [Level groups](level_groups.md), [Chunk arrays](chunk_arrays.md) and
 [Links](../object_model/links.md).
 
@@ -72,10 +72,7 @@ streamline.zarrvectors/
     ├── vertices/
     ├── vertex_fragments/
     ├── links/
-    │   └── 0/                # level delta 0
-    │       ├── +1.0.0/       # segments whose next vertex is one chunk along +x
-    │       ├── 0.+1.0/
-    │       └── 0.0.+1/
+    │   └── 0/                # level delta 0: links that cross a chunk face
     ├── object_index/
     ├── object_attributes/
     ├── groups/
@@ -83,7 +80,7 @@ streamline.zarrvectors/
 ```
 
 Vertex order links consecutive vertices within a chunk, so these stores
-have only cross-chunk link arrays: no `links/0/0.0.0/` and no
+have only cross-chunk links: no `0.0.0` segment in `links/0/`, and no
 `link_fragments/`.
 
 ### Graph and skeleton
@@ -98,13 +95,10 @@ graph.zarrvectors/
     ├── vertices/
     ├── vertex_fragments/
     ├── links/
-    │   └── 0/
-    │       ├── 0.0.0/        # edges with both ends in the cell
-    │       ├── 0.0.+1/       # edges to the neighbour along +z
-    │       └── …             # one array per offset that occurs
-    ├── link_fragments/       # fragment index over links/0/0.0.0/ only
+    │   └── 0/                # every edge, in the cell of its source chunk
+    ├── link_fragments/       # fragment index over the intra-chunk edges only
     ├── link_attributes/
-    │   └── weight/0/…        # same arrays as links/0/
+    │   └── weight/0/         # same cells as links/0/
     └── object_index/
 ```
 
@@ -113,24 +107,17 @@ graph.zarrvectors/
 ### Mesh
 
 `write_mesh` writes the graph tree without `link_attributes/`. Its link
-arrays have `link_width` 3, one row per triangle. Each segment name joins
-two offsets with `_`, one per non-source vertex:
-
-```text
-mesh.zarrvectors/0/
-├── links/
-│   └── 0/
-│       ├── 0.0.0_0.0.0/      # triangle wholly inside the cell
-│       ├── 0.0.0_0.0.+1/     # third vertex one chunk along +z
-│       └── …
-└── link_fragments/           # fragment index over links/0/0.0.0_0.0.0/
-```
+arrays have `link_width` 3, one row per triangle. Each
+[segment](../object_model/links.md#segment-names) name joins two offsets
+with `_`, one per non-source vertex: `0.0.0_0.0.0` holds triangles wholly
+inside the cell, `0.0.0_0.0.+1` those whose third vertex is one chunk along
++z.
 
 ### Pyramid
 
 `build_pyramid(..., factors=[(2, 2), (2, 2)])` on the streamline store adds
 levels `1/` and `2/`, each with `vertices/`, `vertex_fragments/` and
-`object_index/`, and cross-level link families:
+`object_index/`, and cross-level links:
 
 ```text
 streamline_pyr.zarrvectors/
@@ -138,14 +125,14 @@ streamline_pyr.zarrvectors/
 ├── 0/
 │   └── links/
 │       ├── 0/                # as in the single-level store
-│       └── +1/0.0.0/         # each level-0 vertex to its level-1 vertex
+│       └── +1/               # each level-0 vertex to its level-1 vertex
 ├── 1/
 │   └── links/
-│       ├── +1/0.0.0/         # to level 2
-│       └── -1/0.0.0/         # to level 0
+│       ├── +1/               # to level 2
+│       └── -1/               # to level 0
 └── 2/
     └── links/
-        └── -1/0.0.0/
+        └── -1/
 ```
 
 Coarser streamline levels have no `links/0/`. For how cross-level offsets
@@ -189,8 +176,8 @@ cells; see [Sharding](../chunking/sharding.md).
 | `ome` root attribute | Every store this package writes (L1 warning if missing) |
 | `vertices/` | Every level (L1 error if missing) |
 | `vertex_fragments/` | Every level (L1 warning if missing) |
-| `links/0/<offsets>/` | Lines, polylines, streamlines (cross-chunk only); graphs, skeletons, meshes |
-| `links/0/<all-zero offsets>/`, `link_fragments/` | Graphs, skeletons, meshes |
+| `links/0/` | Lines, polylines, streamlines (cross-chunk links only); graphs, skeletons, meshes |
+| `link_fragments/` | Graphs, skeletons, meshes |
 | `links/+1/`, `links/-1/` | Pyramids with `cross_level_storage` `"explicit"` |
 | `object_index/` | Every type except a point cloud written without `object_ids` |
 | `vertex_attributes/`, `fragment_attributes/`, `link_attributes/`, `object_attributes/` | When the writer gets that kind of attribute |

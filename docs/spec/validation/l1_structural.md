@@ -49,19 +49,19 @@ which adds the node without rewriting data.
 | `N/vertices/` exists | error | `N/vertices/ missing` |
 | `N/vertex_fragments/` exists | warning | `N/vertex_fragments/ missing` |
 | The level's attributes are not empty | warning | `N/ has no metadata file` |
-| `N/links/`, when present, holds at least one `<delta>` group | warning | `N/links/ exists but has no <delta> subdirs` |
+| `N/links/`, when present, holds at least one `<delta>` array | warning | `N/links/ exists but has no <delta> array` |
 | The per-chunk arrays can be listed | warning | `N/ per-chunk arrays cannot be listed: ...` |
 | The level checks themselves run | error | `N/ cannot be checked: ...` |
 
 `vertex_attributes/`, `fragment_attributes/`, `object_index/`,
 `object_attributes/`, `groups/` and the root's `parametric/` add a pass
-message when present and nothing when absent. Offsets names under
-`links/<delta>/` are checked at [L3](l3_consistency.md).
+message when present and nothing when absent. Segment names in
+`links/<delta>` are checked at [L3](l3_consistency.md).
 
 ### Chunk grid rank
 
 A level's per-chunk arrays (`vertices`, `vertex_fragments`,
-`vertex_attributes/<n>`, `fragment_attributes/<n>`, `links/<d>/<off>`,
+`vertex_attributes/<n>`, `fragment_attributes/<n>`, `links/<d>`,
 `link_attributes/…`) share one rank: `sid_ndim`, plus one when the level
 is chunked by an attribute. `object_index/`, `object_attributes/` and
 `groups/` are not checked. All findings are errors.

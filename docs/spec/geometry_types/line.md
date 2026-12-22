@@ -26,14 +26,14 @@ At level 0 of a store written by `write_lines`:
 | Path | Present | Description |
 |------|---------|-------------|
 | `object_index/` | Always | One manifest per segment |
-| `links/0/<offsets>/` | When a segment is split | One record per split segment |
+| `links/0/`, other segments | When a segment is split | One record per split segment |
 | `vertex_attributes/<name>/` | With `vertex_attributes=` | One row per endpoint |
 | `object_attributes/<name>/` | With `object_attributes=` | One row per segment |
 
 | Case | Fragments | Manifest | Link |
 |------|-----------|----------|------|
 | Both endpoints in one chunk | One fragment holding both vertices | `[(c, f)]` | None |
-| Endpoints in chunks `c_a` and `c_b` | One single-vertex fragment in each chunk | `[(c_a, f_a), (c_b, f_b)]` | One record in `links/0/<offsets>/` |
+| Endpoints in chunks `c_a` and `c_b` | One single-vertex fragment in each chunk | `[(c_a, f_a), (c_b, f_b)]` | One record in `links/0/` |
 
 Within each chunk, fragments are in segment order. The root attributes:
 

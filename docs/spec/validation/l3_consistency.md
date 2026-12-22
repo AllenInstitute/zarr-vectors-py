@@ -7,7 +7,7 @@
   another. L3 reads every chunk of every level.
 
 **Directory-name invariant**
-: A property L3 checks by parsing an `<offsets>` array name instead of
+: A property L3 checks by parsing a link segment's name instead of
   reading records (see [Links](../object_model/links.md)).
 
 ## Introduction
@@ -74,17 +74,17 @@ which the count checks report.
 
 ### Links
 
-Each `links/<delta>/` family is checked with the `link_width`,
-`sid_ndim`, `directed` and `store` of its group. A family whose metadata
+Each `links/<delta>` array is checked with its `link_width`, `sid_ndim`,
+`directed` and `store`. An array whose metadata
 cannot be read, or whose `sid_ndim` is `0`, is skipped. All findings
 are errors; messages start with `links[delta=<d>]`.
 
 | Check | Message | When it fires |
 |-------|---------|---------------|
-| The `<offsets>` name parses | `offsets segment '<s>' malformed: ...` | |
+| The segment name parses | `offsets segment '<s>' malformed: ...` | |
 | No offset is lexicographically negative | `segment '<s>' offset <i> is lexicographically negative; ...` | undirected, `canonical`, `delta == 0` |
 | The offsets in a name are non-decreasing | `segment '<s>' offsets are not non-decreasing; ...` | undirected, `canonical`, `delta == 0` |
-| `num_physical_records` equals the rows on disk, every copy counted | `num_physical_records=<n> != <m> rows on disk` | the family records it |
+| `num_physical_records` equals the rows on disk, every copy counted | `num_physical_records=<n> != <m> rows on disk` | the array records it |
 | Each record's source chunk (endpoint 0) is present | `refs non-existent source chunk <c>` | |
 | Every other endpoint's chunk is present, at the level `delta` away | `refs non-existent chunk <c>` | that level exists and has no octree chunks |
 | Every endpoint's vertex row is in its chunk (not negative, below the chunk's rows) | `<n> records name a vertex row outside their chunk (endpoint <e>), ...` | |
@@ -101,7 +101,7 @@ object count, object attribute and group checks above apply too.
   tables give. The cell table names only existing leaves.
 - `vertex_count` matches the leaves.
 - Manifests name a leaf's anchor and a fragment it holds.
-- There is no cross-level link family. Each link joins stored leaves at
+- There are no cross-level links. Each link joins stored leaves at
   rows they hold; `num_physical_records` matches.
 - `vertices/` carries the octree marker codec (warning).
 - No leaf is wider than `max_leaf_cells`. On a sharded level each leaf

@@ -109,10 +109,9 @@ per cell. Their `zarr_vectors` object has `kind` (`"vertex_fragments"` or
 
 - `vertex_fragments/` splits the rows of `vertices/`. Every writer creates
   it.
-- `link_fragments/` splits the rows of `links/0/<all-zero offsets>/` only.
-  Graphs, skeletons and meshes write it. Its cells are keyed by chunk
-  alone, so only one link array per chunk can own them; see
-  [Links](../object_model/links.md#cell-encoding-two-branches-one-condition).
+- `link_fragments/` splits the rows of the all-zero segment of `links/0/`
+  only. Graphs, skeletons and meshes write it. See
+  [Links](../object_model/links.md#cell-encoding).
 
 A cell that was never written reads as `b""`, which `decode_fragments`
 rejects as too short; `read_vertex_fragment_index` does not check for

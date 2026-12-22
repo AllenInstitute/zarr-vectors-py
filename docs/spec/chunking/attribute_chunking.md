@@ -32,7 +32,7 @@ with that leading coordinate, not every chunk the value appears in. Write a leve
 ### Array shape
 
 Every per-chunk array of an attribute-chunked level (`vertices`,
-`vertex_fragments`, `vertex_attributes/<name>`, `links/<delta>/<offsets>`)
+`vertex_fragments`, `vertex_attributes/<name>`, `links/<delta>`)
 is keyed `<bin>.<i>.<j>.<k>` and has shape `(K, g_0, g_1, g_2)`: a
 leading axis of length `K`, with origin 0, before the spatial grid. With
 4 bins and a 5 × 5 × 5 grid, `vertices` has shape `(4, 5, 5, 5)` and the

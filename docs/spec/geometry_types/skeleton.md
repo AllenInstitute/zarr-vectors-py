@@ -34,7 +34,7 @@ Every reader applies this rule:
   one; its child is a root of the read.
 - A vertex with several records keeps all of them.
 
-Two writers produce skeleton stores. They differ in their link family:
+Two writers produce skeleton stores. They differ in how they store links:
 
 | Writer | Family | Cross-chunk records |
 |--------|--------|---------------------|
@@ -56,12 +56,12 @@ At level 0 of a store written by `write_graph(kind="skeleton")`:
 | Path | Present | Description |
 |------|---------|-------------|
 | `vertices/` | Always | One fragment per object per chunk, depth-first order |
-| `links/0/0.0.0/` | Always, possibly empty | Branch records within one chunk, chunk-local indices |
-| `links/0/<offsets>/` | When an edge crosses chunks | Every cross-chunk parent edge |
+| `links/0/`, segment `0.0.0` | Always, possibly empty | Branch records within one chunk, chunk-local indices |
+| `links/0/`, other segments | When an edge crosses chunks | Every cross-chunk parent edge |
 | `link_fragments/` | Always | Fragment index over the intra-chunk link rows |
 | `object_index/` | Always | One manifest per object |
 | `vertex_attributes/<name>/` | With `vertex_attributes=` | For example `radius` |
-| `link_attributes/<name>/0/<offsets>/` | With `link_attributes=` | One row per stored record |
+| `link_attributes/<name>/0/` | With `link_attributes=` | One row per stored record |
 | `object_attributes/<name>/`, `fragment_attributes/<name>/` | With the matching argument | |
 
 The streaming writer writes the same arrays, plus
@@ -180,7 +180,7 @@ print(skeleton["fragment_count"], skeleton["positions"].shape, skeleton["edges"]
 
 | Function | Behaviour |
 |----------|-----------|
-| `write_skeleton_chunk` | Splits each piece into linear paths, one fragment each, and stores a branch record `[child_local, parent_local]` in `links/0/0.0.0/` for each path that leaves another. Returns the `(segment_id, chunk, fragment_index)` records for the object index and the chunk-local positions of the requested `anchors` |
+| `write_skeleton_chunk` | Splits each piece into linear paths, one fragment each, and stores a branch record `[child_local, parent_local]` in segment `0.0.0` of `links/0/` for each path that leaves another. Returns the `(segment_id, chunk, fragment_index)` records for the object index and the chunk-local positions of the requested `anchors` |
 | `write_skeleton_cross_chunk_links` | Takes `((chunk, vertex), (chunk, vertex))` pairs, child first, and stores them in that order under the child's chunk, so the offsets name where the parent's chunk sits |
 | `read_skeleton_by_segment_id` | Resolves the ID through `object_attributes/segment_id/` and returns `positions`, `edges` (`[child, parent]`, intra- and cross-chunk), `attributes` and `fragment_count`, or `None` for an absent ID |
 

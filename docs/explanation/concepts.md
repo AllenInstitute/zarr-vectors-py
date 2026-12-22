@@ -45,7 +45,7 @@ scan.zarrvectors/
 │   ├── vertices/          vertex positions, one cell per occupied chunk
 │   ├── vertex_fragments/  fragment index into vertices/
 │   ├── vertex_attributes/ one array per attribute name
-│   ├── links/             edges, as links/<delta>/<offsets>/
+│   ├── links/             edges, one array per level delta
 │   ├── link_fragments/    fragment index over intra-chunk links
 │   ├── link_attributes/   mirrors links/
 │   ├── fragment_attributes/
@@ -131,10 +131,10 @@ stored as one row of `groups/`. See
 ## Links
 
 A **link** is an edge between vertices, stored under
-`links/<delta>/<offsets>/`. `<delta>` is how many levels the link spans: `0`
-within a level, `+1` or `-1` to the next level. `<offsets>` is where the other
-end sits relative to the chunk holding the record: `0.0.0` is within the
-chunk, `0.0.+1` one chunk along `+z`. A link with non-zero offsets is a
+`links/<delta>/`. `<delta>` is how many levels the link spans: `0` within a
+level, `+1` or `-1` to the next level. Each cell groups its records by where
+the other end sits relative to the chunk: `0.0.0` is within the chunk,
+`0.0.+1` one chunk along `+z`. A link with non-zero offsets is a
 **cross-chunk link**. Polylines write no `link_fragments/`, because vertex
 order gives their edges within a chunk. Object reads do not use links: the manifest already
 names every chunk.
@@ -212,7 +212,7 @@ one.
 | Object | One discrete item with an integer id | object ids at write time |
 | Manifest | An object's `(chunk, fragment)` list | computed |
 | Group | A set of objects | `groups=` at write time |
-| Link | An edge, stored as `links/<delta>/<offsets>/` | computed |
+| Link | An edge, stored under `links/<delta>/` | computed |
 | Level | One resolution of the data | `Dataset.build_pyramid()` |
 | Coarsening factor | Bin growth per level | first element of each `factors` pair |
 | Object sparsity | Object thinning per level | second element of each `factors` pair |

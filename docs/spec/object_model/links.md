@@ -16,9 +16,13 @@
   signed `sid_ndim`-tuple. `o_0 = 0` and is not stored, so a record
   carries `L - 1` offsets.
 
+**Segment**
+: The records of one cell that share the same offsets, named by those
+  offsets (`0.0.0`, `0.0.+1`). A cell holds one segment for each set of
+  offsets its records have.
+
 **Intra-chunk link**
-: A link whose offsets are all zero. It lives in the all-zero
-  `<offsets>` array of the same family.
+: A link whose offsets are all zero. It is in the cell's all-zero segment.
 
 **Level delta** (`<delta>`)
 : A signed path segment: how many levels a record spans. `0` means all
@@ -27,27 +31,29 @@
   `"+1"`, `"-1"`, `"+2"`, ….
 
 **Link attribute**
-: Per-record data at `link_attributes/<name>/<delta>/<offsets>/`,
-  mirroring the link array cell for cell.
+: Per-record data at `link_attributes/<name>/<delta>`, mirroring the link
+  array cell for cell and segment for segment.
 
 ---
 
 ## Introduction
 
-Each level stores its connectivity in one family per level delta:
+Each level stores its connectivity in one array per level delta:
 
 ```
-links/<delta>/                             GROUP  family-wide policy
-links/<delta>/<offsets>/                   ARRAY  rank-D vlen; cell = source chunk
-link_attributes/<name>/<delta>/            GROUP
-link_attributes/<name>/<delta>/<offsets>/  ARRAY  mirrors the link array
+links/<delta>                    ARRAY  one cell per source chunk
+link_attributes/<name>/<delta>   ARRAY  mirrors the link array
 ```
 
-The `<offsets>` segment says where the other endpoints sit. Each array
-is a plain vlen array over the level's chunk grid, one cell per source
-chunk. Each stored `vi_k` is a vertex index local to chunk `src + o_k`.
-An intra-chunk link and a cross-chunk link differ only in their
-`<offsets>` directory.
+Both are [per-chunk arrays](../layout/chunk_arrays.md) over the level's
+chunk grid. A cell holds every record whose source is its chunk, grouped
+into segments by where the other endpoints sit. Each stored `vi_k` is a
+vertex index local to chunk `src + o_k`. An intra-chunk link and a
+cross-chunk link differ only in the segment they are in.
+
+So reading a chunk's links reads one cell, whatever their offsets, and
+the number of arrays does not depend on how many neighbours a chunk
+links to.
 
 Worked example:
 [`examples/07_multiscale_links.ipynb`](../../../examples/07_multiscale_links.ipynb).
@@ -56,9 +62,9 @@ Worked example:
 
 ## Technical reference
 
-### Offsets grammar
+### Segment names
 
-The segment holds `link_width - 1` offsets, joined by `_`. Each offset
+A segment name holds `link_width - 1` offsets, joined by `_`. Each offset
 is `sid_ndim` signed components joined by `.`, written like `<delta>`
 (`0`, `+1`, `-1`).
 
@@ -69,13 +75,15 @@ is `sid_ndim` signed components joined by `.`, written like `<delta>`
 | `0.0.-1` | 2 | edge to the neighbour along `-z` |
 | `0.0.+1_0.+1.0` | 3 | triangle spanning the source, `+z` and `+y` |
 | `0.0.0_0.0.0` | 3 | intra-chunk triangle |
-| `self` | 1 | no other endpoint; an empty segment would make `links/<delta>/` ambiguous |
+| `self` | 1 | no other endpoint; a name cannot be empty |
 
 Build and parse segments with the helpers in
 [`zarr_vectors/core/paths.py`](../../../zarr_vectors/core/paths.py):
 `format_delta` / `parse_delta`, `format_offsets` / `parse_offsets`,
 `intra_offsets`, `is_intra`, `links_group_path`, `links_path`,
-`link_attributes_group_path`, `link_attributes_path`.
+`link_attributes_group_path`, `link_attributes_path`. `links_path` returns
+`links/<delta>/<segment>`. No node has that path: the package's own `Group`
+methods accept it and read or write that segment of `links/<delta>`.
 
 `parse_offsets` rejects a segment unless:
 
@@ -96,7 +104,7 @@ gives the permutations `sigma` a record is filed under
 | Cell | chunk of endpoint `sigma[0]` (the source) |
 | Offsets | `chunk(sigma[k]) - anchor(source)` for `k > 0` ([anchor](#cross-level-placement-the-anchor)) |
 | Stored vertex indices | `[vi(sigma[0]), …, vi(sigma[L-1])]`, each local to its own chunk |
-| `perm_idx` | `lehmer(sigma)`, when the array has that column |
+| `perm_idx` | `lehmer(sigma)`, when the segment has that column |
 
 To decode, endpoint `k` is in chunk `anchor(src) + o_k` with the `k`-th
 stored `vi`.
@@ -104,12 +112,12 @@ stored `vi`.
 ### `perm_idx`
 
 A record is `L` ints, or `1 + L` (`[perm_idx, vi_0 … vi_{L-1}]`) when
-the array has a permutation column. `perm_idx` is a Lehmer code in
+the segment has a permutation column. `perm_idx` is a Lehmer code in
 `[0, L!)` for `sigma`. Readers use it to restore input endpoint order
 (face winding, edge direction).
 
-[`links_has_perm`](../../../zarr_vectors/core/arrays.py) decides it, and
-each array records the result as `has_perm`:
+[`links_has_perm`](../../../zarr_vectors/core/arrays.py) decides it from
+the segment name and the array's metadata, so it is not stored:
 
 ```python
 def links_has_perm(offsets, *, delta, directed, store):
@@ -122,34 +130,55 @@ def links_has_perm(offsets, *, delta, directed, store):
 Intra-chunk records keep input order, since polyline traversal order is
 data.
 
-### Cell encoding: two branches, one condition
+### Cell encoding
 
-[`write_chunk_links`](../../../zarr_vectors/core/arrays.py) picks the
-encoding on `delta == 0 and is_intra(offsets)`:
+A cell (`encoding: "link_segments_v1"`) is the payload of each segment,
+then a directory:
 
-| Condition | Encoding | Sidecar |
-|-----------|----------|---------|
+| Part | Type | Content |
+|------|------|---------|
+| payloads | bytes | Each segment's payload, end to end |
+| offsets | `int8`, `int16` or `int32`, `[n, (L - 1) × sid_ndim]` | Each segment's offsets. In octree chunks a further column holds the [depth difference](../chunking/octree_chunks.md#links) when any segment has one |
+| lengths | `uint32` or `uint64`, `[n]` | Each payload's length in bytes |
+| `n` | `uint32` | Number of segments |
+| `L - 1` | `uint8` | Offsets per segment |
+| `sid_ndim` | `uint8` | Components per offset |
+| widths | `uint8` | Bits 0-2: bytes per offset component (1, 2, 4). Bit 3: the depth column is present. Bits 4-7: bytes per length (4, 8) |
+| version | `uint8` | `1` |
+
+All values are little-endian, and the smallest widths that fit are used.
+A reader starts from the last 8 bytes. The all-zero segment comes first
+and the rest follow in name order (ASCII), so intra-chunk rows start at
+byte 0. A segment without records is left out, and a cell without
+segments is empty.
+
+The payload of a segment depends on `delta == 0 and is_intra(offsets)`:
+
+| Condition | Payload | Sidecar |
+|-----------|---------|---------|
 | `delta == 0` and offsets all zero | flat rows (`encode_ragged_ints`) | `link_fragments/<chunk>` |
 | otherwise | self-describing ragged blob (`encode_ragged_blob`) | none |
 
 [`link_fragments/<chunk>`](../layout/fragment_index_arrays.md) holds the
-flat branch's per-group row ranges. Link groups need not match the
-chunk's vertex fragments. The sidecar is keyed by chunk alone, so only
-this branch writes it.
+per-group row ranges of the flat rows. Link groups need not match the
+chunk's vertex fragments.
+
+`pack_link_cell`, `unpack_link_cell` and `link_cell_spans` in
+[`zarr_vectors/core/link_cells.py`](../../../zarr_vectors/core/link_cells.py)
+write and read a cell.
 
 ### `directed` and `store`
 
-Both are family-wide, set on the `<delta>` group.
+Both hold for the whole array.
 [`write_links`](../../../zarr_vectors/core/arrays.py) raises `ArrayError`
-if a write would change either while other offsets arrays exist under
-the group.
+if a write would change either while the array has other segments.
 
 | Field | Value | Meaning |
 |-------|-------|---------|
 | `directed` | `false` (default) | Endpoints are sorted by `(chunk_coords, vi)`, so the stored offset is lexicographically positive and each record is stored once. |
 | | `true` | Input order is data (for example fine→coarse pyramid links). No sort: `A→B` and `B→A` file under opposite offsets (`0.0.+1`, `0.0.-1`) in different cells. |
-| `store` | `"canonical"` (default) | Each record is in one cell. Finding all links touching chunk `C` means scanning every offsets array for cells that reach `C`. |
-| | `"duplicate"` | One copy per distinct incident chunk, each led by that chunk. All links touching `C` are in `C`'s cell across the offsets arrays, at up to `K`× the storage (`K` = chunks touched). `read_links` returns every copy. |
+| `store` | `"canonical"` (default) | Each record is in one cell. Finding all links touching chunk `C` means reading the cells of every chunk that can reach `C`. |
+| | `"duplicate"` | One copy per distinct incident chunk, each led by that chunk. All links touching `C` are in `C`'s cell, at up to `K`× the storage (`K` = chunks touched). `read_links` returns every copy. |
 
 | `directed` | `store` | On disk |
 |------------|---------|---------|
@@ -207,9 +236,9 @@ stored.
 
 ### Enumeration order
 
-Records are read in order of offsets segment (ASCII sort), then cell,
+Records are read in order of segment name (ASCII sort), then cell,
 then write order within a cell. `+` and `-` sort before `0`, so the
-intra segment comes last:
+intra segment comes last, although it is first in the cell:
 
 ```python
 sorted(['0.0.0', '0.0.+1', '0.0.-1', '+1.0.0', '-1.0.0'])
@@ -225,60 +254,55 @@ Under `store="duplicate"` the partition is required.
 
 ### Metadata
 
-Each node below stores these keys in its `zarr_vectors` attribute, beside
+Each array stores these keys in its `zarr_vectors` attribute, beside
 `"zarr_conventions": [{"uuid": "66268a61-7833-4995-bbcb-233bb417dae5"}]`.
 
-`links/<delta>/` group (family policy):
-
-```javascript
-{
-  "kind":        "links_family",
-  "level_delta": 0,
-  "link_width":  2,
-  "directed":    false,
-  "store":       "canonical",
-  "sid_ndim":    3,
-  "num_links":            12,   // logical record count
-  "num_physical_records": 12    // on-disk rows; > num_links under "duplicate"
-}
-```
-
-`links/<delta>/<offsets>/` array:
+`links/<delta>`:
 
 ```javascript
 {
   "kind":        "links",
   "nonempty_chunks": ["0.0.0", "1.0.0"],
-  "dtype":       "int64",
-  "offsets":     [[0, 0, 1]],   // parsed path segment
-  "has_perm":    true,          // rows are 1 + L wide
+  "level_delta": 0,
   "link_width":  2,
-  "level_delta": 0
+  "directed":    false,
+  "store":       "canonical",
+  "sid_ndim":    3,
+  "dtype":       "int64",
+  "encoding":    "link_segments_v1",
+  "segments":    {"0.0.0": {}, "0.0.+1": {}},
+  "num_links":            12,   // logical record count
+  "num_physical_records": 12    // stored rows; > num_links under "duplicate"
 }
 ```
 
-`read_links` uses the stored `has_perm`, and computes it from the family
-policy only when it is missing.
+`segments` names every segment that occurs in any cell. A segment's
+object holds the fields in which it differs from the array (`dtype`,
+`row_shape`), usually none.
 
-`link_attributes/<name>/<delta>/` group:
-
-```javascript
-{ "kind": "link_attribute_family", "name": "weight", "level_delta": 0, "num_links": 8 }
-```
-
-`link_attributes/<name>/<delta>/<offsets>/` array:
+`link_attributes/<name>/<delta>`:
 
 ```javascript
 {
   "kind":        "link_attribute",
   "nonempty_chunks": ["0.0.0", "1.0.0"],
+  "level_delta": 0,
   "name":        "weight",
   "dtype":       "float32",
-  "offsets":     [[1, 0, 0]],
-  "level_delta": 0,
-  "row_shape":   []             // per-record shape; [] for a scalar
+  "row_shape":   [],            // per-record shape; [] for a scalar
+  "encoding":    "link_segments_v1",
+  "segments":    {"0.0.0": {}, "0.0.+1": {}},
+  "num_links":   12
 }
 ```
+
+### Stores of format 0.10
+
+Format 0.10 stored each segment as an array of its own, at
+`links/<delta>/<offsets>/`, under a group that held the shared fields
+(`kind` `"links_family"`). The payload bytes are the same. This package
+reads that layout and refuses to write to it; see
+[Migrating from 0.10](../layout/root_metadata.md#migrating-from-010).
 
 ### Parallel writes and counts
 
@@ -290,9 +314,10 @@ logical records by deduplicating decoded records.
 
 In an unsharded array each cell is its own object. Workers that own
 disjoint sets of source chunks can write in parallel; two workers must
-not write the same cell. Workers pass `record_presence=False`, because
+not write the same cell, even different segments of it, because a write
+reads the cell, replaces its segments and writes it back. Workers pass `record_presence=False`, because
 `nonempty_chunks` is shared by the whole array. `create_links_family`
-sets the family policy without creating an offsets array.
+creates the array with no segments.
 
 ### Reading
 
@@ -322,14 +347,14 @@ family it must lead with input endpoint 0's chunk.
 
 From [`zarr_vectors/validate/consistency.py`](../../../zarr_vectors/validate/consistency.py)
 (see [L3 consistency](../validation/l3_consistency.md)). L1 lists the
-`<delta>` segments under `links/` and checks nothing else.
+deltas under `links/` and checks nothing else.
 
-L3, for every `<delta>` family with a `sid_ndim`:
+L3, for every `links/<delta>` with a `sid_ndim`:
 
 | Check | Applies to |
 |-------|------------|
-| Every `<offsets>` segment parses against `sid_ndim` and `link_width` | all families |
-| No offset is lexicographically negative; offsets are non-decreasing across the segment | undirected, `canonical`, `delta == 0` only |
+| Every segment name parses against `sid_ndim` and `link_width` | all families |
+| No offset is lexicographically negative; offsets are non-decreasing across the name | undirected, `canonical`, `delta == 0` only |
 | `num_physical_records`, if present, equals the rows `read_links` returns | all families |
 | Every endpoint chunk exists in the level's chunk grid | `delta == 0` |
 | The source-side endpoint chunk exists in the level's chunk grid | `delta != 0` |

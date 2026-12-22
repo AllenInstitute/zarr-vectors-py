@@ -38,7 +38,7 @@ At level 0 of a store written by `write_polylines`:
 |------|---------|-------------|
 | `vertices/` | Always | Each run in path order |
 | `object_index/` | Always | One manifest per polyline |
-| `links/0/<offsets>/` | When a polyline crosses a chunk | Cross-chunk links |
+| `links/0/`, other segments | When a polyline crosses a chunk | Cross-chunk links |
 | `vertex_attributes/<name>/` | With `vertex_attributes=` | |
 | `object_attributes/<name>/` | With `object_attributes=` | |
 | `fragment_attributes/<name>/` | With `fragment_attributes=` | One row per run |

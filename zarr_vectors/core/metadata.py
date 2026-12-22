@@ -502,7 +502,7 @@ class RootMetadata:
     what is on disk; an array's own ``zarr.json`` remains the truth about
     that array, and ``sharding.get_shard_info`` reports it."""
     octree_sharding: dict[str, Any] | None = None
-    """The store's octree marker: the ``zarr_octree_sharding`` codec's
+    """The store's octree marker: the ``octree_sharding`` codec's
     configuration (``{}`` for its defaults), or ``None`` for
     ``sharding_indexed``.  Like ``shard_shape``, a writer default read by
     every path that allocates a sharded per-chunk array; each array's own

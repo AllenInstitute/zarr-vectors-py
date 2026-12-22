@@ -8,6 +8,13 @@ Versioning is described in
 
 ### Added
 
+- `building.migrate_0_11` brings a 0.10 or 0.9 store to format 0.11 in place;
+  an interrupted run is finished by running it again.
+- `whole_shards=` on `building.defer_presence` and `shard_shape=` on
+  `Grid.partition`, so that parallel workers can own whole shards.
+- `compressor=` on `shard_store`, `unshard_store` and `reshard`.
+- Octree chunks carry vertex and fragment attributes through `to_octree` and
+  `to_uniform`, and reads return them.
 - `py.typed`, so type checkers use the package's annotations.
 - A reader-support table in the codec pipeline docs, a performance page, a
   versioning page and a contributing guide.
@@ -16,6 +23,19 @@ Versioning is described in
 
 ### Changed
 
+- **Format 0.11.0.** The links of one level delta are one array,
+  `links/<delta>`, instead of one array per neighbour offset. On a graph of
+  200,000 vertices this halves the files and the space on disk, and a box read
+  makes half the requests. Presence lists of more than 256 chunks are stored
+  compressed. Stores name v0.2.0 of the Zarr Vectors convention.
+- A 0.10 store opened for writing raises and names `migrate_0_11`.
+- Decoding packed links on a GPU is not supported yet: `decode="auto"` decodes
+  them on the host and `"device"` raises.
+- Repacking and rebinning find cells by listing the store, keep each array's
+  cell codecs, and raise on data they cannot read.
+- `set_octree` raises on an Icechunk store.
+- Deferred writes to single cells of a sharded array raise outside a shard
+  transaction.
 - `validate(level=3)` checks every cell's row counts, every link endpoint,
   object counts, object attribute lengths and group members, and reports
   errors for stores it passed before. Vertices outside their chunk's box are a
@@ -29,6 +49,10 @@ Versioning is described in
 
 ### Fixed
 
+- `shard_store`, `unshard_store`, `reshard` and `rebin` can be interrupted at any
+  point without losing data; the next call finishes or discards the work.
+- `to_octree` and `to_uniform` resume after a kill at any point.
+- Reading an octree-sharded array without zarr-octree says what to install.
 - `validate(level=3)` no longer fails every Draco mesh.
 - The docs no longer say that any Zarr reader can decode a store; only
   zarr-python reads the geometry arrays.
@@ -37,7 +61,9 @@ Versioning is described in
 
 ### Migration
 
-- 0.10 stores are read as they are.
+- 0.10 stores are read as they are. Before writing to one, run
+  `zarr_vectors.building.migrate_0_11(path)` (`dry_run=True` counts first).
+  0.10 releases cannot read a migrated store.
 - Upgrade zarr to 3.1.6 or later.
 - A pipeline that validates its output may now see errors for damage that was
   passed before.

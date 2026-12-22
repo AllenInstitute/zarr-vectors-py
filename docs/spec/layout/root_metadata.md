@@ -11,9 +11,9 @@ This page lists every key in the root attributes of a Zarr Vectors store.
 
 **Convention registration**
 : An entry in `zarr_conventions` naming a convention the node follows.
-  Format 0.10.0 stores its metadata as the
+  Since format 0.10.0 the metadata is stored as the
   [Zarr Vectors convention](https://github.com/Andrew-Keenlyside/zarr-vectors)
-  (v0.1.0), and every node that carries a `zarr_vectors` attribute
+  (v0.2.0 for format 0.11), and every node that carries a `zarr_vectors` attribute
   registers it.
 
 **Capability token**
@@ -48,7 +48,7 @@ The root attributes of a three-level streamline pyramid
   ],
   "zarr_vectors": {
     "kind": "root",
-    "zv_version": "0.10.0",
+    "zv_version": "0.11.0",
     "axes": [
       {"name": "x", "type": "space"},
       {"name": "y", "type": "space"},
@@ -77,7 +77,7 @@ Always written:
 | Key | Type | Meaning |
 |-----|------|---------|
 | `kind` | string | `"root"` |
-| `zv_version` | string | Format version of the writer, `"0.10.0"` |
+| `zv_version` | string | Format version of the writer, `"0.11.0"` |
 | `axes` | list of objects | One `{name, type, unit?}` per axis; see [Dimensionality](../foundations/dimensionality.md) |
 | `format_capabilities` | list of strings | Capability tokens the store uses; `[]` when none |
 | `chunk_shape` | list of numbers | Spatial extent of one chunk per axis; see [Chunk shape](../chunking/chunk_shape.md) |
@@ -127,8 +127,8 @@ The root registers the Zarr Vectors convention with its full entry:
 
 ```json
 {
-  "schema_url": "https://raw.githubusercontent.com/Andrew-Keenlyside/zarr-vectors/refs/tags/v0.1.0/schema.json",
-  "spec_url": "https://github.com/Andrew-Keenlyside/zarr-vectors/blob/v0.1.0/README.md",
+  "schema_url": "https://raw.githubusercontent.com/Andrew-Keenlyside/zarr-vectors/refs/tags/v0.2.0/schema.json",
+  "spec_url": "https://github.com/Andrew-Keenlyside/zarr-vectors/blob/v0.2.0/README.md",
   "uuid": "66268a61-7833-4995-bbcb-233bb417dae5",
   "name": "zarr_vectors",
   "description": "Spatially chunked, multi-resolution N-dimensional vector data (point clouds, meshes, skeletons, streamlines, graphs)"
@@ -182,7 +182,9 @@ meta.reduction_factor           # 8, the default: the key is absent
 `chunk_shape`, `bounds`, `geometry_types` or `axes` is missing. It raises
 `UnsupportedFormatVersionError` (a `MetadataError`) for a 0.9.x store,
 whose root `zarr_vectors` object has no `kind`, and for a store newer
-than 0.10; see [Migrating from 0.9.x](#migrating-from-09x) below.
+than 0.11; see [Migrating from 0.9.x](#migrating-from-09x) below. A
+0.10.x store reads as it is, and opening it for writing raises; see
+[Migrating from 0.10](#migrating-from-010).
 
 To change the block after creation, use `set_bounds(root, bounds)`
 (shrinking needs `force=True`) and
@@ -217,11 +219,33 @@ unique names, `reduction_factor` of at least 2, known `cross_level_storage`,
 `manifest_layout` and `manifest_block_dtype` values, and `shard_shape`
 whenever `octree_sharding` is set.
 
+### Migrating from 0.10
+
+Format 0.11.0 stores the links of one level delta as
+[one array](../object_model/links.md#cell-encoding) instead of one per
+offset, and compresses
+[long presence lists](chunk_arrays.md#long-presence-lists). A 0.10.x store
+reads as it is. To write to it, migrate it in place first:
+
+```python
+from zarr_vectors.building import migrate_0_11
+
+migrate_0_11("tracts.zarrvectors", dry_run=True)  # counts only
+migrate_0_11("tracts.zarrvectors")
+```
+
+Only `links/` and `link_attributes/` cells and `zarr.json` files are
+rewritten. Each array is built beside the old ones and then swapped in, and
+the root is rewritten last, so an interrupted run leaves a store that a
+second run finishes. Nothing else may write the store meanwhile. A 0.10.x
+reader cannot read a migrated store. `migrate_0_11` also takes a 0.9.x
+store.
+
 ### Migrating from 0.9.x
 
-Format 0.10.0 moves metadata; every cell is byte-for-byte as in 0.9.4.
 This package refuses a 0.9.x store with `UnsupportedFormatVersionError`.
-Migrate it in place, rewriting only `zarr.json` files:
+`migrate_0_11` takes it straight to 0.11. To stop at 0.10.0, which moves
+metadata only and leaves every cell byte-for-byte as in 0.9.4:
 
 ```python
 from zarr_vectors.building import migrate_metadata_0_10

@@ -104,7 +104,7 @@ The array's `zarr_vectors` object (`kind`, `nonempty_chunks`,
 A store marked octree has `octree_sharding` in its root `zarr_vectors`
 block (the codec configuration, `{}` for defaults) and in
 `format_capabilities`. Its sharded arrays use zarr-octree's
-`zarr_octree_sharding` codec (by default `"layout": "octree"`,
+`octree_sharding` codec (by default `"layout": "octree"`,
 `"target": 100000.0`, `"unit": "bytes"`). Keys and cells are as with
 `sharding_indexed`. Inside a shard, cells are stored in Z order in runs
 of about `target` bytes, and the index has one row per stored cell plus
@@ -122,14 +122,12 @@ marked octree; `octree_sharding` without `shard_shape` raises
 | `shard_store(path, *, shard_shape=8, arrays=None, object_shard_rows=None, compressor=None)` | Repacks every per-chunk array of every level (or those in `arrays`) with `sharding_indexed`. Skips arrays already sharded with that shape. Does not write the root `shard_shape` |
 | `unshard_store(path, *, arrays=None, compressor=None)` | Rewrites every sharded array as one object per cell. With `arrays=None`, clears the root `shard_shape`. Removes the octree marker once no octree array is left |
 | `reshard(path, shard_shape, *, arrays=None, compressor=None)` | `shard_store` with the new shape, or `unshard_store` when `shard_shape` is `None` |
-| `set_octree(path, octree=True, *, arrays=None)` | Marks the store octree and rewrites its sharded arrays with `zarr_octree_sharding`. `octree=False` reverses this. The store must be sharded with one shard shape, which is written to the root `shard_shape` if absent |
+| `set_octree(path, octree=True, *, arrays=None)` | Marks the store octree and rewrites its sharded arrays with `octree_sharding`. `octree=False` reverses this. The store must be sharded with one shard shape, which is written to the root `shard_shape` if absent |
 | `is_sharded(path)`, `get_shard_info(path)` | Report how the store's arrays are packed |
 
 The per-chunk arrays are `vertices`, `vertex_fragments`, `link_fragments`,
-`links/<delta>/<offsets>`, `vertex_attributes/*`, `fragment_attributes/*`
-and `link_attributes/*/<delta>/<offsets>`. `arrays=` takes array paths:
-a group such as `links/0` is skipped silently, so name its `<offsets>`
-arrays. A tuple `shard_shape` must have the array's rank (one more axis
+`links/<delta>`, `vertex_attributes/*`, `fragment_attributes/*` and
+`link_attributes/*/<delta>`. `arrays=` takes array paths. A tuple `shard_shape` must have the array's rank (one more axis
 in an attribute-chunked store). Each array's cells are read into memory
 before it is rewritten, one array at a time.
 

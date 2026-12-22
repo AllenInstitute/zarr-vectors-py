@@ -217,7 +217,7 @@ Reading and writing one grid cell at a time, as an ingest worker does.
 Links
 -----
 
-Link paths (``links/<delta>/<offsets>``), per-cell readers and writers,
+Link segment paths (``links/<delta>/<segment>``), per-cell readers and writers,
 and the finalisation pass.
 
 .. autofunction:: zarr_vectors.building.links_path

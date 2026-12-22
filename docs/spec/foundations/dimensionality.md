@@ -50,7 +50,7 @@ The type writers have no `axes` argument. Set names and units with
 | `bin_shape`, `bin_ratio` (each level's `zarr_vectors` object) | `D` entries each |
 | Per-chunk arrays (`vertices`, `vertex_fragments`, links, attributes) | rank `D`; rank `D + 1` when [chunked by an attribute](../chunking/attribute_chunking.md) |
 | Positions in a `vertices` cell | rows of `D` values |
-| `<offsets>` path segment of a links array | `link_width - 1` offsets of `D` components each (see [Links](../object_model/links.md)) |
+| Name of a links segment | `link_width - 1` offsets of `D` components each (see [Links](../object_model/links.md)) |
 | Dense object-index `manifest_spans` / `manifest_blocks` | `D + 1` columns (see [Object manifest](../object_model/object_manifest.md)) |
 
 ### Chunk and cell addressing

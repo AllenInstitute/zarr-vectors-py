@@ -96,7 +96,7 @@ During a conversion the block is `{"converting": "to_octree"}` or
 | `vertices`, `vertex_fragments`, `object_index` | As for uniform chunks, keyed by each leaf's anchor. Manifest entries name `(anchor, fragment)` |
 | `vertex_attributes/<name>` | Keyed by anchor, one row per vertex in the leaf's vertex order |
 | `fragment_attributes/<name>` | Keyed by anchor, one row per fragment in the leaf's fragment order |
-| `links/0/<segment>` | Keyed by the source leaf's anchor; see [Links](#links) |
+| `links/0` | Keyed by the source leaf's anchor; see [Links](#links) |
 
 A leaf holds its cells' vertices and fragments end to end, in Z order.
 The cell table records where each cell's run starts.

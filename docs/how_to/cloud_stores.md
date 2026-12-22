@@ -153,7 +153,7 @@ again after adding a level or an attribute array.
 
 ## Write links from parallel workers
 
-A coordinator creates the link family, each worker writes its own cells, and
+A coordinator creates the links array, each worker writes its own chunks, and
 the coordinator then reconciles the counts and shards the store.
 
 On the coordinator, before any worker starts:

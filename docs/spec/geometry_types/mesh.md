@@ -23,9 +23,9 @@
 ## Introduction
 
 Each vertex goes to the chunk that contains it, and every face is a record
-in one link family (`links_convention: explicit`). A face whose vertices
-share a chunk goes in `links/0/0.0.0/`; a boundary face goes in the array
-named by the offsets of its vertices' chunks. The reader returns each face
+in one link array (`links_convention: explicit`). A face whose vertices
+share a chunk goes in the all-zero segment of `links/0/`; a boundary face
+goes in the segment named by the offsets of its vertices' chunks. The reader returns each face
 with its written vertex order and winding. See
 [Links](../object_model/links.md).
 
@@ -42,8 +42,8 @@ At level 0 of a store written by `write_mesh`:
 | Path | `encoding="raw"` (default) | `encoding="draco"` |
 |------|-----------------|--------------------|
 | `vertices/` | Vertex rows | One bitstream per chunk, holding vertices and intra-chunk faces; one fragment shared by every object in the chunk |
-| `links/0/0.0.0/` | Intra-chunk faces | — |
-| `links/0/<offsets>/` | Boundary faces | Boundary faces |
+| `links/0/`, segment `0.0.0_0.0.0` | Intra-chunk faces | — |
+| `links/0/`, other segments | Boundary faces | Boundary faces |
 | `link_fragments/` | With face records | With face records |
 | `object_index/` | Always | Always |
 | `vertex_attributes/<name>/`, `object_attributes/<name>/` | With the matching argument | With the matching argument |

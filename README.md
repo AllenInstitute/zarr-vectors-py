@@ -35,15 +35,15 @@ print(box.part_count, "streamlines,", len(box.positions), "vertices")
 A read by box returns whole streamlines, those that pass through the chunks the
 box touches.
 
-Stores are written in format 0.10.0, whose metadata follows the
+Stores are written in format 0.11.0, whose metadata follows the
 [Zarr Vectors convention](https://github.com/Andrew-Keenlyside/zarr-vectors).
-A store written by 0.9.x is refused until you migrate it in place; only
-its metadata is rewritten:
+A store written by 0.10 reads as it is. To write to it, or to open one
+written by 0.9, migrate it in place first:
 
 ```python
-from zarr_vectors.building import migrate_metadata_0_10
+from zarr_vectors.building import migrate_0_11
 
-migrate_metadata_0_10("my_store.zarrvectors")
+migrate_0_11("my_store.zarrvectors")
 ```
 
 ## Documentation

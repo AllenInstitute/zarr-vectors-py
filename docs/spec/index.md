@@ -6,14 +6,15 @@ chunked, how levels and objects are recorded, and how a store is
 validated. Each page has **Terms**, an **Introduction** and a
 **Technical reference** ending in **Validation**.
 
-It describes format version **0.10.0**
+It describes format version **0.11.0**
 (`zarr_vectors.constants.FORMAT_VERSION`, whose docstring records the
 version history). Its metadata is the
 [Zarr Vectors convention](https://github.com/Andrew-Keenlyside/zarr-vectors)
-v0.1.0. 0.9.x stores are refused until migrated in place with
-`zarr_vectors.building.migrate_metadata_0_10` (see
-[Migrating from 0.9.x](layout/root_metadata.md#migrating-from-09x));
-older stores cannot be read. Where a page
+v0.2.0. 0.10.x stores can be read, and written after migrating them in
+place with `zarr_vectors.building.migrate_0_11` (see
+[Migrating from 0.10](layout/root_metadata.md#migrating-from-010)). 0.9.x
+stores are refused until migrated the same way; older stores cannot be
+read. Where a page
 and the code disagree, the code is authoritative. Start with
 [Directory structure](layout/directory_structure.md).
 

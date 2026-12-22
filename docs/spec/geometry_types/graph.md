@@ -17,8 +17,8 @@ The `graph` type stores any vertex–edge graph, such as a vascular network
 with loops. For trees, [`skeleton`](skeleton.md) stores fewer records.
 
 Every edge is a link record (`links_convention: explicit`). An edge whose
-ends share a chunk goes in `links/0/0.0.0/`; any other edge goes in the
-array named by the offset between its chunks. A stored permutation lets a
+ends share a chunk goes in segment `0.0.0` of `links/0/`; any other edge
+goes in the segment named by the offset between its chunks. A stored permutation lets a
 reader return each edge's endpoints in written order.
 
 Objects come from `object_ids=`, one ID per node; without it, every node
@@ -34,12 +34,12 @@ At level 0 of a store written by `write_graph(kind="graph")`:
 | Path | Present | Description |
 |------|---------|-------------|
 | `vertices/` | Always | One fragment per object per chunk |
-| `links/0/0.0.0/` | Always, possibly empty | Intra-chunk edges, chunk-local indices |
-| `links/0/<offsets>/` | When an edge crosses chunks | Cross-chunk edges |
+| `links/0/`, segment `0.0.0` | Always, possibly empty | Intra-chunk edges, chunk-local indices |
+| `links/0/`, other segments | When an edge crosses chunks | Cross-chunk edges |
 | `link_fragments/` | Always | Fragment index over the intra-chunk link rows |
 | `object_index/` | Always | One manifest per object |
 | `vertex_attributes/<name>/` | With `vertex_attributes=` | |
-| `link_attributes/<name>/0/<offsets>/` | With `link_attributes=` | One row per edge, mirroring `links/0/` |
+| `link_attributes/<name>/0/` | With `link_attributes=` | One row per edge, mirroring `links/0/` |
 | `object_attributes/<name>/`, `fragment_attributes/<name>/` | With the matching argument | |
 
 The root attributes:

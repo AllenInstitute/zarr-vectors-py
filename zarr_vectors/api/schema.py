@@ -227,7 +227,7 @@ class Layout:
     ``octree=False``
         ``True`` (or the codec's configuration, e.g. ``{"target":
         100_000}``) marks the store octree: its shards are written with
-        zarr-octree's ``zarr_octree_sharding`` codec instead of
+        zarr-octree's ``octree_sharding`` codec instead of
         ``sharding_indexed``.  It shards the store (``shard_cells="auto"``
         then packs whatever the store kind), and needs the zarr-octree
         package.  :func:`zarr_vectors.sharding.set_octree` converts an
