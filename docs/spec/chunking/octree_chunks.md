@@ -40,6 +40,10 @@ apply to 3-D point clouds and graphs, with their vertex and fragment
 attributes. The module `zarr_vectors.octree_chunks` has stability tier
 `undecided`.
 
+Octree *chunks* (this page) size the chunks themselves. Octree *shards*
+(the [`octree_sharding` codec](#with-octree-shards)) group uniform or
+octree chunks into files. Either can be used without the other.
+
 ---
 
 ## Technical reference
@@ -128,6 +132,35 @@ The segment name is `o` as for uniform links, with `^Δ` appended when
 `(source row, other row)`, each local to its leaf. A balanced level has
 at most 26 + 26 segments besides `0.0.0`. Links must join adjacent
 cells, and the level must not link to other levels.
+
+### With octree shards
+
+A level with octree chunks may be unsharded, sharded with
+`sharding_indexed`, or sharded with zarr-octree's codec. `to_octree` and
+`to_uniform` keep the level's packing and the store's octree-shard
+setting, so [`set_octree`](sharding.md#converting-a-store) may be called
+before or after them. An octree-sharded array's `zarr.json` holds, as
+written by zarr-octree 0.4:
+
+```json
+{
+  "name": "octree_sharding",
+  "configuration": {
+    "chunk_shape": [1, 1, 1],
+    "codecs": [{"name": "vlen-bytes", "configuration": {}},
+               {"name": "zarr_vectors_octree_chunks"}],
+    "layout": {"name": "octree",
+               "configuration": {"target": 100000.0, "unit": "bytes"}}
+  }
+}
+```
+
+zarr-octree 0.3 and earlier wrote the name `zarr_octree_sharding`, which
+is still read. The store's root `octree_sharding` block holds only the
+settings given to `set_octree` or `create_store` (`{}` for the defaults).
+Only Python with the zarr-octree package reads these arrays; other Zarr
+readers cannot open them. Without the package, `zarr_vectors` raises
+`ValueError` with the command that installs it.
 
 ### API
 

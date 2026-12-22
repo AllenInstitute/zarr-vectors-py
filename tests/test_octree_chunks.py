@@ -34,6 +34,8 @@ Pinned here:
 from __future__ import annotations
 
 import shutil
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -1619,3 +1621,38 @@ def test_the_remains_of_a_staging_group_are_not_built_on(tmp_path):
     assert not (path / "0" / "octree_chunks_staging").exists()
     to_uniform(path)
     assert _state(path) == before
+
+
+_WITHOUT_ZARR_OCTREE = """
+import importlib.metadata as md, sys
+sys.modules["zarr_octree"] = None
+found = md.entry_points
+md.entry_points = lambda **kw: md.EntryPoints(
+    e for e in found(**kw) if "zarr_octree" not in e.value)
+import zarr
+import zarr_vectors as zv
+from zarr_vectors.sharding import get_shard_info
+from zarr_vectors.types.points import read_points
+
+path = sys.argv[1]
+for read in (lambda: read_points(path),
+             lambda: zv.open(path)[0].read(),
+             lambda: zarr.open_group(path, mode="r")["0/vertices"],
+             lambda: get_shard_info(path)):
+    try:
+        read()
+    except ValueError as e:
+        assert "pip install git+" in str(e), e
+    else:
+        raise AssertionError("read an octree shard without zarr-octree")
+"""
+
+
+def test_without_zarr_octree_every_read_says_what_to_install(tmp_path):
+    pytest.importorskip("zarr_octree")
+    path = tmp_path / "p.zv"
+    write_points(path, _uneven(n=300), chunk_shape=(CELL,) * 3, shard_shape=4)
+    set_octree(path, True)
+    done = subprocess.run([sys.executable, "-c", _WITHOUT_ZARR_OCTREE, str(path)],
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]

@@ -114,14 +114,16 @@ def _octree_codec_class() -> Any:
     """zarr-octree's codec class; ValueError naming where to get it if it is missing."""
     from zarr.registry import get_codec_class
 
+    from zarr_vectors.encoding.octree_marker import OCTREE_INSTALL, MissingOctreeCodec
+
     try:
         # Registered under this name by every zarr-octree release (0.4 writes "octree_sharding").
-        return get_codec_class("zarr_octree_sharding")
+        codec_class = get_codec_class("zarr_octree_sharding")
     except (KeyError, ImportError) as exc:  # not registered, or its package is gone
-        raise ValueError(
-            "this store is marked octree (zarr-octree's octree codec): pip install "
-            "git+https://github.com/Andrew-Keenlyside/zarr-octree"
-        ) from exc
+        raise ValueError(OCTREE_INSTALL) from exc
+    if codec_class is MissingOctreeCodec:
+        raise ValueError(OCTREE_INSTALL)
+    return codec_class
 
 
 def check_octree_sharding(octree: Any, ndim: int) -> dict[str, Any]:
