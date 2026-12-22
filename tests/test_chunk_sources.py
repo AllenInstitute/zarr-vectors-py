@@ -121,7 +121,8 @@ def test_an_object_reads_as_its_sources_fragments_through_the_transform(stores):
 
 
 def test_a_rebuilt_source_is_refused_not_misread(stores):
-    write_polylines(str(stores["src"]), _lines(3), chunk_shape=CHUNK, bounds=BOUNDS)
+    write_polylines(str(stores["src"]), _lines(3), chunk_shape=CHUNK, bounds=BOUNDS,
+                    overwrite=True)
     lg = _composite(stores)
     with pytest.raises(ArrayError, match="has changed since this level was written"):
         read_object_vertices(lg, 1)
@@ -165,7 +166,8 @@ def test_verify_checks_every_source_at_once(stores):
     assert verify_chunk_sources(lg) == chunk_sources(lg)
     src_lg = get_resolution_level(open_store(str(stores["src"])), 0)
     assert verify_chunk_sources(src_lg) is None
-    write_polylines(str(stores["src"]), _lines(3), chunk_shape=CHUNK, bounds=BOUNDS)
+    write_polylines(str(stores["src"]), _lines(3), chunk_shape=CHUNK, bounds=BOUNDS,
+                    overwrite=True)
     with pytest.raises(ArrayError, match="has changed since"):
         verify_chunk_sources(_composite(stores))
 

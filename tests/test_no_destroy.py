@@ -91,3 +91,40 @@ def test_overwrite_stays_inside_its_prefix(tmp_path):
     write_points(tmp_path / "s.zv", PTS, chunk_shape=(100.0,) * 3)
     create_store(tmp_path / "s.zv", overwrite=True)
     assert keep.read_text() == "x"
+
+
+def _write_again(kind, path):
+    from zarr_vectors.types.graphs import write_graph
+    from zarr_vectors.types.lines import write_lines
+    from zarr_vectors.types.meshes import write_mesh
+    from zarr_vectors.types.polylines import write_polylines
+
+    cs = (100.0,) * 3
+    edges = np.array([[0, 1]])
+    return {
+        "points": lambda: write_points(path, PTS, chunk_shape=cs),
+        "lines": lambda: write_lines(path, PTS.reshape(-1, 2, 3), chunk_shape=cs),
+        "polylines": lambda: write_polylines(path, [PTS], chunk_shape=cs),
+        "graph": lambda: write_graph(path, PTS, edges, chunk_shape=cs),
+        "skeleton": lambda: write_graph(path, PTS, edges, chunk_shape=cs, kind="skeleton"),
+        "mesh": lambda: write_mesh(path, PTS, np.array([[0, 1, 2]]), chunk_shape=cs),
+    }[kind]
+
+
+@pytest.mark.parametrize(
+    "kind", ["points", "lines", "polylines", "graph", "skeleton", "mesh"])
+def test_second_write_is_refused(tmp_path, kind):
+    path = tmp_path / "s.zv"
+    write_points(path, PTS, chunk_shape=(100.0,) * 3)
+    with pytest.raises(StoreError, match="already holds 20 vertices"):
+        _write_again(kind, path)()
+    assert read_points(path)["vertex_count"] == 20
+
+
+def test_cells_without_a_count_also_refuse(tmp_path):
+    from zarr_vectors.building import get_resolution_level, write_chunk_vertices
+
+    root = create_store(tmp_path / "s.zv")
+    write_chunk_vertices(get_resolution_level(root, 0), (0, 0, 0), [PTS])
+    with pytest.raises(StoreError, match="already holds vertex data"):
+        write_points(tmp_path / "s.zv", PTS[:2], chunk_shape=(128.0,) * 3)

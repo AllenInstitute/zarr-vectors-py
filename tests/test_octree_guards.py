@@ -330,19 +330,22 @@ def test_writers_refuse_an_octree_level_and_change_nothing(tmp_path):
     assert "to_uniform(store, level=0)" in msg
 
 
-def test_the_same_writes_succeed_on_a_uniform_level(tmp_path):
+def test_a_uniform_level_is_refused_only_for_being_populated(tmp_path):
     g, p = _graph(tmp_path / "g.zv", octree=False), _points(tmp_path / "p.zv", octree=False)
     pos2 = np.random.default_rng(9).uniform(10, 390, (50, 3)).astype(np.float32)
-    # The refusal is the octree level's: on a uniform level the writers run.
-    write_points(p, pos2, chunk_shape=(CELL,) * 3)
-    write_graph(g, pos2, np.array([[0, 1]]), chunk_shape=(CELL,) * 3)
+    # A uniform level gets past the octree guard to the append refusal.
+    _refused(p, lambda: write_points(p, pos2, chunk_shape=(CELL,) * 3),
+             match="already holds", exc=StoreError)
+    _refused(g, lambda: write_graph(g, pos2, np.array([[0, 1]]), chunk_shape=(CELL,) * 3),
+             match="already holds", exc=StoreError)
 
 
-def test_converting_back_lets_the_write_through(tmp_path):
+def test_converting_back_lifts_the_octree_refusal(tmp_path):
     p = _points(tmp_path / "p.zv")
     pos2 = np.random.default_rng(9).uniform(10, 390, (50, 3)).astype(np.float32)
     to_uniform(p)
-    write_points(p, pos2, chunk_shape=(CELL,) * 3)
+    _refused(p, lambda: write_points(p, pos2, chunk_shape=(CELL,) * 3),
+             match="already holds", exc=StoreError)
 
 
 def test_edits_refuse_an_octree_level_and_change_nothing(tmp_path):

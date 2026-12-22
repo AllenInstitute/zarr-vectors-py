@@ -1185,7 +1185,8 @@ def _create_or_open_store(
     write directly against a fresh path.
 
     ``level`` is the level the caller is about to write (every type
-    writer writes level 0).  When it has octree chunks
+    writer writes level 0).  A level that already holds geometry is
+    refused (:func:`refuse_populated`).  When it has octree chunks
     (:mod:`zarr_vectors.octree_chunks`) the store is refused here, before
     the writer stamps anything on the root or the level.  See
     :func:`_create_or_open` for the rest.
@@ -1198,7 +1199,32 @@ def _create_or_open_store(
     from zarr_vectors.octree_chunks.guard import refuse_octree_levels
 
     refuse_octree_levels(root, [level], f"writing level {level}")
+    name = f"{RESOLUTION_PREFIX}{level}"
+    if name in root:
+        refuse_populated(root[name], str(root.url), level)
     return root
+
+
+def refuse_populated(level_group: Group, url: str, level: int) -> None:
+    """Raise if ``level_group`` holds geometry: a write cannot append.
+
+    Writing again would replace some cells and leave the others, so the
+    level would read as a mix of both.
+    """
+    block = level_group.attrs.get("zarr_vectors")
+    count = int((block or {}).get("vertex_count") or 0)
+    if count <= 0 and not (
+        level_group.array_exists(VERTICES) and level_group.list_chunks(VERTICES)
+    ):
+        return
+    held = f"{count} vertices" if count > 0 else "vertex data"
+    raise StoreError(
+        f"{url} already holds {held} at level {level}. A store's geometry is "
+        f"written once; it cannot append, and writing again would partly "
+        f"overwrite what is there. Concatenate the batches and write them in "
+        f"one call, write each batch to its own store, or pass overwrite=True "
+        f"to replace the store."
+    )
 
 
 def _create_or_open(

@@ -460,20 +460,14 @@ class Dataset:
 
     def _refuse_overwrite(self) -> None:
         """Raise if level 0 already holds geometry: ``add_*`` cannot append."""
+        from zarr_vectors.core.store import get_resolution_level, refuse_populated
+
         if 0 not in self.levels:
             return
-        try:
-            count = int(self.level(0).vertex_count)
-        except (MetadataError, StoreError, KeyError):
-            return
-        if count > 0:
-            raise StoreError(
-                f"{self.url} already holds {count} vertices at level 0. "
-                f"Dataset.add_* writes a store's geometry once; it cannot "
-                f"append, and calling it again would partly overwrite what "
-                f"is there. Concatenate the batches and write them in one "
-                f"call, or write each batch to its own store."
-            )
+        refuse_populated(
+            get_resolution_level(self._group, 0, allow_incomplete=True),
+            self.url, 0,
+        )
 
     def _position_dtype(self) -> str:
         """The vertex dtype level 0 declares; ``float32`` when it has none."""
