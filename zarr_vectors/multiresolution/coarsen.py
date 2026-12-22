@@ -990,6 +990,12 @@ def _per_object_coarsen(
             / np.maximum(bin_counts, 1)
         )
     del column, bin_counts, occurrences
+    if source.keys:
+        _keep_inside(
+            meta_positions,
+            np.asarray([cc[len(leading):] for cc in source.keys], dtype=np.int64),
+            np.asarray(source_chunk_shape, dtype=np.float64),
+        )
 
     # Only the row layout of the source is needed from here.
     source.pos = source.pos[:0].copy()
@@ -1288,6 +1294,26 @@ def _write_empty_preserve_level(
             total_objects=inherited_num_objects,
         )
     _stamp_root_capability(root, CAP_PRESERVED_OBJECT_IDS)
+
+
+def _keep_inside(
+    positions: npt.NDArray[np.float32],
+    chunks: npt.NDArray[np.int64],
+    chunk_shape: npt.NDArray[np.float64],
+) -> None:
+    """Undo, in place, a float32 rounding that left the extent of ``chunks``.
+
+    A float64 position on the lower bound can round to just below it, in a
+    chunk the grid does not have.
+    """
+    low, high = chunks.min(axis=0) * chunk_shape, (chunks.max(axis=0) + 1) * chunk_shape
+    for axis in range(positions.shape[1]):
+        column = positions[:, axis]
+        exact = column.astype(np.float64)
+        out = exact >= high[axis]
+        column[out] = np.nextafter(column[out], np.float32(-np.inf))
+        out = exact < low[axis]
+        column[out] = np.nextafter(column[out], np.float32(np.inf))
 
 
 def _split_by_bin(

@@ -221,3 +221,17 @@ def test_icechunk_byte_ranges_follow_the_usual_rule():
     session.commit("x")
     reader = tolerant_store(repo.readonly_session("main").store)
     assert type(pickle.loads(pickle.dumps(reader))) is type(store)
+
+
+def test_a_pyramid_over_positions_on_a_bound_that_float32_rounds_out(tmp_path):
+    low = -0.1
+    assert float(np.float32(low)) < low
+    path = tmp_path / "s.zv"
+    ds = zv.create(path, schema=zv.Schema(
+        ndim=3, bounds=([low] * 3, [-low] * 3), kind="point_cloud",
+        position_dtype="float64", layout=zv.Layout(cells=[2, 2, 2])))
+    ds.add_points(np.array([[low] * 3, [0.05] * 3]))
+    zv.open(path, mode="r+").build_pyramid(factors=[(2.0, 1.0)])
+    coarse = zv.open(path).level(1).read()
+    np.testing.assert_allclose(np.sort(coarse.positions[:, 0]), [low, 0.05], atol=1e-6)
+    assert validate(path, level=5).ok
