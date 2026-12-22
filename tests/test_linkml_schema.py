@@ -43,8 +43,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = ROOT / "schema" / "zarr_vectors.schema.json"
 #: SHA-256 of the convention's published schema.json as canonical JSON
 #: (sorted keys, no whitespace): the convention repository reformats it
-#: with Prettier, so equality is as JSON, not bytes.
-PUBLISHED_SHA256 = "9b55eebc443313688f60ea93cdb40b2c05c934cf7d885b8915e204f537442102"
+#: with Prettier, so equality is as JSON, not bytes.  This is the schema for
+#: convention v0.2.0, which must be tagged before format 0.11.0 is released.
+PUBLISHED_SHA256 = "467759909f39fecd16ad4e228cdf11075c5c9108782b1e21599bbeb425364247"
 
 
 def canonical_sha256(doc: dict) -> str:
@@ -174,27 +175,22 @@ def test_level_metadata_with_numeric_bin_labels_validates(schema, values):
          {"kind": "vertices", "dtype": "float32", "encoding": "raw"}),
         # Intra-chunk (all-zero offsets): rows are L ints, no perm_idx.
         ("LinksMetadata",
-         {"kind": "links", "dtype": "int64", "offsets": [[0, 0, 0]],
-          "has_perm": False, "link_width": 2, "level_delta": 0}),
-        # Cross-level: source is always input endpoint 0, so no perm_idx.
+         {"kind": "links", "dtype": "int64", "level_delta": 0, "link_width": 2,
+          "sid_ndim": 3, "directed": False, "store": "canonical",
+          "encoding": "link_segments_v1", "segments": {"0.0.+1": {}, "0.0.0": {}},
+          "num_links": 12, "num_physical_records": 12,
+          "nonempty_chunks": ["0.0.0", "1.0.0"]}),
+        # L=3 triangles, one segment stored in another element type.
         ("LinksMetadata",
-         {"kind": "links", "dtype": "int64", "offsets": [[0, 0, 0]],
-          "has_perm": False, "link_width": 2, "level_delta": 1}),
-        # Non-intra at delta 0, undirected => a non-identity placement is
-        # possible, so rows widen to 1 + L with a leading perm_idx.
+         {"kind": "links", "dtype": "int64", "level_delta": 0, "link_width": 3,
+          "sid_ndim": 3, "directed": False, "store": "canonical",
+          "encoding": "link_segments_v1",
+          "segments": {"0.0.+1_0.+1.0": {"dtype": "int32"}, "0.0.0_0.0.0": {}}}),
+        # link_width == 1 (parent refs): no other endpoint, so one segment.
         ("LinksMetadata",
-         {"kind": "links", "dtype": "int64", "offsets": [[0, 0, 1]],
-          "has_perm": True, "link_width": 2, "level_delta": 0}),
-        # L=3 triangle face spanning two neighbours.
-        ("LinksMetadata",
-         {"kind": "links", "dtype": "int64",
-          "offsets": [[0, 0, 1], [0, 1, 0]], "has_perm": True,
-          "link_width": 3, "level_delta": 0}),
-        # link_width == 1 (parent refs): no other endpoint, so the offsets
-        # list is empty and the array sits at the ``self`` segment.
-        ("LinksMetadata",
-         {"kind": "links", "dtype": "int64", "offsets": [],
-          "has_perm": False, "link_width": 1, "level_delta": 1}),
+         {"kind": "links", "dtype": "int64", "level_delta": -1, "link_width": 1,
+          "sid_ndim": 3, "directed": True, "store": "canonical",
+          "encoding": "link_segments_v1", "segments": {"self": {}}}),
         ("VertexAttributeMetadata",
          {"kind": "vertex_attribute", "name": "intensity", "dtype": "float32",
           "row_shape": []}),
@@ -210,37 +206,29 @@ def test_level_metadata_with_numeric_bin_labels_validates(schema, values):
         ("GroupAttributeMetadata",
          {"kind": "group_attribute", "name": "label",
           "dtype": "int32", "shape": [5]}),
-        # --- links family group: policy, pre-finalize (no counts yet) ---
-        ("LinksFamilyMetadata",
-         {"kind": "links_family", "level_delta": 0, "link_width": 2,
-          "directed": False, "store": "canonical", "sid_ndim": 3}),
-        # Post-finalize: duplicate store, physical rows exceed logical.
-        ("LinksFamilyMetadata",
-         {"kind": "links_family", "level_delta": 0, "link_width": 2,
-          "directed": False, "store": "duplicate", "sid_ndim": 3,
-          "num_links": 12, "num_physical_records": 20}),
-        ("LinksFamilyMetadata",
-         {"kind": "links_family", "level_delta": -1, "link_width": 1,
-          "directed": True, "store": "canonical", "sid_ndim": 3,
-          "num_links": 5, "num_physical_records": 5}),
-        # create_links_family stamps no sid_ndim when it isn't known, and
-        # finalize_links preserves that absence rather than inventing one.
-        ("LinksFamilyMetadata",
-         {"kind": "links_family", "level_delta": 0, "link_width": 2,
-          "directed": False, "store": "canonical"}),
+        # create_links_family: policy only, no segment, dtype or counts yet.
+        ("LinksMetadata",
+         {"kind": "links", "level_delta": 0, "link_width": 2,
+          "directed": False, "store": "canonical",
+          "encoding": "link_segments_v1", "segments": {}}),
+        # Duplicate store: physical rows exceed logical.  A long presence list.
+        ("LinksMetadata",
+         {"kind": "links", "level_delta": 0, "link_width": 2,
+          "directed": False, "store": "duplicate", "sid_ndim": 3, "dtype": "int64",
+          "encoding": "link_segments_v1", "segments": {"0.0.+1": {}},
+          "num_links": 12, "num_physical_records": 20,
+          "nonempty_chunks": {"encoding": "ravel_delta_zlib", "count": 300,
+                              "origin": [0, 0, 0], "shape": [10, 10, 3],
+                              "dtype": "uint8", "data": "eJw="}}),
         # --- link attributes -------------------------------------------
         ("LinkAttributeMetadata",
          {"kind": "link_attribute", "name": "weight", "dtype": "float32",
-          "row_shape": [], "offsets": [[0, 0, 1]], "level_delta": 0}),
+          "row_shape": [], "level_delta": 0, "encoding": "link_segments_v1",
+          "segments": {"0.0.+1": {}, "0.0.0": {}}, "num_links": 7}),
         ("LinkAttributeMetadata",
          {"kind": "link_attribute", "name": "rgb", "dtype": "uint8",
-          "row_shape": [3], "offsets": [[0, 0, 0]], "level_delta": 1}),
-        ("LinkAttributeFamilyMetadata",
-         {"kind": "link_attribute_family", "name": "weight",
-          "level_delta": 1}),
-        ("LinkAttributeFamilyMetadata",
-         {"kind": "link_attribute_family", "name": "weight",
-          "level_delta": 1, "num_links": 7}),
+          "row_shape": [3], "level_delta": 1, "encoding": "link_segments_v1",
+          "segments": {"0.0.0": {"dtype": "uint16"}}}),
     ],
 )
 def test_per_array_metadata_validates(schema, defs_name, instance):
@@ -333,24 +321,20 @@ def test_per_array_wrong_kind_rejected(schema):
         _validate(schema, "LinksMetadata", instance)
 
 
-def test_links_family_kind_not_interchangeable_with_links(schema):
-    """The family group and its offsets arrays are distinct shapes.
-
-    Both live under ``links/<delta>/`` and share slot names, so a reader
-    that confused the two would silently decode policy as records.
-    """
-    family = {"kind": "links_family", "level_delta": 0, "link_width": 2,
+@pytest.mark.parametrize("kind", ["links_family", "link_attribute_family"])
+def test_the_0_10_family_kinds_are_gone(schema, kind):
+    """0.10 kept a group per delta with a kind of its own; 0.11 has none."""
+    family = {"kind": kind, "name": "w", "level_delta": 0, "link_width": 2,
               "directed": False, "store": "canonical", "sid_ndim": 3}
     with pytest.raises(jsonschema.ValidationError):
-        _validate(schema, "LinksMetadata", family)
+        _validate(schema, "ZarrVectorsBlock", family)
 
 
-def test_links_missing_has_perm_rejected(schema):
-    """``has_perm`` is the record-width discriminator: rows are L ints, or
-    1 + L when true.  A writer that drops it leaves readers guessing a
-    width, which mis-parses silently rather than raising."""
-    instance = {"kind": "links", "dtype": "int64",
-                "offsets": [[0, 0, 1]], "link_width": 2, "level_delta": 0}
+def test_links_without_an_encoding_rejected(schema):
+    """The encoding says the cells are packed; a 0.10 array of one offset has
+    none, and reading it as packed would misparse it."""
+    instance = {"kind": "links", "dtype": "int64", "link_width": 2, "level_delta": 0,
+                "directed": False, "store": "canonical", "segments": {}}
     with pytest.raises(jsonschema.ValidationError):
         _validate(schema, "LinksMetadata", instance)
 

@@ -1,10 +1,10 @@
-id: https://raw.githubusercontent.com/Andrew-Keenlyside/zarr-vectors/refs/tags/v0.1.0/schema.json
+id: https://raw.githubusercontent.com/Andrew-Keenlyside/zarr-vectors/refs/tags/v0.2.0/schema.json
 name: zarr_vectors
-title: Zarr Vectors Convention v0.1.0
-version: 0.1.0
+title: Zarr Vectors Convention v0.2.0
+version: 0.2.0
 description: >-
-  Validates one node's zarr.json under the Zarr Vectors convention v0.1.0
-  (metadata for Zarr Vectors format 0.10.0). Every property lives under
+  Validates one node's zarr.json under the Zarr Vectors convention v0.2.0
+  (metadata for Zarr Vectors format 0.11.0). Every property lives under
   the single attribute key `zarr_vectors`, discriminated by `kind`. Rules
   that span several nodes (axis counts, bin divisibility, the parent_level
   chain, link offsets) are listed in the convention README and are not
@@ -43,7 +43,7 @@ imports:
 # ---------------------------------------------------------------------------
 # Kind sets, reused by the node-level rules (YAML anchors).
 # ---------------------------------------------------------------------------
-# group kinds:     root level links_family link_attribute_family object_index parametric
+# group kinds:     root level object_index parametric
 # array kinds:     vertices vertex_fragments link_fragments links vertex_attribute
 #                  fragment_attribute link_attribute object_attribute groups
 #                  group_attribute parametric_objects parametric_names
@@ -65,12 +65,10 @@ enums:
       vertices: {description: "`<N>/vertices`: per-chunk vertex positions."}
       vertex_fragments: {description: "`<N>/vertex_fragments`: per-chunk fragment index over the vertices."}
       link_fragments: {description: "`<N>/link_fragments`: per-chunk fragment index over the intra-chunk links."}
-      links_family: {description: "`<N>/links/<delta>/`: family-wide link policy."}
-      links: {description: "`<N>/links/<delta>/<offsets>`: per-chunk link records."}
+      links: {description: "`<N>/links/<delta>`: per-chunk link records, every neighbour offset in one array."}
       vertex_attribute: {description: "`<N>/vertex_attributes/<name>`: per-chunk vertex attribute rows."}
       fragment_attribute: {description: "`<N>/fragment_attributes/<name>`: per-chunk fragment attribute rows."}
-      link_attribute_family: {description: "`<N>/link_attributes/<name>/<delta>/`."}
-      link_attribute: {description: "`<N>/link_attributes/<name>/<delta>/<offsets>`: rows aligned with a links array."}
+      link_attribute: {description: "`<N>/link_attributes/<name>/<delta>`: rows aligned with the links array of that delta."}
       object_index: {description: "`<N>/object_index/`: object id to fragment manifests."}
       object_attribute: {description: "`<N>/object_attributes/<name>`: one row per object."}
       groups: {description: "`<N>/groups`: object groupings."}
@@ -203,7 +201,7 @@ classes:
                       slot_conditions:
                         kind:
                           equals_string_in: &group_kinds
-                            [root, level, links_family, link_attribute_family, object_index, parametric]
+                            [root, level, object_index, parametric]
         postconditions:
           slot_conditions:
             node_type: {equals_string: group}
@@ -394,7 +392,7 @@ classes:
 
   ZarrVectorsConventionMetadata:
     description: >-
-      The Convention Metadata Object for the Zarr Vectors convention v0.1.0.  On non-root
+      The Convention Metadata Object for the Zarr Vectors convention v0.2.0.  On non-root
       nodes the uuid alone is enough.
     extra_slots: {allowed: false}
     any_of:
@@ -402,8 +400,8 @@ classes:
       - slot_conditions: {spec_url: {required: true}}
       - slot_conditions: {uuid: {required: true}}
     attributes:
-      schema_url: {equals_string: "https://raw.githubusercontent.com/Andrew-Keenlyside/zarr-vectors/refs/tags/v0.1.0/schema.json"}
-      spec_url: {equals_string: "https://github.com/Andrew-Keenlyside/zarr-vectors/blob/v0.1.0/README.md"}
+      schema_url: {equals_string: "https://raw.githubusercontent.com/Andrew-Keenlyside/zarr-vectors/refs/tags/v0.2.0/schema.json"}
+      spec_url: {equals_string: "https://github.com/Andrew-Keenlyside/zarr-vectors/blob/v0.2.0/README.md"}
       uuid: {equals_string: 66268a61-7833-4995-bbcb-233bb417dae5}
       name: {equals_string: zarr_vectors}
       description: {equals_string: "Spatially chunked, multi-resolution N-dimensional vector data (point clouds, meshes, skeletons, streamlines, graphs)"}
@@ -467,8 +465,8 @@ classes:
           slot_conditions:
             kind:
               equals_string_in: &non_per_chunk_kinds
-                [root, level, links_family, link_attribute_family, object_index, object_attribute,
-                 groups, group_attribute, parametric, parametric_objects, parametric_names]
+                [root, level, object_index, object_attribute, groups,
+                 group_attribute, parametric, parametric_objects, parametric_names]
         postconditions:
           slot_conditions:
             nonempty_chunks: {value_presence: ABSENT}
@@ -480,6 +478,19 @@ classes:
         postconditions:
           slot_conditions:
             chunk_grid_origin: {value_presence: ABSENT}
+
+  CompressedChunkKeys:
+    description: >-
+      Chunk keys as row-major indices into the box of `shape` chunks at
+      `origin`: sorted, delta-coded from 0, stored as little-endian `dtype`,
+      compressed with zlib and base64-encoded.
+    attributes:
+      encoding: {required: true, equals_string: ravel_delta_zlib}
+      count: {required: true, range: integer, minimum_value: 1, description: Number of keys.}
+      origin: {required: true, range: integer, multivalued: true, minimum_cardinality: 1}
+      shape: {required: true, range: integer, multivalued: true, minimum_cardinality: 1, minimum_value: 1}
+      dtype: {required: true, pattern: "^uint(8|16|32|64)$"}
+      data: {required: true}
 
   PerChunkArray:
     mixin: true
@@ -660,33 +671,24 @@ classes:
       kind: {equals_string_in: [vertex_fragments, link_fragments]}
       encoding: {required: true, equals_string: fragment_index_v1}
 
-  LinksFamilyMetadata:
+  LinksMetadata:
     is_a: ZarrVectorsBlock
+    mixins: [PerChunkArray]
     description: >-
-      A `links/<delta>/` group: the policy every offsets array beneath it
-      decodes against.
+      The `links/<delta>` array.  A cell holds the records whose source chunk
+      it is, packed by segment: where the other endpoints lie relative to that
+      chunk.  `dtype` is absent only while no segment is declared.
     extra_slots: {allowed: true}
-    slots: [level_delta, link_width, sid_ndim, directed, store, num_links, num_physical_records]
+    slots: [level_delta, link_width, sid_ndim, directed, store, dtype, encoding, segments,
+            num_links, num_physical_records]
     slot_usage:
-      kind: {equals_string: links_family}
+      kind: {equals_string: links}
       level_delta: {required: true}
       link_width: {required: true}
       directed: {required: true}
       store: {required: true}
-
-  LinksMetadata:
-    is_a: ZarrVectorsBlock
-    mixins: [PerChunkArray]
-    description: One `links/<delta>/<offsets>` array; a cell holds the records whose source chunk it is.
-    extra_slots: {allowed: true}
-    slots: [dtype, offsets, has_perm, link_width, level_delta]
-    slot_usage:
-      kind: {equals_string: links}
-      dtype: {required: true}
-      offsets: {required: true}
-      has_perm: {required: true}
-      link_width: {required: true}
-      level_delta: {required: true}
+      encoding: {required: true, equals_string: link_segments_v1}
+      segments: {required: true}
 
   RowAttributeMetadata:
     is_a: ZarrVectorsBlock
@@ -716,24 +718,16 @@ classes:
   LinkAttributeMetadata:
     is_a: RowAttributeMetadata
     description: >-
-      Mirrors the `links/<delta>/<offsets>` array of the same delta and
-      offsets cell for cell.  `row_shape` is absent on an array created
-      empty.
+      Mirrors the `links/<delta>` array of the same delta: the same cells,
+      the same segments in each, one row per record.  `row_shape` is absent on
+      an array created empty.
     extra_slots: {allowed: true}
-    slots: [offsets, level_delta]
+    slots: [level_delta, encoding, segments, num_links]
     slot_usage:
       kind: {equals_string: link_attribute}
-      offsets: {required: true}
       level_delta: {required: true}
-
-  LinkAttributeFamilyMetadata:
-    is_a: ZarrVectorsBlock
-    extra_slots: {allowed: true}
-    slots: [name, level_delta, num_links]
-    slot_usage:
-      kind: {equals_string: link_attribute_family}
-      name: {required: true}
-      level_delta: {required: true}
+      encoding: {required: true, equals_string: link_segments_v1}
+      segments: {required: true}
 
   ObjectIndexMetadata:
     is_a: ZarrVectorsBlock
@@ -851,10 +845,15 @@ slots:
   # -- per-chunk ------------------------------------------------------------
   nonempty_chunks:
     description: >-
-      Keys of the chunks that hold data.  A cache: a reader that finds it
-      absent lists the store instead.
-    multivalued: true
-    pattern: "^-?[0-9]+(\\.-?[0-9]+)*$"
+      Keys of the chunks that hold data: a list, or for long lists the same
+      keys compressed.  A cache: a reader that finds it absent lists the store
+      instead.
+    any_of:
+      - range: string
+        multivalued: true
+        pattern: "^-?[0-9]+(\\.-?[0-9]+)*$"
+      - range: CompressedChunkKeys
+        inlined: true
   chunk_grid_origin:
     description: Chunk-grid coordinate of the array's cell (0, ..., 0).
     range: integer
@@ -864,10 +863,11 @@ slots:
   # -- root -----------------------------------------------------------------
   zv_version:
     description: >-
-      Format version of the store.  This convention covers format 0.10.0,
-      whose cell payloads are those of 0.9.4; 0.10.0 moved the metadata
-      into this convention's layout, and 0.9.x stores migrate in place.
-    equals_string: 0.10.0
+      Format version of the store.  This convention covers format 0.11.0,
+      which joined the arrays of each links delta into one and compresses long
+      `nonempty_chunks` lists; 0.10.x stores (convention v0.1.0) migrate in
+      place.
+    equals_string: 0.11.0
   axes:
     range: Axis
     multivalued: true
@@ -992,17 +992,15 @@ slots:
   store: {range: CrossChunkStore}
   num_links: {range: integer, minimum_value: 0}
   num_physical_records: {range: integer, minimum_value: 0}
-  offsets:
+  segments:
     description: >-
-      The `link_width - 1` relative offsets naming the array, each of
-      `sid_ndim` components, relative to the record's source chunk.
-    range: integer
-    array:
-      dimensions:
-        - alias: offset
-        - alias: component
-          minimum_cardinality: 1
-  has_perm: {range: boolean}
+      The segments in use, by name: the `link_width - 1` relative offsets of
+      the other endpoints' chunks from the source chunk, joined by `_`, each
+      `sid_ndim` signed components joined by `.` (`self` when `link_width` is
+      1).  A segment's object holds the fields in which it differs from the
+      array (`dtype`, `row_shape`); usually none.
+    range: OpenObject
+    inlined: true
   row_shape:
     description: "Tail dimensions of one row (`[]` for scalar rows)."
     range: integer

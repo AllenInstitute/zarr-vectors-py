@@ -1,7 +1,7 @@
 # `schema/`: machine-readable reference
 
 The LinkML model and JSON Schema of the
-[Zarr Vectors convention] v0.1.0, the metadata of format 0.10.0, for
+[Zarr Vectors convention] v0.2.0, the metadata of format 0.11.0, for
 tools that do not use the Python package. The model is maintained in
 [`convention/` of AllenInstitute/zarr_vectors][upstream], beside the
 format specification; this directory holds a copy. The convention

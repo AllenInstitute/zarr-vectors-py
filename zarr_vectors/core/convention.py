@@ -1,6 +1,6 @@
-"""On-disk metadata layout of format 0.10.0: the Zarr Vectors convention.
+"""On-disk metadata layout: the Zarr Vectors convention.
 
-Format 0.10.0 stores every Zarr Vectors property of a node in one
+Since format 0.10.0 a store keeps every Zarr Vectors property of a node in one
 attribute, ``zarr_vectors``, discriminated by ``kind``, and registers the
 convention in ``zarr_conventions`` on every node that carries it (the Zarr
 Conventions specification requires registration per node).  See
@@ -36,7 +36,8 @@ ZV_KEY = "zarr_vectors"
 CONVENTIONS_KEY = "zarr_conventions"
 
 CONVENTION_UUID = "66268a61-7833-4995-bbcb-233bb417dae5"
-CONVENTION_VERSION = "0.1.0"
+#: The convention version that covers format 0.11.0; stores of 0.10.0 name 0.1.0.
+CONVENTION_VERSION = "0.2.0"
 
 #: Full convention metadata object, written on the store root.
 CONVENTION_CMO: dict[str, str] = {

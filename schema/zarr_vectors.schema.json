@@ -177,6 +177,53 @@
       "title": "CodecConfiguration",
       "type": "object"
     },
+    "CompressedChunkKeys": {
+      "additionalProperties": false,
+      "description": "Chunk keys as row-major indices into the box of `shape` chunks at `origin`: sorted, delta-coded from 0, stored as little-endian `dtype`, compressed with zlib and base64-encoded.",
+      "properties": {
+        "count": {
+          "description": "Number of keys.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "data": {
+          "type": "string"
+        },
+        "dtype": {
+          "pattern": "^uint(8|16|32|64)$",
+          "type": "string"
+        },
+        "encoding": {
+          "const": "ravel_delta_zlib",
+          "type": "string"
+        },
+        "origin": {
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "shape": {
+          "items": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "encoding",
+        "count",
+        "origin",
+        "shape",
+        "dtype",
+        "data"
+      ],
+      "title": "CompressedChunkKeys",
+      "type": "object"
+    },
     "ConventionEntry": {
       "additionalProperties": true,
       "description": "One Convention Metadata Object (any convention).",
@@ -236,8 +283,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -261,10 +306,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -276,8 +318,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -344,12 +384,19 @@
           "type": "string"
         },
         "nonempty_chunks": {
-          "description": "Keys of the chunks that hold data.  A cache: a reader that finds it absent lists the store instead.",
-          "items": {
-            "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
-            "type": "string"
-          },
-          "type": "array"
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "$ref": "#/$defs/CompressedChunkKeys"
+            }
+          ],
+          "description": "Keys of the chunks that hold data: a list, or for long lists the same keys compressed.  A cache: a reader that finds it absent lists the store instead."
         },
         "row_shape": {
           "description": "Tail dimensions of one row (`[]` for scalar rows).",
@@ -380,8 +427,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -405,10 +450,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -420,8 +462,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -477,12 +517,19 @@
           ]
         },
         "nonempty_chunks": {
-          "description": "Keys of the chunks that hold data.  A cache: a reader that finds it absent lists the store instead.",
-          "items": {
-            "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
-            "type": "string"
-          },
-          "type": "array"
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "$ref": "#/$defs/CompressedChunkKeys"
+            }
+          ],
+          "description": "Keys of the chunks that hold data: a list, or for long lists the same keys compressed.  A cache: a reader that finds it absent lists the store instead."
         }
       },
       "required": [
@@ -502,8 +549,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -527,10 +572,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -542,8 +584,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -624,8 +664,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -649,10 +687,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -664,8 +699,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -816,8 +849,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -841,10 +872,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -856,8 +884,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -1108,117 +1134,6 @@
       "title": "LevelMetadata",
       "type": "object"
     },
-    "LinkAttributeFamilyMetadata": {
-      "additionalProperties": true,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "root",
-                  "level",
-                  "links_family",
-                  "link_attribute_family",
-                  "object_index",
-                  "object_attribute",
-                  "groups",
-                  "group_attribute",
-                  "parametric",
-                  "parametric_objects",
-                  "parametric_names"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          "then": {
-            "not": {
-              "required": [
-                "nonempty_chunks"
-              ],
-              "type": "object"
-            },
-            "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
-            },
-            "type": "object"
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "root",
-                  "level",
-                  "links_family",
-                  "link_attribute_family",
-                  "object_index",
-                  "object_attribute",
-                  "groups",
-                  "group_attribute",
-                  "parametric",
-                  "parametric_objects",
-                  "parametric_names"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          "then": {
-            "not": {
-              "required": [
-                "chunk_grid_origin"
-              ],
-              "type": "object"
-            },
-            "properties": {
-              "chunk_grid_origin": {
-                "items": {},
-                "type": "array"
-              }
-            },
-            "type": "object"
-          }
-        }
-      ],
-      "properties": {
-        "kind": {
-          "$ref": "#/$defs/ZarrVectorsKind",
-          "const": "link_attribute_family",
-          "description": "What the node is."
-        },
-        "level_delta": {
-          "type": "integer"
-        },
-        "name": {
-          "description": "The attribute's name.",
-          "pattern": ".+",
-          "type": "string"
-        },
-        "num_links": {
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "name",
-        "level_delta",
-        "kind"
-      ],
-      "title": "LinkAttributeFamilyMetadata",
-      "type": "object"
-    },
     "LinkAttributeMetadata": {
       "additionalProperties": true,
       "allOf": [
@@ -1229,8 +1144,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -1254,10 +1167,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -1269,8 +1179,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -1303,7 +1211,7 @@
           }
         }
       ],
-      "description": "Mirrors the `links/<delta>/<offsets>` array of the same delta and offsets cell for cell.  `row_shape` is absent on an array created empty.",
+      "description": "Mirrors the `links/<delta>` array of the same delta: the same cells, the same segments in each, one row per record.  `row_shape` is absent on an array created empty.",
       "properties": {
         "channel_dtype": {
           "type": "string"
@@ -1327,6 +1235,10 @@
           "pattern": ".+",
           "type": "string"
         },
+        "encoding": {
+          "const": "link_segments_v1",
+          "type": "string"
+        },
         "kind": {
           "$ref": "#/$defs/ZarrVectorsKind",
           "const": "link_attribute",
@@ -1341,23 +1253,23 @@
           "type": "string"
         },
         "nonempty_chunks": {
-          "description": "Keys of the chunks that hold data.  A cache: a reader that finds it absent lists the store instead.",
-          "items": {
-            "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "offsets": {
-          "items": {
-            "items": {
-              "description": "The `link_width - 1` relative offsets naming the array, each of `sid_ndim` components, relative to the record's source chunk.",
-              "type": "integer"
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
+                "type": "string"
+              },
+              "type": "array"
             },
-            "minItems": 1,
-            "type": "array"
-          },
-          "type": "array"
+            {
+              "$ref": "#/$defs/CompressedChunkKeys"
+            }
+          ],
+          "description": "Keys of the chunks that hold data: a list, or for long lists the same keys compressed.  A cache: a reader that finds it absent lists the store instead."
+        },
+        "num_links": {
+          "minimum": 0,
+          "type": "integer"
         },
         "row_shape": {
           "description": "Tail dimensions of one row (`[]` for scalar rows).",
@@ -1367,11 +1279,16 @@
           },
           "maxItems": 1,
           "type": "array"
+        },
+        "segments": {
+          "$ref": "#/$defs/OpenObject",
+          "description": "The segments in use, by name: the `link_width - 1` relative offsets of the other endpoints' chunks from the source chunk, joined by `_`, each `sid_ndim` signed components joined by `.` (`self` when `link_width` is 1).  A segment's object holds the fields in which it differs from the array (`dtype`, `row_shape`); usually none."
         }
       },
       "required": [
-        "offsets",
         "level_delta",
+        "encoding",
+        "segments",
         "name",
         "dtype",
         "kind"
@@ -1389,133 +1306,6 @@
       "title": "LinksConvention",
       "type": "string"
     },
-    "LinksFamilyMetadata": {
-      "additionalProperties": true,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "root",
-                  "level",
-                  "links_family",
-                  "link_attribute_family",
-                  "object_index",
-                  "object_attribute",
-                  "groups",
-                  "group_attribute",
-                  "parametric",
-                  "parametric_objects",
-                  "parametric_names"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          "then": {
-            "not": {
-              "required": [
-                "nonempty_chunks"
-              ],
-              "type": "object"
-            },
-            "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
-            },
-            "type": "object"
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "root",
-                  "level",
-                  "links_family",
-                  "link_attribute_family",
-                  "object_index",
-                  "object_attribute",
-                  "groups",
-                  "group_attribute",
-                  "parametric",
-                  "parametric_objects",
-                  "parametric_names"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          "then": {
-            "not": {
-              "required": [
-                "chunk_grid_origin"
-              ],
-              "type": "object"
-            },
-            "properties": {
-              "chunk_grid_origin": {
-                "items": {},
-                "type": "array"
-              }
-            },
-            "type": "object"
-          }
-        }
-      ],
-      "description": "A `links/<delta>/` group: the policy every offsets array beneath it decodes against.",
-      "properties": {
-        "directed": {
-          "type": "boolean"
-        },
-        "kind": {
-          "$ref": "#/$defs/ZarrVectorsKind",
-          "const": "links_family",
-          "description": "What the node is."
-        },
-        "level_delta": {
-          "type": "integer"
-        },
-        "link_width": {
-          "minimum": 1,
-          "type": "integer"
-        },
-        "num_links": {
-          "minimum": 0,
-          "type": "integer"
-        },
-        "num_physical_records": {
-          "minimum": 0,
-          "type": "integer"
-        },
-        "sid_ndim": {
-          "minimum": 1,
-          "type": "integer"
-        },
-        "store": {
-          "$ref": "#/$defs/CrossChunkStore"
-        }
-      },
-      "required": [
-        "level_delta",
-        "link_width",
-        "directed",
-        "store",
-        "kind"
-      ],
-      "title": "LinksFamilyMetadata",
-      "type": "object"
-    },
     "LinksMetadata": {
       "additionalProperties": true,
       "allOf": [
@@ -1526,8 +1316,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -1551,10 +1339,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -1566,8 +1351,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -1600,7 +1383,7 @@
           }
         }
       ],
-      "description": "One `links/<delta>/<offsets>` array; a cell holds the records whose source chunk it is.",
+      "description": "The `links/<delta>` array.  A cell holds the records whose source chunk it is, packed by segment: where the other endpoints lie relative to that chunk.  `dtype` is absent only while no segment is declared.",
       "properties": {
         "chunk_grid_origin": {
           "description": "Chunk-grid coordinate of the array's cell (0, ..., 0).",
@@ -1610,13 +1393,17 @@
           "minItems": 1,
           "type": "array"
         },
+        "directed": {
+          "type": "boolean"
+        },
         "dtype": {
           "description": "NumPy dtype name of the rows inside a cell.",
           "pattern": ".+",
           "type": "string"
         },
-        "has_perm": {
-          "type": "boolean"
+        "encoding": {
+          "const": "link_segments_v1",
+          "type": "string"
         },
         "kind": {
           "$ref": "#/$defs/ZarrVectorsKind",
@@ -1631,31 +1418,47 @@
           "type": "integer"
         },
         "nonempty_chunks": {
-          "description": "Keys of the chunks that hold data.  A cache: a reader that finds it absent lists the store instead.",
-          "items": {
-            "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "offsets": {
-          "items": {
-            "items": {
-              "description": "The `link_width - 1` relative offsets naming the array, each of `sid_ndim` components, relative to the record's source chunk.",
-              "type": "integer"
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
+                "type": "string"
+              },
+              "type": "array"
             },
-            "minItems": 1,
-            "type": "array"
-          },
-          "type": "array"
+            {
+              "$ref": "#/$defs/CompressedChunkKeys"
+            }
+          ],
+          "description": "Keys of the chunks that hold data: a list, or for long lists the same keys compressed.  A cache: a reader that finds it absent lists the store instead."
+        },
+        "num_links": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "num_physical_records": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "segments": {
+          "$ref": "#/$defs/OpenObject",
+          "description": "The segments in use, by name: the `link_width - 1` relative offsets of the other endpoints' chunks from the source chunk, joined by `_`, each `sid_ndim` signed components joined by `.` (`self` when `link_width` is 1).  A segment's object holds the fields in which it differs from the array (`dtype`, `row_shape`); usually none."
+        },
+        "sid_ndim": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "store": {
+          "$ref": "#/$defs/CrossChunkStore"
         }
       },
       "required": [
-        "dtype",
-        "offsets",
-        "has_perm",
-        "link_width",
         "level_delta",
+        "link_width",
+        "directed",
+        "store",
+        "encoding",
+        "segments",
         "kind"
       ],
       "title": "LinksMetadata",
@@ -1810,13 +1613,7 @@
               "$ref": "#/$defs/FragmentIndexMetadata"
             },
             {
-              "$ref": "#/$defs/LinksFamilyMetadata"
-            },
-            {
               "$ref": "#/$defs/LinksMetadata"
-            },
-            {
-              "$ref": "#/$defs/LinkAttributeFamilyMetadata"
             },
             {
               "$ref": "#/$defs/ObjectIndexMetadata"
@@ -1874,8 +1671,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -1899,10 +1694,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -1914,8 +1706,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2017,8 +1807,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2042,10 +1830,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -2057,8 +1842,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2142,8 +1925,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2167,10 +1948,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -2182,8 +1960,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2256,8 +2032,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2281,10 +2055,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -2296,8 +2067,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2417,12 +2186,19 @@
           "type": "array"
         },
         "nonempty_chunks": {
-          "description": "Keys of the chunks that hold data.  A cache: a reader that finds it absent lists the store instead.",
-          "items": {
-            "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
-            "type": "string"
-          },
-          "type": "array"
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "$ref": "#/$defs/CompressedChunkKeys"
+            }
+          ],
+          "description": "Keys of the chunks that hold data: a list, or for long lists the same keys compressed.  A cache: a reader that finds it absent lists the store instead."
         }
       },
       "title": "PerChunkArray",
@@ -2515,8 +2291,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2540,10 +2314,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -2555,8 +2326,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2751,8 +2520,8 @@
           "description": "Writer default: cells per shard per axis.  Each array's own zarr.json is the truth about that array."
         },
         "zv_version": {
-          "const": "0.10.0",
-          "description": "Format version of the store.  This convention covers format 0.10.0, whose cell payloads are those of 0.9.4; 0.10.0 moved the metadata into this convention's layout, and 0.9.x stores migrate in place.",
+          "const": "0.11.0",
+          "description": "Format version of the store.  This convention covers format 0.11.0, which joined the arrays of each links delta into one and compresses long `nonempty_chunks` lists; 0.10.x stores (convention v0.1.0) migrate in place.",
           "type": "string"
         }
       },
@@ -2777,8 +2546,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2802,10 +2569,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -2817,8 +2581,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2885,12 +2647,19 @@
           "type": "string"
         },
         "nonempty_chunks": {
-          "description": "Keys of the chunks that hold data.  A cache: a reader that finds it absent lists the store instead.",
-          "items": {
-            "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
-            "type": "string"
-          },
-          "type": "array"
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "$ref": "#/$defs/CompressedChunkKeys"
+            }
+          ],
+          "description": "Keys of the chunks that hold data: a list, or for long lists the same keys compressed.  A cache: a reader that finds it absent lists the store instead."
         },
         "row_shape": {
           "description": "Tail dimensions of one row (`[]` for scalar rows).",
@@ -2920,8 +2689,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -2945,10 +2712,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -2960,8 +2724,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -3028,12 +2790,19 @@
           "type": "string"
         },
         "nonempty_chunks": {
-          "description": "Keys of the chunks that hold data.  A cache: a reader that finds it absent lists the store instead.",
-          "items": {
-            "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
-            "type": "string"
-          },
-          "type": "array"
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "$ref": "#/$defs/CompressedChunkKeys"
+            }
+          ],
+          "description": "Keys of the chunks that hold data: a list, or for long lists the same keys compressed.  A cache: a reader that finds it absent lists the store instead."
         },
         "row_shape": {
           "description": "Tail dimensions of one row (`[]` for scalar rows).",
@@ -3072,8 +2841,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -3097,10 +2864,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -3112,8 +2876,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -3172,12 +2934,19 @@
           "description": "What the node is."
         },
         "nonempty_chunks": {
-          "description": "Keys of the chunks that hold data.  A cache: a reader that finds it absent lists the store instead.",
-          "items": {
-            "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
-            "type": "string"
-          },
-          "type": "array"
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^-?[0-9]+(\\.-?[0-9]+)*$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "$ref": "#/$defs/CompressedChunkKeys"
+            }
+          ],
+          "description": "Keys of the chunks that hold data: a list, or for long lists the same keys compressed.  A cache: a reader that finds it absent lists the store instead."
         },
         "shape": {
           "items": {
@@ -3236,8 +3005,6 @@
                                 "enum": [
                                   "root",
                                   "level",
-                                  "links_family",
-                                  "link_attribute_family",
                                   "object_index",
                                   "parametric"
                                 ]
@@ -3611,8 +3378,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -3636,10 +3401,7 @@
               "type": "object"
             },
             "properties": {
-              "nonempty_chunks": {
-                "items": {},
-                "type": "array"
-              }
+              "nonempty_chunks": {}
             },
             "type": "object"
           }
@@ -3651,8 +3413,6 @@
                 "enum": [
                   "root",
                   "level",
-                  "links_family",
-                  "link_attribute_family",
                   "object_index",
                   "object_attribute",
                   "groups",
@@ -3729,7 +3489,7 @@
           "type": "object"
         }
       ],
-      "description": "The Convention Metadata Object for the Zarr Vectors convention v0.1.0.  On non-root nodes the uuid alone is enough.",
+      "description": "The Convention Metadata Object for the Zarr Vectors convention v0.2.0.  On non-root nodes the uuid alone is enough.",
       "properties": {
         "description": {
           "const": "Spatially chunked, multi-resolution N-dimensional vector data (point clouds, meshes, skeletons, streamlines, graphs)",
@@ -3740,11 +3500,11 @@
           "type": "string"
         },
         "schema_url": {
-          "const": "https://raw.githubusercontent.com/Andrew-Keenlyside/zarr-vectors/refs/tags/v0.1.0/schema.json",
+          "const": "https://raw.githubusercontent.com/Andrew-Keenlyside/zarr-vectors/refs/tags/v0.2.0/schema.json",
           "type": "string"
         },
         "spec_url": {
-          "const": "https://github.com/Andrew-Keenlyside/zarr-vectors/blob/v0.1.0/README.md",
+          "const": "https://github.com/Andrew-Keenlyside/zarr-vectors/blob/v0.2.0/README.md",
           "type": "string"
         },
         "uuid": {
@@ -3763,11 +3523,9 @@
         "vertices",
         "vertex_fragments",
         "link_fragments",
-        "links_family",
         "links",
         "vertex_attribute",
         "fragment_attribute",
-        "link_attribute_family",
         "link_attribute",
         "object_index",
         "object_attribute",
@@ -3781,9 +3539,9 @@
       "type": "string"
     }
   },
-  "$id": "https://raw.githubusercontent.com/Andrew-Keenlyside/zarr-vectors/refs/tags/v0.1.0/schema.json",
+  "$id": "https://raw.githubusercontent.com/Andrew-Keenlyside/zarr-vectors/refs/tags/v0.2.0/schema.json",
   "$ref": "#/$defs/ZarrNode",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Validates one node's zarr.json under the Zarr Vectors convention v0.1.0 (metadata for Zarr Vectors format 0.10.0). Every property lives under the single attribute key `zarr_vectors`, discriminated by `kind`. Rules that span several nodes (axis counts, bin divisibility, the parent_level chain, link offsets) are listed in the convention README and are not checked here. GENERATED by convention/build.py from convention/zarr_vectors.linkml.yaml in AllenInstitute/zarr_vectors; edit the LinkML source there, not schema.json.",
-  "title": "Zarr Vectors Convention v0.1.0"
+  "description": "Validates one node's zarr.json under the Zarr Vectors convention v0.2.0 (metadata for Zarr Vectors format 0.11.0). Every property lives under the single attribute key `zarr_vectors`, discriminated by `kind`. Rules that span several nodes (axis counts, bin divisibility, the parent_level chain, link offsets) are listed in the convention README and are not checked here. GENERATED by convention/build.py from convention/zarr_vectors.linkml.yaml in AllenInstitute/zarr_vectors; edit the LinkML source there, not schema.json.",
+  "title": "Zarr Vectors Convention v0.2.0"
 }

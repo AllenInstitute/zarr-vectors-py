@@ -1,10 +1,10 @@
 """Every node the writers produce conforms to the Zarr Vectors convention.
 
 ``schema/zarr_vectors.schema.json`` is the convention's JSON schema
-(https://github.com/Andrew-Keenlyside/zarr-vectors, tag v0.1.0),
+(https://github.com/Andrew-Keenlyside/zarr-vectors, tag v0.2.0),
 generated from the copied LinkML model; ``test_linkml_schema.py`` checks
 it is the one the convention publishes.  It is the normative definition
-of the on-disk metadata of format 0.10.0, so a writer change that drifts
+of the on-disk metadata of format 0.11.0, so a writer change that drifts
 from it fails here rather than in someone else's reader.  Update it when
 the convention is bumped, never to make a failing writer pass.
 """

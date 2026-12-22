@@ -338,10 +338,10 @@ def test_appends_and_attributes_on_a_sharded_store_keep_every_chunk(tmp_path, sh
     store = str(tmp_path / "s.zv")
     write_points(store, first, chunk_shape=(25.0,) * 3,
                  bounds=([0.0] * 3, [100.0] * 3), shard_shape=shard_shape)
-    with open_zv(store)[0].writer() as w:
+    with zv_writer(open_zv(store)[0]) as w:
         w.append_vertices_sync(more)
     assert read_points(store)["vertex_count"] == 800
-    with open_zv(store)[0].writer() as w:
+    with zv_writer(open_zv(store)[0]) as w:
         w.add_attribute_sync("row", np.arange(800, dtype=np.float32))
     got = read_points(store, attribute_names=["row"])["vertex_attributes"]["row"]
     np.testing.assert_array_equal(np.sort(np.ravel(got)), np.arange(800))

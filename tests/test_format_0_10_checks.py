@@ -18,7 +18,7 @@ def test_an_unparseable_version_is_malformed():
 
 def test_a_newer_minor_version_is_refused():
     with pytest.raises(UnsupportedFormatVersionError, match="newer"):
-        check_root_layout({"kind": "root", "zv_version": "0.11.0"})
+        check_root_layout({"kind": "root", "zv_version": "0.12.0"})
 
 
 def test_a_crs_must_be_a_projjson_object(tmp_path):
