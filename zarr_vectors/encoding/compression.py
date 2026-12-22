@@ -7,6 +7,7 @@ compatible with Zarr v3's codec pipeline specification.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -17,14 +18,12 @@ from typing import Any
 # (zarr-vectors stores chunks as 1D uint8 arrays).
 _BYTES_SERIALIZER: dict[str, Any] = {"name": "bytes"}
 
-# zarr 3.2.1's default compressor for numeric arrays, matching
-# ``default_compressors_v3`` in zarr.core.array — a Zstd codec at level 0
-# with checksum disabled.  Kept as a module-level constant so the value is
-# trivial to inspect from tests and from the 07_compression benchmark
-# notebook (zarr-vectors-tools, benchmarks/internals/).
-ZARR_V3_DEFAULT_ZSTD_CODEC: dict[str, Any] = {
+# zarr's default compressor, plus a checksum of the decoded bytes in every
+# frame.  It costs 4 bytes a frame, and without it a changed byte in a frame
+# that still decodes reads as wrong numbers.
+DEFAULT_ZSTD_CODEC: dict[str, Any] = {
     "name": "zstd",
-    "configuration": {"level": 0, "checksum": False},
+    "configuration": {"level": 0, "checksum": True},
 }
 
 # The opt-in ``"blosc"`` shorthand (not a default): Blosc(Zstd, byte
@@ -58,12 +57,13 @@ def resolve_compressor(
             - ``None`` *(default)*, ``"none"``, or ``False`` — no
               compression (``bytes`` only).  Keeps the fast async PUT
               path active.
-            - ``"zstd"`` — zarr v3's default compressor (``bytes`` +
-              ``zstd``, level 0).  Forces the sync codec-encoding path.
+            - ``"zstd"`` — ``bytes`` + ``zstd`` at level 0, each frame with
+              a checksum.  Forces the sync codec-encoding path.
             - ``"blosc"`` — Blosc(Zstd, byte shuffle, l5) shorthand
               matching ``codec_pipeline.md``.
             - ``list[dict]`` — explicit codec specs; the BytesCodec
-              serializer is prepended unless already present.
+              serializer is prepended unless already present.  Used as
+              given: a zstd entry has a checksum only if it says so.
 
     Returns:
         Codec list suitable to splice into an inner-array ``zarr.json``
@@ -76,7 +76,7 @@ def resolve_compressor(
     if value is None or value is False or value == "none":
         return [dict(_BYTES_SERIALIZER)]
     if value == "zstd":
-        return [dict(_BYTES_SERIALIZER), dict(ZARR_V3_DEFAULT_ZSTD_CODEC)]
+        return [dict(_BYTES_SERIALIZER), copy.deepcopy(DEFAULT_ZSTD_CODEC)]
     if value == "blosc":
         return [dict(_BYTES_SERIALIZER), dict(_BLOSC_SHUFFLE_L5_CODEC)]
     if isinstance(value, list):
@@ -91,6 +91,11 @@ def resolve_compressor(
         f"compressor must be None, 'none'/False, 'zstd', 'blosc', or list[dict]; "
         f"got {value!r}"
     )
+
+
+def default_compressors() -> list[dict[str, Any]]:
+    """``compressors=`` for an array no one chose codecs for."""
+    return codecs_for_create_array(resolve_compressor("zstd"))
 
 
 def codecs_for_create_array(codecs_list: list[dict[str, Any]]) -> list[dict[str, Any]]:

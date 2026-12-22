@@ -190,7 +190,7 @@ def test_manifest_codecs_shapes():
 
     lg = _Lg()
     assert dense.manifest_codecs(lg) == [
-        {"name": "bytes"}, {"name": "zstd", "configuration": {"level": 9, "checksum": False}},
+        {"name": "bytes"}, {"name": "zstd", "configuration": {"level": 9, "checksum": True}},
     ]
     lg._active_codecs = [{"name": "bytes"}, {"name": "zstd", "configuration": {"level": 3}}]
     assert dense.manifest_codecs(lg)[1] == {

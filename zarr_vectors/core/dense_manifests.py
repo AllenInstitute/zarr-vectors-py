@@ -71,7 +71,7 @@ def manifest_codecs(level_group: Group) -> list[dict[str, Any]]:
     if not any(c.get("name") != "bytes" for c in session):
         return [
             {"name": "bytes"},
-            {"name": "zstd", "configuration": {"level": MANIFEST_ZSTD_LEVEL, "checksum": False}},
+            {"name": "zstd", "configuration": {"level": MANIFEST_ZSTD_LEVEL, "checksum": True}},
         ]
     out = []
     for codec in session:

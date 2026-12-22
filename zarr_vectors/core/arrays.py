@@ -3195,6 +3195,8 @@ def _write_object_index_manifests(
     # Zarr allows a chunk larger than the array, and only materialises chunks
     # that intersect the shape, so a small store still costs exactly one file.
     chunk_size = OBJECT_INDEX_MANIFEST_BUCKET
+    from zarr_vectors.encoding.compression import default_compressors
+
     # zarr 3.x's variable-length bytes dtype lacks a finalised V3 spec
     # (zarr-extensions tracks it); the warning is informational and Zarr Vectors
     # is alpha — accept it and silence at the call site so writes stay
@@ -3208,6 +3210,7 @@ def _write_object_index_manifests(
             shards=shards,
             dtype="bytes",
             serializer=VLenBytesCodec(),
+            compressors=default_compressors(),
         )
         arr[:] = manifest_blobs
     return 0

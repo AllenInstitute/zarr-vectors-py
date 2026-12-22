@@ -52,7 +52,7 @@ The type writers and `create_store` take `compressor`, resolved by
 | `compressor` | Codecs after `vlen-bytes` |
 |--------------|---------------------------|
 | `None` (default), `"none"`, `False` | none |
-| `"zstd"` | `{"name": "zstd", "configuration": {"level": 0, "checksum": false}}` |
+| `"zstd"` | `{"name": "zstd", "configuration": {"level": 0, "checksum": true}}` |
 | `"blosc"` | `{"name": "blosc", "configuration": {"cname": "zstd", "clevel": 5, "shuffle": "shuffle", "typesize": 4, "blocksize": 0}}` |
 | a list of codec dicts | the list as given |
 
@@ -60,6 +60,13 @@ Any other value raises `ValueError`. Every per-chunk array a call
 creates gets the same codecs; there is no per-array choice. `zarr_vectors.create()` uses
 `Layout(compression="auto")`, which resolves to `"zstd"`, or to the
 `ZARR_VECTORS_COMPRESSION` environment variable when it is set.
+
+`"checksum": true` ends each zstd frame with 4 bytes that every zstd reader
+checks, so a changed byte raises `DamagedDataError` instead of reading as wrong
+numbers. Uncompressed and `"blosc"` cells carry none. A codec list is used as
+given: add `"checksum": true` to a `zstd` entry, or `{"name": "crc32c"}` at the
+end of the list. An array keeps the codecs it was created with, so a store
+written before 0.11 gains checksums only when it is written again.
 
 ```python
 import json
@@ -92,7 +99,7 @@ configuration holds the per-cell codecs and an index encoded with
   "configuration": {
     "chunk_shape": [1, 1, 1],
     "codecs": [{"name": "vlen-bytes", "configuration": {}},
-               {"name": "zstd", "configuration": {"level": 0, "checksum": false}}],
+               {"name": "zstd", "configuration": {"level": 0, "checksum": true}}],
     "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}},
                      {"name": "crc32c"}],
     "index_location": "end"}}]

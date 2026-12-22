@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 
 from zarr_vectors.encoding.compression import (
-    ZARR_V3_DEFAULT_ZSTD_CODEC,
+    DEFAULT_ZSTD_CODEC,
     resolve_compressor,
 )
 from zarr_vectors.types.points import read_points, write_points
@@ -78,7 +78,7 @@ def test_resolve_compressor_default_is_bytes_only() -> None:
 def test_resolve_compressor_zstd_shorthand() -> None:
     """``compressor='zstd'`` resolves to zarr v3's default compressor."""
     codecs = resolve_compressor("zstd")
-    assert codecs == [{"name": "bytes"}, dict(ZARR_V3_DEFAULT_ZSTD_CODEC)]
+    assert codecs == [{"name": "bytes"}, dict(DEFAULT_ZSTD_CODEC)]
 
 
 def test_resolve_compressor_blosc_shorthand() -> None:

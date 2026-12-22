@@ -61,6 +61,11 @@ Versioning is described in
   aiming at 64 MB a chunk. It used to put everything in one chunk.
 - Automatic shards of meshes, graphs and skeletons span at most 8 chunks an axis,
   because each shard stores an index entry for every chunk it covers.
+- zstd stores carry a checksum in every chunk, 4 bytes each, which any zstd
+  reader checks. A changed byte raises `DamagedDataError`; it used to read as
+  wrong numbers. This holds for the `"zstd"` preset, which `zv.create` uses by
+  default, not for a codec list, which is used as given. The constant
+  `encoding.compression.ZARR_V3_DEFAULT_ZSTD_CODEC` is now `DEFAULT_ZSTD_CODEC`.
 - The `"blosc"` preset shuffles bytes, not bits, which compresses positions
   better.
 - Writing Draco meshes needs DracoPy; the command-line encoder is no longer used,

@@ -118,11 +118,9 @@ def _create_empty(
         kwargs["shards"] = shards
     if serializer is not None:
         kwargs["serializer"] = serializer
-    resolved = level_group._resolve_codecs(compressors)
-    if resolved is not None:
-        from zarr_vectors.encoding.compression import codecs_for_create_array
+    from zarr_vectors.encoding.compression import codecs_for_create_array
 
-        kwargs["compressors"] = codecs_for_create_array(resolved)
+    kwargs["compressors"] = codecs_for_create_array(level_group._resolve_codecs(compressors))
     if attributes:
         kwargs["attributes"] = (
             _zvc.wrap_array_meta(attributes) if "zv_array" in attributes else attributes

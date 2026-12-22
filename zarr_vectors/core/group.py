@@ -1466,7 +1466,7 @@ class Group:
             compressor: See
                 :func:`zarr_vectors.encoding.compression.resolve_compressor`.
                 ``None``/``"none"``/``False`` means no compression,
-                ``"zstd"`` is zarr v3's default (level 0), ``"blosc"`` is
+                ``"zstd"`` is level 0 with a checksum, ``"blosc"`` is
                 Blosc(Zstd, byte shuffle, l5), or pass an explicit codec list
                 such as ``[{"name": "zstd", "configuration": {"level": 5}}]``.
 
@@ -1509,7 +1509,7 @@ class Group:
                 written inside the block.  See
                 :func:`zarr_vectors.encoding.compression.resolve_compressor`
                 for accepted values; the default ``None`` resolves to
-                zarr v3's default (``bytes`` + ``zstd``).
+                ``bytes`` + ``zstd`` with a checksum.
                 # TODO: per-array-type codec dict (vertices vs fragments
                 # vs links) — future work; today every chunk gets the
                 # same codec.
@@ -2332,7 +2332,7 @@ class Group:
                 per-array user metadata.
             compressors: Override the codec pipeline.  ``None`` uses the
                 active session codec (from :meth:`batched_writes`) or
-                zarr v3's default (``bytes`` + ``zstd``).
+                ``bytes`` + ``zstd`` with a checksum.
             shards: Outer chunk (shard) shape, a multiple of ``chunks``;
                 ``None`` for one object per chunk.  Zarr's own
                 ``sharding_indexed``, so any Zarr v3 reader reads it.
@@ -2359,10 +2359,10 @@ class Group:
         if shards is not None:
             create_kwargs["shards"] = tuple(int(s) for s in shards)
 
-        resolved = self._resolve_codecs(compressors)
-        if resolved is not None:
-            from zarr_vectors.encoding.compression import codecs_for_create_array
-            create_kwargs["compressors"] = codecs_for_create_array(resolved)
+        from zarr_vectors.encoding.compression import codecs_for_create_array
+        create_kwargs["compressors"] = codecs_for_create_array(
+            self._resolve_codecs(compressors)
+        )
 
         arr = parent.create_array(**create_kwargs)
         arr[:] = arr_data
@@ -2513,6 +2513,7 @@ class Group:
             del parent[leaf]
 
         chunk_size = chunks if chunks is not None else n
+        from zarr_vectors.encoding.compression import default_compressors
 
         with warnings.catch_warnings():
             # vlen-bytes lacks a finalised V3 spec — see the matching
@@ -2524,6 +2525,7 @@ class Group:
                 chunks=(chunk_size,),
                 dtype="bytes",
                 serializer=VLenBytesCodec(),
+                compressors=default_compressors(),
             )
             obj = np.empty(n, dtype=object)
             for i, blob in enumerate(blob_list):
@@ -3334,12 +3336,15 @@ class Group:
 
     def _resolve_codecs(
         self, compressors: Any,
-    ) -> list[dict[str, Any]] | None:
-        """Pick effective codecs: explicit override > session codec > None."""
+    ) -> list[dict[str, Any]]:
+        """Pick effective codecs: explicit override > session codec > zstd."""
+        from zarr_vectors.encoding.compression import resolve_compressor
+
         if compressors is not None:
-            from zarr_vectors.encoding.compression import resolve_compressor
             return resolve_compressor(compressors)
-        return self._active_codecs
+        if self._active_codecs is not None:
+            return self._active_codecs
+        return resolve_compressor("zstd")
 
     # ---------------- delete ----------------
 

@@ -50,14 +50,14 @@ level=...)` does the same for a path, a URL or an open store group, and `zvtools
 `zarr-vectors-tools`) does it from the shell.
 
 A changed byte in a chunk that still decodes gives wrong numbers, which neither
-reading nor validation can tell from right ones. For data that is copied around
-or kept for long, store a checksum with each chunk. It costs 4 bytes a chunk, and
-a chunk that does not match raises `DamagedDataError`:
+reading nor validation can tell from right ones, unless a checksum is stored with
+the chunk. `zstd`, the default of `zv.create`, stores one, and a chunk that does
+not match raises `DamagedDataError`. Uncompressed stores, which the `write_*`
+functions make by default, `"blosc"` stores and stores written before 0.11 have
+none. To add one without compressing:
 
 ```python
-zv.Layout(cells=5, compression=[
-    {"name": "zstd", "configuration": {"level": 0, "checksum": True}},
-])
+zv.Layout(cells=5, compression=[{"name": "crc32c"}])
 ```
 
 ## Repair a store

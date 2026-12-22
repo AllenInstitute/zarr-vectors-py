@@ -76,7 +76,8 @@ result, element for element, errors included.
 Use `decode="device"` only on stores you trust. nvCOMP does not check the
 inside of a compressed block, and damaged data can kill the CUDA context.
 
-A store can also carry a content checksum in every zstd frame:
+The `"zstd"` preset puts a content checksum in every frame. A codec list has to
+ask for it:
 
 ```python
 root = zb.create_store(path, bounds=..., chunk_shape=...,

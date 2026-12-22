@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 
 import numpy as np
@@ -122,3 +123,44 @@ def test_a_missing_store_is_not_damage(store):
     with pytest.raises(StoreError):
         zv.open(store)
     assert not issubclass(DamagedDataError, StoreError)
+
+
+def _zstd_codecs(codecs):
+    for codec in codecs:
+        config = codec.get("configuration") or {}
+        if codec["name"] == "zstd":
+            yield config
+        yield from _zstd_codecs(config.get("codecs", []))
+
+
+def test_every_array_of_a_default_store_has_a_checksum(store):
+    zv.open(store, mode="r+").build_pyramid(factors=[(2.0, 1.0)])
+    nodes = [json.loads(f.read_text()) for f in store.rglob("zarr.json")]
+    found = [c for n in nodes for c in _zstd_codecs(n.get("codecs", []))]
+    assert len(found) > 5 and all(c["checksum"] for c in found)
+
+
+@pytest.mark.parametrize("array", ["vertices", "vertex_attributes/i", "link_attributes/w/0"])
+def test_a_changed_byte_is_noticed_wherever_it_is(store, array):
+    good = zv.open(store).read()
+    chunk = _first_chunk(store, array)
+    body = chunk.read_bytes()
+    for at in range(0, len(body), 7):
+        changed = bytearray(body)
+        changed[at] ^= 0x10
+        chunk.write_bytes(changed)
+        try:
+            read = zv.open(store).read()
+        except DamagedDataError:
+            continue
+        # Bits a frame does not use; what is read must be right.
+        np.testing.assert_array_equal(read.positions, good.positions)
+        np.testing.assert_array_equal(read.attributes["i"], good.attributes["i"])
+        np.testing.assert_array_equal(read.edge_attributes["w"], good.edge_attributes["w"])
+
+
+def test_a_codec_list_is_used_as_given():
+    from zarr_vectors.encoding.compression import resolve_compressor
+
+    given = {"name": "zstd", "configuration": {"level": 5}}
+    assert resolve_compressor([given]) == [{"name": "bytes"}, given]
