@@ -23,6 +23,7 @@ from zarr_vectors.multiresolution._incomplete import INCOMPLETE_KEY, check_compl
 from zarr_vectors.multiresolution.coarsen import build_pyramid, coarsen_level
 from zarr_vectors.types.points import write_points
 from zarr_vectors.types.polylines import write_polylines
+from zarr_vectors.validate import validate
 
 FACTORS = [(2.0, 1.0), (2.0, 1.0)]
 
@@ -216,3 +217,23 @@ def test_memory_does_not_follow_the_number_of_empty_bins(tmp_path):
     finally:
         tracemalloc.stop()
     assert peak < 20e6, f"{peak / 1e6:.0f} MB"
+
+
+def test_a_rerun_clears_a_half_created_link_family(tmp_path):
+    # What a kill during the creation of links/+1 leaves behind: a marked
+    # level, and a family directory holding only the temporary file of its
+    # metadata.
+    path = _store(str(tmp_path / "s.zv"))
+    build_pyramid(path, factors=[(2.0, 1.0)])
+    group = get_resolution_level(open_store(path, mode="r+"), 1)
+    block = group.attrs.to_dict()["zarr_vectors"]
+    group.attrs.update({"zarr_vectors": {**block, INCOMPLETE_KEY: "test"}})
+    shutil.rmtree(f"{path}/0/links/+1")
+    os.makedirs(f"{path}/0/links/+1")
+    with open(f"{path}/0/links/+1/zarr.0123456789abcdef.partial", "w"):
+        pass
+
+    build_pyramid(path, factors=[(2.0, 1.0)])
+
+    report = validate(path, level=5)
+    assert report.ok, report.errors

@@ -350,8 +350,24 @@ def _discard_unfinished(root, from_level: int = 1) -> None:
     )
     if first is None:
         return
-    for level in sorted((lv for lv in levels if lv >= first), reverse=True):
+    removed = sorted((lv for lv in levels if lv >= first), reverse=True)
+    for level in removed:
         remove_resolution_level(root, level)
+    # A kill while a link family was being created leaves a directory with
+    # no metadata (a temporary file in it), which is not a member of the
+    # level and so survives the removal above.  Delete it by path.
+    for lower in (lv for lv in levels if lv < first):
+        level_group = get_resolution_level(root, lower)
+        for level in removed:
+            _delete_path(level_group, links_group_path(level - lower))
+
+
+def _delete_path(group: Group, name: str) -> None:
+    """Delete every stored key under ``group/name``, a Zarr node or not."""
+    from zarr.core.sync import sync
+
+    sync(group.zarr_group.store.delete_dir(_store_key(group, name)))
+    group._invalidate_node(name)
 
 
 def _prepare_levels(store_path: Any, source_level: int, target_level: int) -> None:
