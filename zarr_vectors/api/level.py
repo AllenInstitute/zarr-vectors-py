@@ -619,6 +619,8 @@ class Level:
             group = target.store
             try:
                 present = group.array_exists(GROUPS) or group.standalone_array_exists(GROUPS)
+            except DamagedDataError:
+                raise
             except Exception:  # noqa: BLE001 - unknown: let the reader decide
                 present = True
             if not present:

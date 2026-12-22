@@ -60,6 +60,7 @@ from zarr_vectors.constants import (
 )
 from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core._consolidated import open_write_group
+from zarr_vectors.core._damage import reading_cell, reading_metadata
 from zarr_vectors.core._link_locks import META, exclusive, version
 from zarr_vectors.core._local_meta import resolve_local_node
 from zarr_vectors.core._vlen import (
@@ -83,7 +84,12 @@ from zarr_vectors.core.link_cells import (
     without_segments,
 )
 from zarr_vectors.core.presence import decode_presence, presence_coords
-from zarr_vectors.exceptions import ArrayError, ShardedPresenceError, StoreError
+from zarr_vectors.exceptions import (
+    ArrayError,
+    DamagedDataError,
+    ShardedPresenceError,
+    StoreError,
+)
 
 # Where ``LevelMetadata`` lives on a level group's attrs.  Duplicated
 # rather than imported because ``core.metadata`` imports this module.
@@ -491,9 +497,15 @@ class Group:
         known = listing(self._zarr.store, self._zarr.path)
         if known is not None:
             return list(known)
-        return sorted(
-            set(self._zarr.group_keys()) | set(self._zarr.array_keys())
-        )
+        try:
+            with reading_metadata(f"a node in {self._zarr.path or 'the root'}"):
+                return sorted(
+                    set(self._zarr.group_keys()) | set(self._zarr.array_keys())
+                )
+        except DamagedDataError:
+            for name in self._listed_names() or ():
+                self._lookup_node(name)  # raises for the damaged one, by name
+            raise
 
     def child_names(self) -> list[str]:
         """:meth:`children` from one store listing, reading no child's metadata.
@@ -509,8 +521,11 @@ class Group:
         Falls back to :meth:`children` offline (the snapshot carries the
         listing, not the store) and on any store that cannot list.
         """
-        if self._offline is not None:
-            return self.children()
+        names = None if self._offline is not None else self._listed_names()
+        return self.children() if names is None else names
+
+    def _listed_names(self) -> list[str] | None:
+        """:meth:`child_names` from the store's listing; ``None`` if it has none."""
         from zarr_vectors._query_nodes import listing
 
         store_path = self._zarr.store_path
@@ -535,7 +550,7 @@ class Group:
         try:
             names = sync(_collect())
         except Exception:
-            return self.children()
+            return None
         return sorted({
             n.rstrip("/") for n in names
             if n.rstrip("/") and n.rstrip("/") != "zarr.json"
@@ -1867,7 +1882,8 @@ class Group:
                 f"Chunk {array_name!r}/{chunk_key!r} not found in "
                 f"{self._zarr.path or '<root>'}"
             )
-        return _vlen_get_cell(sharded_arr, index)
+        with reading_cell(f"{self._full_path(array_name)} chunk {chunk_key}"):
+            return _vlen_get_cell(sharded_arr, index)
 
     def read_cell_range(
         self, array_name: str, chunk_key: str, start: int, stop: int,
@@ -2034,7 +2050,8 @@ class Group:
         )
         if index is None or not _coords_in_bounds(index, sharded_arr.shape):
             return False
-        return _vlen_get_cell(sharded_arr, index) != b""
+        with reading_cell(f"{self._full_path(array_name)} chunk {chunk_key}"):
+            return _vlen_get_cell(sharded_arr, index) != b""
 
     def _derived_listing(self, array_name: str, arr: zarr.Array) -> list[str]:
         """Presence for an array without ``nonempty_chunks`` (deferred
@@ -2438,7 +2455,8 @@ class Group:
         if cached is not None:
             return np.asarray(cached)
         node = self._require_array_node(path)
-        return np.asarray(node[:])
+        with reading_cell(self._full_path(path)):
+            return np.asarray(node[:])
 
     def _offline_array(self, path: str) -> Any | None:
         """Whole-array value for ``path`` from the offline snapshot.
@@ -2614,9 +2632,10 @@ class Group:
         except Exception:
             # Not every store supports coordinate selection; one read per
             # element is slower but identical in result.
-            return [
-                _vlen_region_to_bytes(node[int(i):int(i) + 1]) for i in indices
-            ]
+            with reading_cell(self._full_path(path)):
+                return [
+                    _vlen_region_to_bytes(node[int(i):int(i) + 1]) for i in indices
+                ]
         return [bytes(b) for b in np.asarray(selected).ravel()]
 
     # ---------------- native-sharded chunk array (sharding_indexed) -------
@@ -2935,13 +2954,14 @@ class Group:
             hit = cache.get(cache_key)
             if hit is not None:
                 return None if hit is _ABSENT else hit
-        try:
-            node = resolve_local_node(self._zarr, path)
-        except NotImplementedError:
+        with reading_metadata(self._full_path(path)):
             try:
-                node = self._zarr[path]
-            except KeyError:
-                node = None
+                node = resolve_local_node(self._zarr, path)
+            except NotImplementedError:
+                try:
+                    node = self._zarr[path]
+                except KeyError:
+                    node = None
         if offline is None:
             from zarr_vectors._query_nodes import remember
 

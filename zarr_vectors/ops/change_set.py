@@ -31,7 +31,7 @@ import numpy as np
 import numpy.typing as npt
 
 from zarr_vectors.core.paths import is_intra
-from zarr_vectors.exceptions import EditError
+from zarr_vectors.exceptions import DamagedDataError, EditError
 from zarr_vectors.typing import ChunkCoords, ObjectManifest
 
 if TYPE_CHECKING:
@@ -181,6 +181,8 @@ class ChunkChangeBuilder:
         try:
             vmeta = level_group.read_array_meta(VERTICES)
             vdtype = np.dtype(vmeta.get("dtype", "float32"))
+        except DamagedDataError:
+            raise
         except Exception:
             vdtype = np.dtype(np.float32)
 

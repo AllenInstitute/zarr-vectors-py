@@ -53,6 +53,7 @@ from zarr_vectors._engine.plan import ReadPlan, RowRequest
 from zarr_vectors._engine.snapshot import Snapshot
 from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core._concurrency import gather
+from zarr_vectors.core._damage import reading_cell, reading_metadata
 from zarr_vectors.core._zarr_compat import async_group, sync
 from zarr_vectors.core.group import _ABSENT, Group
 
@@ -121,7 +122,8 @@ async def _fetch_rows(
     """
     async def one(req: RowRequest) -> tuple[str, dict[int, Any]]:
         try:
-            node = await async_root.getitem(req.array)
+            with reading_metadata(req.array):
+                node = await async_root.getitem(req.array)
         except KeyError:
             return req.array, {}
         if not isinstance(node, zarr.AsyncArray):
@@ -129,10 +131,11 @@ async def _fetch_rows(
         idx = np.asarray(req.rows, dtype=np.int64)
         if idx.size == 0:
             return req.array, {}
-        if can_select_rows:
-            selected = np.asarray(await node.get_coordinate_selection((idx,)))
-        else:
-            selected = np.asarray(await node.getitem(slice(None)))[idx]
+        with reading_cell(req.array):
+            if can_select_rows:
+                selected = np.asarray(await node.get_coordinate_selection((idx,)))
+            else:
+                selected = np.asarray(await node.getitem(slice(None)))[idx]
         return req.array, dict(zip((int(r) for r in req.rows), selected))
 
     if not requests:

@@ -60,7 +60,7 @@ from zarr_vectors.core.arrays import (
     write_chunk_attributes,
     write_chunk_vertices,
 )
-from zarr_vectors.exceptions import ArrayError, ZVDeprecationWarning
+from zarr_vectors.exceptions import ArrayError, DamagedDataError, ZVDeprecationWarning
 from zarr_vectors.spatial.boundary import chunk_local_to_global_offsets
 from zarr_vectors.spatial.chunking import assign_chunks
 from zarr_vectors.typing import ChunkCoords, ObjectManifest
@@ -485,6 +485,8 @@ class ZVWriter:
             try:
                 vmeta = self._group.read_array_meta("vertices")
                 dtype = np.dtype(vmeta.get("dtype", "float32"))
+            except DamagedDataError:
+                raise
             except Exception:
                 dtype = np.float32
         dtype = np.dtype(dtype)
@@ -645,6 +647,8 @@ class ZVWriter:
         try:
             existing_meta = self._group.read_array_meta("object_index")
             self._pending_sid_ndim = int(existing_meta.get("sid_ndim", ndim))
+        except DamagedDataError:
+            raise
         except Exception:
             # No pre-existing object_index — fall back to chunk-key arity
             # discovered from results.
@@ -677,6 +681,8 @@ class ZVWriter:
         if group.array_exists(VERTEX_ATTRIBUTES):
             try:
                 names = sorted(group[VERTEX_ATTRIBUTES].children())
+            except DamagedDataError:
+                raise
             except Exception:
                 names = []
         given = dict(vertex_attributes or {})
@@ -776,6 +782,8 @@ class ZVWriter:
         # learn a number already written down.
         try:
             n_existing = object_count(self._group)
+        except DamagedDataError:
+            raise
         except Exception:
             return 0
         existing_pending = self._pending_manifests
@@ -929,6 +937,8 @@ def _safe_read_chunk_vertices(
         return []
     try:
         return read_chunk_vertices(level_group, cc, dtype=dtype, ndim=ndim)
+    except DamagedDataError:
+        raise
     except Exception:
         return []
 

@@ -53,7 +53,7 @@ from zarr_vectors.constants import (
 from zarr_vectors.core.arrays import FRAGMENT_OWNER_ATTR
 from zarr_vectors.core.metadata import VACUUM_PENDING_KEY
 from zarr_vectors.core.store import update_level_metadata
-from zarr_vectors.exceptions import EditError
+from zarr_vectors.exceptions import DamagedDataError, EditError
 from zarr_vectors.ops.change_set import VacuumReport
 
 if TYPE_CHECKING:
@@ -337,6 +337,8 @@ def _report_unreferenced_fragments(
         level_group = get_resolution_level(root, level)
         try:
             owners = build_fragment_owner_column(level_group)
+        except DamagedDataError:
+            raise
         except Exception:
             continue
         for cc, column in sorted(owners.items()):

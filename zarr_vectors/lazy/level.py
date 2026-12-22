@@ -12,6 +12,7 @@ from zarr_vectors.constants import VERTEX_ATTRIBUTES
 from zarr_vectors.core.arrays import list_chunk_keys, vertices_dtype
 from zarr_vectors.core.metadata import LevelMetadata, RootMetadata
 from zarr_vectors.core.store import FsGroup
+from zarr_vectors.exceptions import DamagedDataError
 from zarr_vectors.lazy.arrays import ZVAttributeCollection, ZVObjectIndex, ZVVertexCollection
 from zarr_vectors.typing import ChunkCoords
 
@@ -207,6 +208,8 @@ class ZVLevel:
             return np.flatnonzero(object_present_mask(self._group)).astype(
                 np.int64,
             )
+        except DamagedDataError:
+            raise
         except Exception:
             return np.zeros(0, dtype=np.int64)
 
@@ -243,6 +246,8 @@ class ZVLevel:
                 groups.extend(
                     read_chunk_vertices(self._group, cc, ndim=ndim)
                 )
+            except DamagedDataError:
+                raise
             except Exception:
                 continue
         return groups
@@ -421,6 +426,8 @@ class _AttributeAccessor(Mapping):
             return []
         try:
             return list(group[VERTEX_ATTRIBUTES].children())
+        except DamagedDataError:
+            raise
         except Exception:
             return []
 

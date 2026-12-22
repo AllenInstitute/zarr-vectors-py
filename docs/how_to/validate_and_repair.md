@@ -49,11 +49,24 @@ first problem, not every problem. `zarr_vectors.validate.validate(store,
 level=...)` does the same for a path, a URL or an open store group, and `zvtools validate STORE --level N` (from
 `zarr-vectors-tools`) does it from the shell.
 
+A changed byte in a chunk that still decodes gives wrong numbers, which neither
+reading nor validation can tell from right ones. For data that is copied around
+or kept for long, store a checksum with each chunk. It costs 4 bytes a chunk, and
+a chunk that does not match raises `DamagedDataError`:
+
+```python
+zv.Layout(cells=5, compression=[
+    {"name": "zstd", "configuration": {"level": 0, "checksum": True}},
+])
+```
+
 ## Repair a store
 
 | Problem | How it shows | Fix |
 |---|---|---|
 | The store was written by 0.9.x | `UnsupportedFormatVersionError` on open, naming the migration | `zarr_vectors.building.migrate_metadata_0_10(path)` rewrites the metadata in place; safe to rerun. See [Migrating from 0.9.x](../spec/layout/root_metadata.md#migrating-from-09x) |
+| A chunk or a `zarr.json` is damaged | reads raise `DamagedDataError`, naming the array and chunk | Restore that object from a copy, or write the level again from source |
+| An array lost its `zarr.json` | `0/vertex_attributes/<name> metadata cannot be read: it holds data but has no zarr.json` | As above |
 | A required array is missing | `0/vertices/ missing` | Write the level again from source |
 | A root metadata field is wrong | errors naming the field, such as `chunk_shape has 2 dims, expected 3` | `update_root_metadata(root, field=...)` rewrites only the fields you pass; `update_level_metadata` for a level |
 | `arrays_present` misses arrays on disk | readers do not see the array; validation is silent | `refresh_arrays_present(level)` |

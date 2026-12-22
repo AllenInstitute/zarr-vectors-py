@@ -31,7 +31,7 @@ import numpy as np
 import numpy.typing as npt
 
 from zarr_vectors.constants import FRAGMENT_ATTRIBUTES, OBJECT_ATTRIBUTES
-from zarr_vectors.exceptions import EditError
+from zarr_vectors.exceptions import DamagedDataError, EditError
 from zarr_vectors.ops.change_set import link_cell
 from zarr_vectors.ops.refs import (
     AttributeRef,
@@ -205,6 +205,8 @@ def _ensure_object_attribute_array(
     try:
         read_object_attributes(level_group, name)
         return  # already exists
+    except DamagedDataError:
+        raise
     except Exception:
         pass
 

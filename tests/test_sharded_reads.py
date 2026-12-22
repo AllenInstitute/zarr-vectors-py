@@ -19,6 +19,7 @@ from zarr_vectors.core import _batch_reader
 from zarr_vectors.core.arrays import list_chunk_keys
 from zarr_vectors.core.cells import read_cells
 from zarr_vectors.core.store import get_resolution_level, open_store
+from zarr_vectors.exceptions import DamagedDataError
 from zarr_vectors.types.points import write_points
 
 
@@ -97,7 +98,7 @@ def test_a_shard_whose_index_fails_its_checksum(tmp_path):
     plan = [p for p in _plan(lg) if p[0] == "vertices"]
     good = _batch_reader.flush_prefetch(lg.zarr_group, plan, tolerant=True)
     assert "0.0.0" not in good and good  # that shard's cells, only, are left out
-    with pytest.raises(ValueError, match="crc32c"):
+    with pytest.raises(DamagedDataError, match="vertices chunk 0.0.0.*crc32c"):
         _batch_reader.flush_prefetch(lg.zarr_group, plan)
     batch = read_cells(lg, np.asarray(list_chunk_keys(lg)), ["vertices"])
     assert {e.chunk_key for e in batch.errors} >= {"0.0.0"}

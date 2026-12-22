@@ -154,7 +154,7 @@ class TestAxesMetadata:
 
     def test_validate_axes_too_few(self) -> None:
         try:
-            validate_axes([{"name": "x", "type": "space", "unit": "um"}])
+            validate_axes([{"name": "t", "type": "time", "unit": "s"}])
             assert False
         except MetadataError:
             pass
@@ -707,7 +707,7 @@ class TestStoreInfo:
         write_parametric_types(root, [PARAMETRIC_PLANE])
 
         info = store_info(root)
-        assert info["zv_version"].startswith("0.10")
+        assert info["zv_version"].startswith("0.11")
         assert info["geometry_types"] == ["point_cloud", "skeleton"]
         assert info["chunk_shape"] == [100.0, 100.0, 100.0]
         assert len(info["levels"]) == 1

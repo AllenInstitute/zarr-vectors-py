@@ -37,6 +37,7 @@ from zarr_vectors.constants import (
     VERTICES,
 )
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._damage import reading_metadata
 from zarr_vectors.core._zarr_compat import UnstableSpecificationWarning
 
 # Group, not FsGroup: FsGroup is a no-op subclass that create_store and
@@ -86,7 +87,7 @@ from zarr_vectors.encoding.ragged import (
     encode_ragged_floats,
     encode_ragged_ints,
 )
-from zarr_vectors.exceptions import ArrayError, MetadataError, StoreError
+from zarr_vectors.exceptions import ArrayError, DamagedDataError, MetadataError, StoreError
 from zarr_vectors.typing import (
     ChunkCoords,
     CrossChunkLink,
@@ -634,12 +635,16 @@ def _derive_level_scales(
         try:
             get_resolution_level(root_group, target_idx)
             trg_meta = read_level_metadata(root_group, target_idx)
+        except DamagedDataError:
+            raise
         except Exception:
             # Target level not written yet (pyramid still being built):
             # fall back to the source's own scale, which is correct
             # whenever the pyramid is uniform.
             return scale_src, scale_src
         return scale_src, chunk_scale_from_root(root_meta, trg_meta)
+    except DamagedDataError:
+        raise
     except Exception:
         try:
             ndim_fallback
@@ -2965,6 +2970,8 @@ def _index_layout_for_write(level_group: Group, requested: str | None = None) ->
 def _index_sid_ndim(level_group: Group) -> int:
     try:
         meta = level_group.read_array_meta(OBJECT_INDEX) or {}
+    except DamagedDataError:
+        raise
     except Exception:
         meta = {}
     if meta.get("sid_ndim") is not None:
@@ -5641,6 +5648,8 @@ def vertices_dtype(level_group: Group) -> np.dtype:
     try:
         vmeta = level_group.read_array_meta(VERTICES) or {}
         return np.dtype(vmeta.get("dtype", "float32"))
+    except DamagedDataError:
+        raise
     except Exception:
         return np.dtype(np.float32)
 
@@ -5741,6 +5750,8 @@ def _read_chunk_buffer(
     ]):
         try:
             raw = level_group.read_bytes(VERTICES, key)
+        except DamagedDataError:
+            raise
         except Exception as e:
             raise ArrayError(f"Cannot read vertices chunk {key}: {e}") from e
 
@@ -5763,6 +5774,8 @@ def _partition_rows(
     """
     table = fi.ranges()
     if table is not None:
+        if len(table) and int(table.sum(axis=1).max()) > len(full):
+            raise _rows_out_of_range(len(full))
         return [
             full[start : start + count]
             for start, count in zip(table[:, 0].tolist(), table[:, 1].tolist())
@@ -5782,8 +5795,19 @@ def fragment_rows(
     """
     if fi.is_range(f):
         start, count = fi.range(f)
+        if start + count > len(full):
+            raise _rows_out_of_range(len(full))
         return full[start : start + count]
-    return full[fi.indices(f)]
+    try:
+        return full[fi.indices(f)]
+    except IndexError:
+        raise _rows_out_of_range(len(full)) from None
+
+
+def _rows_out_of_range(n: int) -> DamagedDataError:
+    return DamagedDataError(
+        f"a {VERTEX_FRAGMENTS} chunk names rows past the {n} its chunk holds"
+    )
 
 
 def attribute_buffer(
@@ -5858,6 +5882,8 @@ def read_chunk_attribute_rows(
     ]):
         try:
             raw = level_group.read_bytes(full_name, key)
+        except DamagedDataError:
+            raise
         except Exception as e:
             raise ArrayError(
                 f"Cannot read attribute '{attr_name}' chunk {key}: {e}"
@@ -6120,6 +6146,8 @@ def read_chunk_vertex_rows(
     ]):
         try:
             raw = level_group.read_bytes(VERTICES, key)
+        except DamagedDataError:
+            raise
         except Exception as e:
             raise ArrayError(f"Cannot read vertices chunk {key}: {e}") from e
 
@@ -6390,6 +6418,8 @@ def read_chunk_links(
     with _maybe_batched_reads(level_group, plan):
         try:
             raw = level_group.read_bytes(full_name, key)
+        except DamagedDataError:
+            raise
         except Exception as e:
             raise ArrayError(
                 f"Cannot read links chunk {key} (delta={format_delta(delta)}, "
@@ -6480,6 +6510,8 @@ def read_chunk_link_fragment(
         ]):
             try:
                 raw = level_group.read_bytes(full_name, key)
+            except DamagedDataError:
+                raise
             except Exception as e:
                 raise ArrayError(
                     f"Cannot read links chunk {key} (delta=0): {e}"
@@ -6552,10 +6584,15 @@ def _resolve_attribute_layout(
     """
     try:
         meta = level_group.read_array_meta(full_name) or {}
+    except DamagedDataError:
+        raise
     except Exception:
         meta = {}
 
     stamped_dtype = meta.get("dtype")
+    if stamped_dtype:
+        with reading_metadata(full_name):
+            np.dtype(stamped_dtype)
     if dtype is None:
         resolved_dtype = np.dtype(stamped_dtype or np.float32)
     else:
@@ -6636,6 +6673,8 @@ def read_chunk_attributes(
     ]):
         try:
             raw = level_group.read_bytes(full_name, key)
+        except DamagedDataError:
+            raise
         except Exception as e:
             raise ArrayError(
                 f"Cannot read attribute '{attr_name}' chunk {key}: {e}"
@@ -6722,6 +6761,8 @@ def read_attribute_fragment(
         ]):
             try:
                 raw = level_group.read_bytes(full_name, key)
+            except DamagedDataError:
+                raise
             except Exception as e:
                 raise ArrayError(
                     f"Cannot read attribute '{attr_name}' chunk {key}: {e}"
@@ -6816,6 +6857,8 @@ def read_chunk_fragment_attributes(
             )
         try:
             raw = level_group.read_bytes(full_name, key)
+        except DamagedDataError:
+            raise
         except Exception as e:
             raise ArrayError(
                 f"Cannot read fragment_attribute '{attr_name}' chunk {key}: {e}"
@@ -6900,6 +6943,8 @@ def read_chunk_link_attributes(
 
     try:
         raw = level_group.read_bytes(full_name, key)
+    except DamagedDataError:
+        raise
     except Exception as e:
         raise ArrayError(
             f"Cannot read link attribute '{attr_name}' chunk {key} "
@@ -6947,6 +6992,8 @@ def _infer_vert_ndim(level_group: Group) -> int:
         axes = zv.get("axes") or []
         if axes:
             return len(axes)
+    except DamagedDataError:
+        raise
     except Exception:
         pass
     return 3
@@ -7193,6 +7240,8 @@ def read_fragment_owners(
         column = read_chunk_fragment_attributes(
             level_group, FRAGMENT_OWNER_ATTR, chunk_coords, dtype=np.int64,
         )
+    except DamagedDataError:
+        raise
     except Exception:
         return None
     if column is None or int(fragment_index) >= len(column):
@@ -7338,12 +7387,16 @@ def read_object_id_table(level_group: Group) -> npt.NDArray[np.int64] | None:
     """
     try:
         meta = level_group.read_array_meta(OBJECT_INDEX)
+    except DamagedDataError:
+        raise
     except Exception:
         return None
     if meta.get("layout") not in (OBJECT_INDEX_LAYOUT_V2, _LAYOUT_DENSE):
         return None
     try:
         table = level_group.read_array(f"{OBJECT_INDEX}/{OBJECT_IDS_ARRAY}")
+    except DamagedDataError:
+        raise
     except Exception:
         return None
     return np.asarray(table, dtype=np.int64)
@@ -7406,6 +7459,8 @@ def _object_id_lookup(level_group: Group) -> tuple[Any, ...] | None:
     result: tuple[Any, ...] | None = None
     try:
         meta = level_group.read_array_meta(OBJECT_INDEX)
+    except DamagedDataError:
+        raise
     except Exception:
         meta = {}
     node = None
@@ -7414,6 +7469,8 @@ def _object_id_lookup(level_group: Group) -> tuple[Any, ...] | None:
     ):
         try:
             node = level_group._require_array_node(f"{OBJECT_INDEX}/{OBJECT_IDS_ARRAY}")
+        except DamagedDataError:
+            raise
         except Exception:
             node = None
     if node is not None and _id_table_is_identity(level_group, meta, node):
@@ -7504,6 +7561,8 @@ def object_row_count(level_group: Group) -> int:
     """How many manifest rows this level holds."""
     try:
         meta = level_group.read_array_meta(OBJECT_INDEX)
+    except DamagedDataError:
+        raise
     except Exception:
         return 0
     return int(meta.get("num_objects", 0) or 0)
@@ -7513,6 +7572,8 @@ def object_count(level_group: Group) -> int:
     """How many objects this level declares, without decoding any of them."""
     try:
         meta = level_group.read_array_meta(OBJECT_INDEX)
+    except DamagedDataError:
+        raise
     except Exception:
         return 0
     return int(meta.get("num_objects", 0) or 0)
@@ -7557,6 +7618,8 @@ def object_present_count(level_group: Group) -> int:
     """
     try:
         meta = level_group.read_array_meta(OBJECT_INDEX)
+    except DamagedDataError:
+        raise
     except Exception:
         return 0
     stamped = meta.get("num_present")
@@ -7814,6 +7877,10 @@ def _link_cell_rows(
         # Intra-chunk at delta 0: flat concatenation, group bounds in the
         # link_fragments sidecar.  A cell-wide read wants every row, so
         # the sidecar is not consulted.
+        if len(blob) % (cell_dtype.itemsize * ncols):
+            raise DamagedDataError(
+                f"a link cell of {len(blob)} bytes is not whole rows of {ncols} {cell_dtype}"
+            )
         return (
             np.frombuffer(blob, dtype=cell_dtype)
             .reshape(-1, ncols)
@@ -8895,6 +8962,8 @@ def _list_deltas_under(level_group: Group, group_path: str) -> list[int]:
         return []
     try:
         sub = level_group[group_path]
+    except DamagedDataError:
+        raise
     except Exception:
         return []
     deltas: list[int] = []
@@ -9236,8 +9305,29 @@ def read_vertex_fragment_index(
     ``vertices/<chunk>`` partition into fragments.
     """
     key = _chunk_key(chunk_coords)
-    raw = level_group.read_bytes(VERTEX_FRAGMENTS, key)
-    return decode_fragments(raw)
+    try:
+        raw = level_group.read_bytes(VERTEX_FRAGMENTS, key)
+    except StoreError as e:
+        if level_group.chunk_exists(VERTICES, key):
+            raise DamagedDataError(
+                f"{level_group._full_path(VERTEX_FRAGMENTS)} chunk {key} is missing, "
+                "but its rows are stored"
+            ) from e
+        raise
+    if not raw and not level_group.chunk_exists(VERTICES, key):
+        raise ArrayError(f"{VERTEX_FRAGMENTS}: no cell {key}")
+    return _decode_index(level_group, VERTEX_FRAGMENTS, key, raw)
+
+
+def _decode_index(level_group: Group, name: str, key: str, raw: bytes) -> ChunkFragmentIndex:
+    """Decode a fragment index that has to be there."""
+    try:
+        return decode_fragments(raw)
+    except ArrayError as e:
+        where = f"{level_group._full_path(name)} chunk {key}"
+        raise DamagedDataError(
+            f"{where} is damaged: {e}" if raw else f"{where} is missing, but its rows are stored"
+        ) from e
 
 
 def read_link_fragment_index(

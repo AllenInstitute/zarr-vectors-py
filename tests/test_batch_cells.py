@@ -21,6 +21,7 @@ import zarr_vectors as zv
 from zarr_vectors.core import _batch_reader, _cells_on_disk
 from zarr_vectors.core.arrays import list_chunk_keys
 from zarr_vectors.core.store import get_resolution_level, open_store
+from zarr_vectors.exceptions import DamagedDataError
 from zarr_vectors.types.points import write_points
 
 try:
@@ -164,7 +165,7 @@ def test_a_shard_index_that_fails_its_checksum(tmp_path, monkeypatch, ranges):
     )
     assert on == off and "0.0.0" not in on and on
     _on(monkeypatch, True)
-    with pytest.raises(ValueError, match="crc32c"):
+    with pytest.raises(DamagedDataError, match="vertices chunk 0.0.0.*crc32c"):
         _batch_reader.flush_prefetch(lg.zarr_group, plan)
 
 

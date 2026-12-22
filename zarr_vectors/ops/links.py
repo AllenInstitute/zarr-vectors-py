@@ -53,7 +53,7 @@ from zarr_vectors.constants import (
     LINKS_IMPLICIT_SEQUENTIAL,
 )
 from zarr_vectors.core._journal import all_or_nothing, journalled
-from zarr_vectors.exceptions import EditError
+from zarr_vectors.exceptions import DamagedDataError, EditError
 from zarr_vectors.ops.change_set import LinkCell, link_cell
 from zarr_vectors.ops.refs import LinkRef
 from zarr_vectors.typing import ChunkCoords
@@ -621,6 +621,8 @@ def materialise_object_links_explicit(
     for cc, new_rows in grouped_writes.items():
         try:
             current_groups = read_chunk_links(level_group, cc, delta=0)
+        except DamagedDataError:
+            raise
         except Exception:
             # No link array yet at this chunk — start with one empty
             # group per fragment.
@@ -803,6 +805,8 @@ def reorder_vertices_implicit(
                 chunk_links_cache[cc] = read_chunk_links(
                     level_group, cc, delta=0,
                 )
+            except DamagedDataError:
+                raise
             except Exception:
                 chunk_links_cache[cc] = []
         return chunk_links_cache[cc]
@@ -1129,6 +1133,8 @@ def reorder_vertices_implicit(
                 fa = _read_chunk_fragment_attributes_safe(
                     level_group, fname, cc,
                 )
+            except DamagedDataError:
+                raise
             except Exception:
                 continue
             if fa is None or fa.shape[0] == 0:
@@ -1166,6 +1172,8 @@ def reorder_vertices_implicit(
                         level_group, fname, cc, len(old_link_groups),
                     )
                 )
+            except DamagedDataError:
+                raise
             except Exception:
                 per_fragment_link_attr_rows[fname] = None
 
@@ -1252,6 +1260,8 @@ def reorder_vertices_implicit(
             ccl_attrs[fname] = read_link_attributes(
                 level_group, fname, delta=0,
             )
+        except DamagedDataError:
+            raise
         except Exception:
             ccl_attrs[fname] = None
         new_ccl_attr_rows[fname] = []
@@ -1472,6 +1482,8 @@ def _list_fragment_attribute_names(level_group) -> list:
     from zarr_vectors.constants import FRAGMENT_ATTRIBUTES
     try:
         g = level_group.zarr_group.get(FRAGMENT_ATTRIBUTES)
+    except DamagedDataError:
+        raise
     except Exception:
         return []
     if g is None:
@@ -1479,9 +1491,13 @@ def _list_fragment_attribute_names(level_group) -> list:
     try:
         # fragment_attributes/<name> are single vlen arrays.
         return sorted(set(g.array_keys()) | set(g.group_keys()))
+    except DamagedDataError:
+        raise
     except Exception:
         try:
             return sorted([k for k in g.keys()])
+        except DamagedDataError:
+            raise
         except Exception:
             return []
 
@@ -1496,6 +1512,8 @@ def _list_link_attribute_names(level_group, *, delta: int = 0) -> list:
     from zarr_vectors.core.paths import format_delta
     try:
         g = level_group.zarr_group.get(LINK_ATTRIBUTES)
+    except DamagedDataError:
+        raise
     except Exception:
         return []
     if g is None:
@@ -1513,8 +1531,12 @@ def _list_link_attribute_names(level_group, *, delta: int = 0) -> list:
                 delta_children = set(sub.array_keys()) | set(sub.group_keys())
                 if segment in delta_children:
                     names.append(name)
+            except DamagedDataError:
+                raise
             except Exception:
                 continue
+    except DamagedDataError:
+        raise
     except Exception:
         return []
     return names
@@ -1524,6 +1546,8 @@ def _read_chunk_fragment_attributes_safe(level_group, attr_name, cc):
     from zarr_vectors.core.arrays import read_chunk_fragment_attributes
     try:
         return read_chunk_fragment_attributes(level_group, attr_name, cc)
+    except DamagedDataError:
+        raise
     except Exception:
         return None
 
@@ -1534,6 +1558,8 @@ def _read_chunk_link_attribute_groups(level_group, attr_name, cc, n_groups):
         arr = read_chunk_link_attributes(
             level_group, attr_name, cc, delta=0,
         )
+    except DamagedDataError:
+        raise
     except Exception:
         return None
     # arr is the full per-chunk attribute array; the caller cares about
@@ -1544,6 +1570,8 @@ def _read_chunk_link_attribute_groups(level_group, attr_name, cc, n_groups):
     try:
         from zarr_vectors.core.arrays import read_link_fragment_index
         lfi = read_link_fragment_index(level_group, cc)
+    except DamagedDataError:
+        raise
     except Exception:
         return [arr]
     groups: list = []
@@ -1624,6 +1652,8 @@ def _auto_materialise_to_explicit(
         level_group = get_resolution_level(root, level)
         try:
             ids, manifests = read_object_manifest_rows(level_group)
+        except DamagedDataError:
+            raise
         except Exception:
             ids, manifests = np.zeros(0, dtype=np.int64), []
         n_added = 0

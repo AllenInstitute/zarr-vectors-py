@@ -41,6 +41,7 @@ from zarr.abc.codec import BytesBytesCodec
 
 from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core._concurrency import gather
+from zarr_vectors.core._damage import reading_cell, reading_metadata
 
 # Leaf module (no other zarr_vectors imports), so importing it here does
 # not reintroduce the import cycle this module otherwise avoids.
@@ -159,6 +160,11 @@ def _as_async_array(node: Any) -> Any:
     return async_array(node) if isinstance(node, zarr.Array) else node
 
 
+async def _named_cell(node: Any, array_name: str, chunk_key: str) -> bytes | None:
+    with reading_cell(f"{array_name} chunk {chunk_key}"):
+        return await _async_get_sharded_cell(node, chunk_key)
+
+
 async def _gather_plan(
     async_group: Any,
     plan: list[tuple[str, list[str]]],
@@ -195,7 +201,8 @@ async def _gather_plan(
             nodes[array_name] = _as_async_array(hit)
             continue
         try:
-            nodes[array_name] = await async_group.getitem(array_name)
+            with reading_metadata(array_name):
+                nodes[array_name] = await async_group.getitem(array_name)
         except KeyError:
             nodes[array_name] = None
 
@@ -209,7 +216,7 @@ async def _gather_plan(
             continue
         for chunk_key in chunk_keys:
             flat.append((array_name, chunk_key))
-            tasks.append(_async_get_sharded_cell(node, chunk_key))
+            tasks.append(_named_cell(node, array_name, chunk_key))
 
     if not tasks:
         return {}
@@ -418,7 +425,8 @@ def _direct_read(spec: _DirectSpec, chunk_key: str) -> bytes | None:
     path = _direct_path(spec, chunk_key)
     if path is None:
         return None
-    return _decode_direct(spec, _read_file(path))
+    with reading_cell(f"{spec.root} chunk {chunk_key}"):
+        return _decode_direct(spec, _read_file(path))
 
 
 def direct_elements(node: Any, indices: Any) -> np.ndarray | None:
@@ -478,9 +486,10 @@ def direct_elements(node: Any, indices: Any) -> np.ndarray | None:
         if raw is None:
             return None
         buffer = _BUFFER_PROTOTYPE.buffer.from_bytes(raw)
-        for codec in reversed(bytes_codecs):
-            buffer = codec._decode_sync(buffer, spec)
-        values = serializer._decode_sync(buffer, spec).as_numpy_array()
+        with reading_cell(f"{node.path} chunk {c}"):
+            for codec in reversed(bytes_codecs):
+                buffer = codec._decode_sync(buffer, spec)
+            values = serializer._decode_sync(buffer, spec).as_numpy_array()
         if values.shape != (rows,):
             return None
         at = chunk_of == c
@@ -640,7 +649,8 @@ def _direct_read_plan(
         if isinstance(data, Exception):
             # Tolerant: the cell is left out, and its sync read raises.
             if not tolerant:
-                raise data
+                with reading_cell(f"{array_name} chunk {chunk_key}"):
+                    raise data
             continue
         if data is not None:
             out[(array_name, chunk_key)] = data
@@ -890,9 +900,10 @@ def _sharded_read_plan(
                 if isinstance(raw, Exception):
                     raise raw
                 data = _decode_direct(spec, raw)
-            except Exception:
+            except Exception as exc:
                 if not tolerant:
-                    raise
+                    with reading_cell(f"{array_name} chunk {chunk_key}"):
+                        raise exc
                 continue
             if data is not None:
                 out[(array_name, chunk_key)] = data
@@ -997,9 +1008,10 @@ def _sharded_read_batched(
                 if b > len(view):
                     raise ValueError("short read")
                 data = _decode_direct(spec, bytes(view[a:b]))
-            except Exception:
+            except Exception as exc:
                 if not tolerant:
-                    raise
+                    with reading_cell(f"{array_name} chunk {chunk_key}"):
+                        raise exc
                 continue
             if data is not None:
                 out[(array_name, chunk_key)] = data

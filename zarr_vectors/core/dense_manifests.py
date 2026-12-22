@@ -19,7 +19,7 @@ import numpy.typing as npt
 from zarr_vectors.constants import OBJECT_INDEX
 from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core._zarr_compat import async_array
-from zarr_vectors.exceptions import ArrayError
+from zarr_vectors.exceptions import ArrayError, DamagedDataError
 
 if TYPE_CHECKING:  # pragma: no cover
     from zarr_vectors.core.group import Group
@@ -100,6 +100,8 @@ def is_dense(level_group: Group, meta: dict[str, Any] | None = None) -> bool:
     if meta is None:
         try:
             meta = level_group.read_array_meta(OBJECT_INDEX) or {}
+        except DamagedDataError:
+            raise
         except Exception:
             meta = {}
     if meta.get("layout") == OBJECT_INDEX_LAYOUT_DENSE:
@@ -118,6 +120,8 @@ def store_default(level_group: Group) -> str:
     try:
         root = Group._from_backend(level_group._backend, "")
         zv = root.attrs.to_dict().get("zarr_vectors") or {}
+    except DamagedDataError:
+        raise
     except Exception:
         return "vlen"
     return "dense" if zv.get("manifest_layout") == "dense" else "vlen"
@@ -165,6 +169,8 @@ def store_block_dtype(level_group: Group) -> np.dtype:
     try:
         root = Group._from_backend(level_group._backend, "")
         zv = root.attrs.to_dict().get("zarr_vectors") or {}
+    except DamagedDataError:
+        raise
     except Exception:
         return np.dtype(np.int64)
     dt = check_block_dtype(zv.get("manifest_block_dtype"))
@@ -566,6 +572,8 @@ def _declare_capability(level_group: Group) -> None:
 
     try:
         root_zarr = open_write_group(level_group._zarr.store, zarr_format=3)
+    except DamagedDataError:
+        raise
     except Exception:  # noqa: BLE001 - nowhere to declare it
         return
     block = root_zarr.attrs.get("zarr_vectors")

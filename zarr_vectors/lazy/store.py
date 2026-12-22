@@ -23,6 +23,7 @@ from zarr_vectors.core.store import (
     read_root_metadata,
     rebind,
 )
+from zarr_vectors.exceptions import DamagedDataError
 from zarr_vectors.lazy.level import ZVLevel
 
 
@@ -110,6 +111,8 @@ class ZVStore:
         try:
             reg = HeaderRegistry(self._root)
             return {fmt: reg.get(fmt) for fmt in reg.available_formats}
+        except DamagedDataError:
+            raise
         except Exception:
             return {}
 
@@ -124,6 +127,8 @@ class ZVStore:
             level_group = get_resolution_level(self._root, level)
             try:
                 level_meta = read_level_metadata(self._root, level)
+            except DamagedDataError:
+                raise
             except Exception:
                 level_meta = None
             self._levels_cache[level] = ZVLevel(
@@ -194,6 +199,8 @@ class ZVStore:
             try:
                 if self[L].has_object(oid):
                     out.append(L)
+            except DamagedDataError:
+                raise
             except Exception:
                 continue
         return out

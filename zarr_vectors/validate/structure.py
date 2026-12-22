@@ -211,7 +211,7 @@ def _check_level(
 
 def _unreadable_nodes(level: Group) -> list[tuple[str, str]]:
     """``(path, error)`` for every node under ``level`` that fails to open
-    (directories that are no node at all are skipped)."""
+    or holds data but no ``zarr.json``: readers take that one for absent."""
     from zarr_vectors.core._zarr_compat import sync
 
     zg = level.zarr_group
@@ -222,6 +222,11 @@ def _unreadable_nodes(level: Group) -> list[tuple[str, str]]:
 
     async def _names(prefix: str) -> list[str]:
         return [n async for n in store.list_dir(prefix)]
+
+    async def _holds_data(prefix: str) -> bool:
+        async for _ in store.list_prefix(prefix):
+            return True
+        return False
 
     def _walk(rel: str) -> None:
         prefix = "/".join(p for p in (base, rel) if p)
@@ -236,6 +241,8 @@ def _unreadable_nodes(level: Group) -> list[tuple[str, str]]:
             try:
                 node = zg[child]
             except KeyError:
+                if sync(_holds_data(f"{prefix}/{raw}/" if prefix else f"{raw}/")):
+                    out.append((child, "it holds data but has no zarr.json"))
                 continue
             except Exception as e:
                 out.append((child, f"{type(e).__name__}: {e}"))

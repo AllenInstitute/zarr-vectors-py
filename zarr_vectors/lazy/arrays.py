@@ -18,6 +18,7 @@ from zarr_vectors.core.arrays import (
     read_chunk_vertices,
 )
 from zarr_vectors.core.store import FsGroup
+from zarr_vectors.exceptions import DamagedDataError
 from zarr_vectors.typing import ChunkCoords
 
 # Try to import dask — graceful fallback if unavailable
@@ -239,6 +240,8 @@ class ZVObjectIndex:
 
         try:
             found, rows = object_rows_for_ids(self._group, [int(object_id)])
+        except DamagedDataError:
+            raise
         except Exception:
             return None
         return int(rows[0]) if found.size else None
@@ -247,6 +250,8 @@ class ZVObjectIndex:
         if self._manifests is None:
             try:
                 self._manifests = read_all_object_manifests(self._group)
+            except DamagedDataError:
+                raise
             except Exception:
                 self._manifests = []
         return self._manifests
@@ -302,6 +307,8 @@ def _read_chunk_all_fragments(
         if not non_empty:
             return np.zeros((0, ndim), dtype=dtype)
         return np.concatenate(non_empty, axis=0)
+    except DamagedDataError:
+        raise
     except Exception:
         return np.zeros((0, ndim), dtype=dtype)
 
@@ -333,6 +340,8 @@ def _read_attribute_chunk(
             md = meta.get("dtype")
             if md:
                 dtype = np.dtype(md)
+        except DamagedDataError:
+            raise
         except Exception:
             pass
 
@@ -344,6 +353,8 @@ def _read_attribute_chunk(
             non_empty = [g for g in groups if len(g) > 0]
             if non_empty:
                 return np.concatenate(non_empty, axis=0)
+        except DamagedDataError:
+            raise
         except Exception:
             pass
 
@@ -356,6 +367,8 @@ def _read_attribute_chunk(
         if ncols > 1:
             arr = arr.reshape(-1, ncols)
         return arr
+    except DamagedDataError:
+        raise
     except Exception:
         return np.array([], dtype=np.float32)
 

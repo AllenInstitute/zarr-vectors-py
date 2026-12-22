@@ -25,7 +25,9 @@ Versioning is described in
 - `Dataset.refresh()`. A dataset opened read-only keeps metadata and shard
   indexes between queries.
 - `ZARR_VECTORS_CONCURRENCY` (default 256) bounds the requests in flight.
-- `exceptions.DamagedDataError`, raised when cells disagree with each other.
+- `exceptions.DamagedDataError`, raised when a stored chunk or `zarr.json` does
+  not decode, or when cells disagree with each other. It names the damaged
+  array and chunk. Before, a truncated chunk raised its codec's own error.
 - `building.consolidate()` writes consolidated metadata.
 - `abfss`, `s3a`, `adl` and other fsspec URL schemes, and `memory://`.
 - `compressor=` on `build_pyramid` and `coarsen_level`. Each level records the
@@ -118,6 +120,16 @@ Versioning is described in
 - A network error while opening a store no longer leads to it being overwritten.
 - Writing to a store with consolidated metadata removes the stale copy first;
   before, chunks could vanish from presence lists and new levels stay hidden.
+- A lost chunk of `vertex_fragments` raises on reading. Its vertices used to be
+  left out without an error.
+- `validate` reports an array that holds data but lost its `zarr.json`. An
+  attribute damaged that way read as absent, and the store passed.
+- An edit that comes to a chunk it cannot decode stops before writing anything.
+- Editing a graph with many cross-chunk links read every link cell once per
+  neighbour direction. Moving 50 vertices of a graph with 40,000 edges took more
+  than 40 s and takes about 3 s.
+- Building a pyramid over `float64` positions on the lower bound could fail with
+  "out of grid", because coarse positions are rounded to `float32`.
 - The first write keeps the compression given to `create()`. `"none"` and
   `"blosc"` were ignored and zstd used.
 - Building a pyramid with small bins no longer holds every empty bin in memory

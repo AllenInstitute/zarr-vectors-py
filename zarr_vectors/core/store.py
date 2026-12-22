@@ -54,6 +54,7 @@ from zarr_vectors.constants import (
     VERTICES,
 )
 from zarr_vectors.core._consolidated import drop_before_next_write, open_write_group
+from zarr_vectors.core._damage import reading_metadata
 from zarr_vectors.core._fork import renew_after_fork
 from zarr_vectors.core.group import Group, check_octree_sharding
 from zarr_vectors.core.metadata import (
@@ -1469,7 +1470,8 @@ def _open_store(
         # zarr-vectors stores are Zarr v3 only; without the format zarr
         # also asks for .zgroup and .zattrs, two failed round trips.
         opener = zarr.open_group if mode == "r" else open_write_group
-        zg = opener(store, mode=zarr_open_mode, zarr_format=3)
+        with reading_metadata(""):
+            zg = opener(store, mode=zarr_open_mode, zarr_format=3)
     except (zarr.errors.GroupNotFoundError, zarr.errors.ContainsArrayError) as e:
         raise StoreError(f"Not a valid ZV store at {path}: {e}") from None
     root = FsGroup.__new__(FsGroup) if isinstance(store, LocalStore) else Group.__new__(Group)

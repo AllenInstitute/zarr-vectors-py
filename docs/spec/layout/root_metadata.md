@@ -113,6 +113,20 @@ Written when set; a reader uses the default when absent:
 There is no `crs` key. A coordinate reference system is the root
 attribute `proj:projjson`; see below.
 
+### Unfinished edits
+
+Two root attributes sit beside the `zarr_vectors` object, not in it. Work is
+unfinished while one of them is set; absent and `false` mean the same:
+
+| Attribute | Meaning |
+|-----------|---------|
+| `zarr_vectors_edit_pending` | An edit was saved in the root array `_edit_journal` and is not fully applied. The arrays may disagree with each other. Opening the store for writing with this package applies the rest and removes both |
+| `zarr_vectors_vacuum_pending` | `vacuum` was interrupted. Run it again to finish |
+
+A reader that finds either should warn, and a writer that cannot finish the work
+should refuse to write. An `_edit_journal` array without the attribute is a
+leftover and can be ignored or deleted.
+
 ### Capability tokens
 
 | Token | Added when |

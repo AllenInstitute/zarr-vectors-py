@@ -10,7 +10,7 @@ import pytest
 
 import zarr_vectors as zv
 from zarr_vectors.core.store import get_resolution_level, open_store
-from zarr_vectors.exceptions import StoreError
+from zarr_vectors.exceptions import DamagedDataError
 from zarr_vectors.types.lines import write_lines
 from zarr_vectors.types.points import write_points
 from zarr_vectors.types.polylines import write_polylines
@@ -58,7 +58,7 @@ def test_disagreeing_cells_raise(tmp_path, write, selection, array):
     path = str(tmp_path / "s")
     write(path)
     key = _shorten(path, array)
-    with pytest.raises(StoreError, match=rf"level 0: .*chunk {key}"):
+    with pytest.raises(DamagedDataError, match=rf"level 0: .*chunk {key}"):
         zv.open(path).read(**SELECTIONS[selection], attributes=["a"])
 
 
@@ -67,7 +67,7 @@ def test_a_level_that_lost_its_vertices_raises(tmp_path, selection):
     path = tmp_path / "s"
     _points(str(path))
     shutil.rmtree(path / "0" / "vertices")
-    with pytest.raises(StoreError, match="level 0: .*no vertices array"):
+    with pytest.raises(DamagedDataError, match="level 0: .*no vertices array"):
         zv.open(str(path)).read(**SELECTIONS[selection])
 
 
@@ -80,5 +80,5 @@ def test_a_cell_claiming_many_items_is_refused_before_decoding(tmp_path):
     cell.write_bytes((1_000_000).to_bytes(4, "little") + cell.read_bytes()[4:])
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        with pytest.raises(StoreError, match="not one vlen item"):
+        with pytest.raises(DamagedDataError, match="not one vlen item"):
             zv.open(str(path)).read()

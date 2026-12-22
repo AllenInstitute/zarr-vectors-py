@@ -25,6 +25,7 @@ from zarr_vectors.core.arrays import (
 )
 from zarr_vectors.core.metadata import LevelMetadata, RootMetadata
 from zarr_vectors.core.store import FsGroup
+from zarr_vectors.exceptions import DamagedDataError
 from zarr_vectors.typing import BinCoords, ChunkCoords
 
 try:
@@ -177,6 +178,8 @@ class ZVView:
                 try:
                     members = read_group_object_ids(self._group, gid)
                     resolved.update(members)
+                except DamagedDataError:
+                    raise
                 except Exception:
                     pass
             new_spec.target_object_ids = resolved
@@ -221,6 +224,8 @@ class ZVView:
                 verts_list = read_object_vertices(
                     self._group, oid, dtype=dtype, ndim=ndim,
                 )
+            except DamagedDataError:
+                raise
             except Exception:
                 continue
             for fragment in verts_list:
@@ -262,6 +267,8 @@ class ZVView:
         for ck in active_chunks:
             try:
                 groups = read_chunk_vertices(self._group, ck, dtype=dtype, ndim=ndim)
+            except DamagedDataError:
+                raise
             except Exception:
                 continue
             all_positions.extend(g for g in groups if len(g) > 0)
@@ -333,6 +340,8 @@ class ZVPolylineCollection:
         if self._manifests is None:
             try:
                 self._manifests = read_all_object_manifests(self._group)
+            except DamagedDataError:
+                raise
             except Exception:
                 self._manifests = []
         return self._manifests
@@ -499,6 +508,8 @@ def _read_polyline(
         if not non_empty:
             return np.zeros((0, ndim), dtype=dtype)
         return np.concatenate(non_empty, axis=0)
+    except DamagedDataError:
+        raise
     except Exception:
         return np.zeros((0, ndim), dtype=dtype)
 

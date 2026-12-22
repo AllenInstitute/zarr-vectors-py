@@ -65,9 +65,11 @@ from zarr_vectors._engine.fetch import AsyncFetcher
 from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core._concurrency import gather
 from zarr_vectors.core._consolidated import drop_before_next_write
+from zarr_vectors.core._damage import reading_cell, reading_metadata
 from zarr_vectors.core._zarr_compat import async_array, async_group
 from zarr_vectors.core.group import _ABSENT, Group
 from zarr_vectors.core.metadata import check_root_layout, warn_if_unfinished
+from zarr_vectors.exceptions import DamagedDataError
 
 T = TypeVar("T")
 
@@ -142,7 +144,8 @@ async def _resolve_nodes(
         if primed is not None:
             return path, primed
         try:
-            node = await root.getitem(path)
+            with reading_metadata(path):
+                node = await root.getitem(path)
         except KeyError:
             remember(root.store, path, _ABSENT)
             return path, _ABSENT
@@ -287,15 +290,17 @@ async def _fetch_arrays(
         if primed is _ABSENT:
             return path, None
         try:
-            node = (
-                async_array(primed) if isinstance(primed, zarr.Array)
-                else await root.getitem(path)
-            )
+            with reading_metadata(path):
+                node = (
+                    async_array(primed) if isinstance(primed, zarr.Array)
+                    else await root.getitem(path)
+                )
         except KeyError:
             return path, None
         if not isinstance(node, zarr.AsyncArray):
             return path, None
-        return path, await node.getitem(slice(None))
+        with reading_cell(path):
+            return path, await node.getitem(slice(None))
 
     if not paths:
         return {}
@@ -327,7 +332,8 @@ async def _fetch_listings(
             if isinstance(primed, zarr.Group):
                 node = async_group(primed)
             else:
-                node = await root.getitem(path) if path else root
+                with reading_metadata(path):
+                    node = await root.getitem(path) if path else root
         except KeyError:
             remember(root.store, path, _ABSENT)
             return path, []
@@ -340,13 +346,17 @@ async def _fetch_listings(
         try:
             # One pass (each loads every child's zarr.json); children kept.
             names = set()
-            async for name, child in node.members():
-                names.add(name)
-                wrapped = (
-                    zarr.Array(child) if isinstance(child, zarr.AsyncArray)
-                    else zarr.Group(child)
-                )
-                remember(root.store, f"{path}/{name}" if path else name, wrapped)
+            with reading_metadata(f"a node in {path or 'the root'}"):
+                async for name, child in node.members():
+                    names.add(name)
+                    wrapped = (
+                        zarr.Array(child) if isinstance(child, zarr.AsyncArray)
+                        else zarr.Group(child)
+                    )
+                    remember(root.store, f"{path}/{name}" if path else name, wrapped)
+        except DamagedDataError:
+            await _name_damaged_child(root, path)
+            raise
         except Exception:
             return None
         return path, sorted(names)
@@ -355,6 +365,19 @@ async def _fetch_listings(
         return {}
     pairs = await gather(one(p) for p in sorted(paths))
     return {p: v for pv in pairs if pv is not None for p, v in [pv]}
+
+
+async def _name_damaged_child(root: zarr.AsyncGroup, path: str) -> None:
+    """Raise for the damaged node directly under ``path``, if it can be found."""
+    at = root.store_path / path
+    names = [n.rstrip("/") async for n in root.store.list_dir(f"{at.path}/" if at.path else "")]
+    for name in sorted(n for n in names if n != "zarr.json"):
+        child = f"{path}/{name}" if path else name
+        with reading_metadata(child):
+            try:
+                await root.getitem(child)
+            except KeyError:
+                continue
 
 
 async def read_async(

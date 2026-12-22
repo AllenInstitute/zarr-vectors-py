@@ -30,7 +30,7 @@ from zarr_vectors.core.paths import (
     links_group_path,
     parse_offsets,
 )
-from zarr_vectors.exceptions import EditError
+from zarr_vectors.exceptions import DamagedDataError, EditError
 from zarr_vectors.ops.change_set import LinkCell, link_cell
 from zarr_vectors.spatial.boundary import anchor_chunk, apply_perm_inverse
 from zarr_vectors.typing import ChunkCoords, ObjectManifest
@@ -158,6 +158,8 @@ def _owner_column(lg, cc: ChunkCoords) -> npt.NDArray[np.int64] | None:
             lg, FRAGMENT_OWNER_ATTR, cc, dtype=np.int64,
         )).reshape(-1)
         n = read_vertex_fragment_index(lg, cc).num_fragments
+    except DamagedDataError:
+        raise
     except Exception:
         return None
     if len(column) != n or np.any(column == FRAGMENT_OWNER_SHARED):

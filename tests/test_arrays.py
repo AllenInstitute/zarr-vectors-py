@@ -59,7 +59,6 @@ from zarr_vectors.core.arrays import (
 from zarr_vectors.core.paths import (
     intra_offsets,
     link_attributes_path,
-    links_group_path,
 )
 from zarr_vectors.core.store import FsGroup, create_store, get_resolution_level
 from zarr_vectors.encoding.fragments import encode_fragments
@@ -614,9 +613,7 @@ class TestCrossChunkLinks:
         write_links(lg, links, sid_ndim=3)
         # ASCII sorts '+' (0x2b) and '-' (0x2d) before '0' (0x30), so the
         # segment order is "+1.0.0" < "0.0.+1" < "0.0.0" — intra sorts LAST.
-        assert lg[links_group_path(0)].children() == [
-            "+1.0.0", "0.0.+1", "0.0.0",
-        ]
+        assert sorted(lg.link_segments("links/0")) == ["+1.0.0", "0.0.+1", "0.0.0"]
         assert read_links(lg) == [links[1], links[0], links[2]]
 
     def test_2d(self, tmp_path: Path) -> None:

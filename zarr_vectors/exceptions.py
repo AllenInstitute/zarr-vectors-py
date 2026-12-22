@@ -17,8 +17,12 @@ class StoreError(ZVError):
     """Raised when a ZV store cannot be created, opened, or is structurally invalid."""
 
 
-class DamagedDataError(StoreError):
-    """A stored cell or array contradicts what the store says about it."""
+class DamagedDataError(ZVError):
+    """Stored bytes do not decode, or contradict what the store says of them.
+
+    Not a :class:`StoreError`: that one also means "there is no such array",
+    which readers answer with an empty result.
+    """
 
 
 class ShardedPresenceError(StoreError):
