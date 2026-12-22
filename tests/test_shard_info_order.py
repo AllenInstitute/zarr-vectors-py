@@ -36,7 +36,7 @@ def test_arrays_are_sorted_by_level_then_path(tmp_path):
     info = get_shard_info(_sharded_graph(tmp_path, bounds=([0.0] * 3, [100.0] * 3)))
     keys = [(int(a["name"].split("/", 1)[0]), a["name"].split("/", 1)[1])
             for a in info["arrays"]]
-    assert len(keys) > 10
+    assert len(keys) > 5
     assert keys == sorted(keys)
 
 

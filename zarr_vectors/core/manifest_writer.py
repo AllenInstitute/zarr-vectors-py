@@ -454,7 +454,7 @@ class ObjectManifestWriter:
         self._blocks_at += take
 
     def _flush_vlen(self, k: int) -> None:
-        from zarr.errors import UnstableSpecificationWarning
+        from zarr_vectors.core._zarr_compat import UnstableSpecificationWarning
 
         blobs = np.concatenate(self._blob_buf)
         head = blobs[:k]

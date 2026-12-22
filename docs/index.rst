@@ -83,6 +83,7 @@ Where to start
    :hidden:
 
    how_to/choose_chunk_and_bin
+   how_to/performance
    how_to/memory_efficient_writes
    how_to/hpc_pipelines
    how_to/cloud_stores
@@ -99,6 +100,7 @@ Where to start
 
    explanation/concepts
    explanation/faq
+   explanation/versioning
    explanation/comparisons/neuroglancer_precomputed
    explanation/comparisons/ome_zarr
    explanation/comparisons/trx_format

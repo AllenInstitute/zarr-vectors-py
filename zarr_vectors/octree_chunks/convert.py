@@ -590,9 +590,9 @@ def _move(level_group: Any, stage: Any, name: str) -> None:
     """Put ``<level>/<STAGING>/<name>`` where ``<level>/<name>`` was; idempotent across
     a kill (a rename locally; elsewhere copy, record ``moved``, then delete, so a
     partial staged node left by a cut-short delete is never copied again)."""
-    from zarr.core.buffer import default_buffer_prototype
-    from zarr.core.sync import sync
     from zarr.storage import LocalStore
+
+    from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 
     store = level_group.zarr_group.store
     base = level_group.zarr_group.path.strip("/")

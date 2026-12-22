@@ -59,7 +59,7 @@ def _flushes(seed=7, n=3):
                 "n_nodes": rng.integers(1, 9, k).astype(np.int32),
             },
             "link_cc": link_cc,
-            "link_vi": rng.integers(0, 6, (seams, 2)).astype(np.int64),
+            "link_vi": rng.integers(0, 3, (seams, 2)).astype(np.int64),
             "link_w": rng.uniform(0, 1, seams).astype(np.float32),
         }
 

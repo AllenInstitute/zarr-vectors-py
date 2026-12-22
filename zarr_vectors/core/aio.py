@@ -63,6 +63,7 @@ import zarr
 from zarr_vectors._engine.execute import aexecute
 from zarr_vectors._engine.fetch import AsyncFetcher
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._zarr_compat import async_array
 from zarr_vectors.core.group import _ABSENT, Group
 
 T = TypeVar("T")
@@ -272,7 +273,7 @@ async def _fetch_arrays(
             return path, None
         try:
             node = (
-                primed._async_array if isinstance(primed, zarr.Array)
+                async_array(primed) if isinstance(primed, zarr.Array)
                 else await root.getitem(path)
             )
         except KeyError:

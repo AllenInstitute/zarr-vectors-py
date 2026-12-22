@@ -44,9 +44,9 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import numpy.typing as npt
-from zarr.core.sync import sync
 
 from zarr_vectors.constants import VERTEX_ATTRIBUTES, VERTEX_FRAGMENTS, VERTICES
+from zarr_vectors.core._zarr_compat import sync
 from zarr_vectors.core.arrays import (
     _chunk_key,
     _maybe_batched_reads,

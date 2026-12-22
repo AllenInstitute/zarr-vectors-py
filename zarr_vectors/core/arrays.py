@@ -22,7 +22,6 @@ from typing import Any, Literal
 import numpy as np
 import numpy.typing as npt
 from zarr.codecs import VLenBytesCodec
-from zarr.errors import UnstableSpecificationWarning
 
 from zarr_vectors.constants import (
     FRAGMENT_ATTRIBUTES,
@@ -38,6 +37,7 @@ from zarr_vectors.constants import (
     VERTICES,
 )
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._zarr_compat import UnstableSpecificationWarning
 
 # Group, not FsGroup: FsGroup is a no-op subclass that create_store and
 # open_store return only when the backing store happens to be a

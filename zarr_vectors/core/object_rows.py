@@ -102,7 +102,7 @@ def _create_empty(
 ) -> None:
     """Create an array of ``shape`` without writing data (rows read as
     ``fill_value``); ``compressors`` defaults to the write session's."""
-    from zarr.errors import UnstableSpecificationWarning
+    from zarr_vectors.core._zarr_compat import UnstableSpecificationWarning
 
     parent_path, _, leaf = path.rpartition("/")
     parent = (

@@ -39,9 +39,6 @@ import numpy as np
 import zarr
 from numcodecs.vlen import VLenBytes
 from zarr.abc.codec import BytesBytesCodec
-from zarr.core.array_spec import ArraySpec
-from zarr.core.buffer import default_buffer_prototype
-from zarr.core.sync import sync
 
 from zarr_vectors.core import convention as _zvc
 
@@ -52,6 +49,13 @@ from zarr_vectors.core._vlen import (
 )
 from zarr_vectors.core._vlen import (
     region_to_bytes as _vlen_region_to_bytes,
+)
+from zarr_vectors.core._zarr_compat import (
+    ArraySpec,
+    async_array,
+    async_group,
+    default_buffer_prototype,
+    sync,
 )
 
 # The same instance ``zarr.codecs.vlen_utf8.VLenBytesCodec`` decodes
@@ -137,7 +141,7 @@ def _as_async_array(node: Any) -> Any:
     gather needs their async twin.  Anything else passes through so the
     ``isinstance`` check downstream still rejects it.
     """
-    return node._async_array if isinstance(node, zarr.Array) else node
+    return async_array(node) if isinstance(node, zarr.Array) else node
 
 
 async def _gather_plan(
@@ -306,7 +310,7 @@ def _direct_spec(
             shape=tuple(chunk_shape),
             dtype=meta.data_type,
             fill_value=meta.fill_value,
-            config=node._async_array.config,
+            config=async_array(node).config,
             prototype=prototype,
         )
     except Exception:
@@ -440,7 +444,7 @@ def direct_elements(node: Any, indices: Any) -> np.ndarray | None:
             shape=(rows,),
             dtype=meta.data_type,
             fill_value=meta.fill_value,
-            config=node._async_array.config,
+            config=async_array(node).config,
             prototype=_BUFFER_PROTOTYPE,
         )
     except Exception:
@@ -721,7 +725,7 @@ def flush_prefetch(
     cache: dict[tuple[str, str], bytes] = {}
     if gathered:
         cache.update(sync(_gather_plan(
-            zarr_group._async_group, gathered, resolved, tolerant=tolerant,
+            async_group(zarr_group), gathered, resolved, tolerant=tolerant,
         )))
     if sharded:
         cache.update(_sharded_read_plan([
@@ -818,7 +822,7 @@ def _sharded_spec(node: Any) -> _ShardedSpec | None:
             shape=(1,) * len(meta.shape),
             dtype=meta.data_type,
             fill_value=meta.fill_value,
-            config=node._async_array.config,
+            config=async_array(node).config,
             prototype=_BUFFER_PROTOTYPE,
         )
     except Exception:

@@ -33,7 +33,7 @@ after writing a new kind of store.
 |-------|------|--------|-------|------|
 | 1 | Structural | Store opens; root metadata and `ome` node; required nodes exist; per-chunk arrays share one grid rank | metadata | [L1](l1_structural.md) |
 | 2 | Metadata | Root and level attribute values; per-level `chunk_shape` nesting; octree capabilities | metadata | [L2](l2_metadata.md) |
-| 3 | Consistency | Chunks decode; `vertex_count`, `fragments_tile` and `link_fragments_aligned` hold; manifests and links name chunks and fragments that exist | every chunk | [L3](l3_consistency.md) |
+| 3 | Consistency | Every cell decodes with matching row counts; `vertex_count`, `fragments_tile` and `link_fragments_aligned` hold; manifests, links, groups and object attributes agree with what exists | every chunk | [L3](l3_consistency.md) |
 | 4 | Geometry conventions | `links_convention` per geometry type; mesh `link_width`; links in point clouds | metadata | [below](#level-4-geometry-conventions) |
 | 5 | Pyramid | Level numbering; vertex counts per level; `object_sparsity` | metadata; every chunk of a level without `vertex_count` | [below](#level-5-pyramid) |
 

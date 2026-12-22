@@ -23,8 +23,10 @@ chunk cells.
 
 ## Introduction
 
-Every array uses only codecs that zarr-python 3 provides (`zarr>=3.0`,
-`numcodecs>=0.12`), so a generic Zarr reader can decode every cell.
+Every array uses only codecs that zarr-python 3 provides (`zarr>=3.1.6`,
+`numcodecs>=0.12`). The per-chunk cells, and some object arrays, have the
+data type `variable_length_bytes`, which few Zarr implementations read:
+see [Reader support](#reader-support).
 An unwritten cell of a per-chunk array reads as empty bytes; absent rows
 of object attributes hold the array's `fill_value` (see
 [Object attributes](../object_model/object_attributes.md)).
@@ -123,11 +125,32 @@ See [Mesh](../geometry_types/mesh.md).
 
 ### The `vlen-bytes` serializer
 
-The Zarr v3 specification of variable-length bytes is not final
-([zarr-extensions](https://github.com/zarr-developers/zarr-extensions/tree/main/data-types)),
-and zarr-python emits `UnstableSpecificationWarning` when it opens such an
-array. Importing `zarr_vectors` silences that warning. Stores may need
-re-encoding if the final specification is incompatible.
+The Zarr v3 specification of variable-length bytes is not final.
+zarr-python writes the data type as `variable_length_bytes` and emits
+`UnstableSpecificationWarning` when it creates such an array or rewrites
+its metadata. `zarr_vectors` silences that warning around its own zarr
+calls only, so your own arrays still warn. Stores may need re-encoding if
+the final specification is incompatible.
+
+[zarr-extensions](https://github.com/zarr-developers/zarr-extensions/tree/main/data-types)
+registers this data type under the name `bytes`. zarr-python 3.2.1 and
+3.4.2 open an array whose metadata says `"data_type": "bytes"`, but write
+`variable_length_bytes`; tensorstore 0.1.87 reads neither name.
+
+### Reader support
+
+| Array | zarr-python 3 | tensorstore 0.1.87 | zarrs-python 0.2.4, strict |
+|-------|---------------|--------------------|----------------------------|
+| Numeric arrays (`object_index/object_ids`, `object_attributes/<name>`, the dense object index) | yes | yes | yes |
+| `variable_length_bytes` arrays (all per-chunk arrays, sharded or not; the vlen `object_index/manifests` and `groups`) | yes | no | no |
+| Arrays of a level with [octree chunks](../chunking/octree_chunks.md) | only after `import zarr_vectors`, which registers their codec | no | no |
+| Arrays of a store with octree sharding | only with `zarr-octree` installed | no | no |
+
+The two "no" columns are one gap: neither implements the data type. So no
+vertex or link of a store can be read with them. zarrs-python without
+`codec_pipeline.strict` appears to work because it hands the array to
+zarr-python's own pipeline. `tests/test_interop.py` checks the first two
+rows against whichever readers are installed.
 
 ### Validation
 

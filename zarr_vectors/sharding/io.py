@@ -510,7 +510,7 @@ def _repack_rows(level_group: Group, path: str, arr: Any, shards: Any) -> None:
     import math
     import warnings
 
-    from zarr.errors import UnstableSpecificationWarning
+    from zarr_vectors.core._zarr_compat import UnstableSpecificationWarning
 
     def build(prefix: str) -> None:
         parent_path, _, leaf = f"{prefix}/{path}".rpartition("/")

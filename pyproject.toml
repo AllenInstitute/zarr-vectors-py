@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "zarr-vectors"
 dynamic = ["version"]
-description = "Python utilities for Zarr Vectors — cloud-native storage for points, lines, streamlines, graphs, and meshes."
+description = "Python utilities for Zarr Vectors: storage for points, lines, streamlines, graphs, and meshes."
 readme = "README.md"
 license = {text = "BSD-3-Clause"}
 requires-python = ">=3.11"
@@ -21,6 +21,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
     "Topic :: Scientific/Engineering",
 ]
 dependencies = [
@@ -28,7 +30,9 @@ dependencies = [
     "numcodecs>=0.12",
     # The single-array layout uses Zarr v3's vlen-bytes codec, so zarr>=3
     # (and Python >=3.11) are required; zarr 2 cannot read these stores.
-    "zarr>=3.0",
+    # Tested with 3.1.6 to 3.4.2.  The package uses private zarr names
+    # (zarr_vectors/core/_zarr_compat.py), so a new major version needs testing.
+    "zarr>=3.1.6,<4",
 ]
 
 [project.urls]
@@ -113,6 +117,9 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["zarr_vectors*"]
+
+[tool.setuptools.package-data]
+zarr_vectors = ["py.typed"]
 
 [tool.setuptools_scm]
 # Derive the package version from git tags (e.g. ``v0.1.0`` → ``0.1.0``).

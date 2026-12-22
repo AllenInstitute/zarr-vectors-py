@@ -1,9 +1,8 @@
 """The data-oriented public API.
 
-Everything here is stable surface.  ``zarr_vectors.core``,
-``zarr_vectors.lazy``, ``zarr_vectors.ops``, ``zarr_vectors.encoding`` and
-``zarr_vectors.spatial`` are internal and may change between releases;
-this package and :mod:`zarr_vectors.building` are the two that will not.
+This package and :mod:`zarr_vectors.building` are supported: they do not
+change without a deprecation.  :func:`zarr_vectors.stability`
+reports the tier of any other module.
 
 The names are re-exported from :mod:`zarr_vectors` itself, so the usual
 spelling is::
@@ -43,12 +42,10 @@ from zarr_vectors.api.select import Query, Selection
 
 
 def coarsen_methods() -> tuple[str, ...]:
-    """Every coarsening method ``build_pyramid(method=...)`` will accept.
+    """The names ``build_pyramid(method=...)`` accepts.
 
-    Core's ``"per_object"`` plus whatever a strategy package registered on
-    import.  Offered because the alternative was calling ``build_pyramid``
-    with a name and finding out from the exception — the registry knew the
-    answer and nothing asked it.
+    The built-in ``"per_object"`` plus every strategy registered by an
+    imported package, sorted.
     """
     from zarr_vectors.constants import COARSEN_PER_OBJECT
     from zarr_vectors.multiresolution.registry import (

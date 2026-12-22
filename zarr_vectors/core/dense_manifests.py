@@ -18,6 +18,7 @@ import numpy.typing as npt
 
 from zarr_vectors.constants import OBJECT_INDEX
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._zarr_compat import async_array
 from zarr_vectors.exceptions import ArrayError
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -329,11 +330,11 @@ def _rows_increasing(node: Any, rows: npt.NDArray[np.int64]) -> np.ndarray:
         return np.asarray(node[int(starts[0]):int(stops[0])])
     import asyncio
 
-    from zarr.core.sync import sync
+    from zarr_vectors.core._zarr_compat import sync
 
     async def _all() -> list[Any]:
         return await asyncio.gather(*(
-            node._async_array.getitem(slice(int(a), int(b)))
+            async_array(node).getitem(slice(int(a), int(b)))
             for a, b in zip(starts, stops)
         ))
 

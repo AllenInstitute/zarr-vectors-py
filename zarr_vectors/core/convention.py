@@ -29,6 +29,8 @@ from __future__ import annotations
 from collections.abc import Mapping, MutableMapping
 from typing import Any
 
+from zarr_vectors.core._zarr_compat import quiet_unstable_dtype
+
 #: The attribute that holds every Zarr Vectors property of a node.
 ZV_KEY = "zarr_vectors"
 
@@ -280,7 +282,8 @@ def set_field(attrs: MutableMapping[str, Any], key: str, value: Any) -> None:
         return
     new = dict(block)
     new[key] = value
-    attrs[ZV_KEY] = new
+    with quiet_unstable_dtype():
+        attrs[ZV_KEY] = new
 
 
 def del_field(attrs: MutableMapping[str, Any], key: str) -> None:
@@ -292,4 +295,5 @@ def del_field(attrs: MutableMapping[str, Any], key: str) -> None:
     if key in block:
         new = dict(block)
         del new[key]
-        attrs[ZV_KEY] = new
+        with quiet_unstable_dtype():
+            attrs[ZV_KEY] = new

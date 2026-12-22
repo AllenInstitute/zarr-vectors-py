@@ -74,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.11', '3.12']
+        python-version: ['3.11', '3.12', '3.13']
     steps:
       - uses: actions/checkout@v4
 
@@ -117,3 +117,82 @@ jobs:
           uv run pytest tests/ --ignore=tests/integration
           -n auto --timeout=300 --durations=15 -q -rfE
           ${TIER:+-m "$TIER"}
+
+      - name: Run integration tests
+        run: uv run pytest tests/integration -n auto --timeout=300 -q -rfE
+
+  # The newest released zarr rather than the locked one.  The package uses
+  # private zarr names (zarr_vectors/core/_zarr_compat.py), so a zarr release
+  # can break it; this job shows that early and does not fail the run.
+  zarr-latest:
+    name: pytest (newest zarr)
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: '3.12'
+      - name: Sync dependencies, then upgrade zarr
+        run: |
+          uv sync --frozen --extra all --extra dev
+          uv pip install --upgrade "zarr>=3.1.6,<4" \
+            "zarr-octree @ git+https://github.com/Andrew-Keenlyside/zarr-octree@${ZARR_OCTREE_REF}"
+          uv pip show zarr
+      - name: Run tests
+        run: uv run --no-sync pytest tests/ -n auto --timeout=300 -q -rfE -m "not slow"
+
+  # A small subset on the other platforms: file handling and path handling
+  # are where they differ.
+  platforms:
+    name: pytest (${{ matrix.os }})
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: '3.12'
+      - name: Sync dependencies
+        run: uv sync --frozen --extra dev
+      - name: Run tests
+        run: >-
+          uv run pytest -n auto --timeout=300 -q -rfE
+          tests/test_points.py tests/test_polylines.py tests/test_graphs.py
+          tests/test_meshes.py tests/test_store_layout.py tests/test_sharded_reads.py
+          tests/test_validate_cells.py tests/test_zarr_compat.py
+
+  # The reader-support table of the codec pipeline page, against the readers
+  # themselves.
+  interop:
+    name: reader interop
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          python-version: '3.12'
+      - name: Sync dependencies and install the other readers
+        run: |
+          uv sync --frozen --extra dev
+          uv pip install "tensorstore==0.1.87" "zarrs==0.2.4"
+      - name: Run the interop test
+        run: uv run --no-sync pytest tests/test_interop.py -q -rs

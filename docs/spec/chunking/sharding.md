@@ -30,9 +30,11 @@ Many small objects are slow to list and copy, and costly on cloud
 storage. Sharding packs a block of cells into one object.
 
 Sharding changes only how bytes are packed: keys, cell contents,
-compression and metadata are unchanged. `sharding_indexed` is a core Zarr v3 codec, so any
-Zarr v3 implementation that supports it (zarr-python 3, zarrs,
-tensorstore) reads a sharded array; zarr-vectors-py creates them through
+compression and metadata are unchanged. `sharding_indexed` is a core Zarr v3 codec, so sharding adds no requirement
+of its own. The cells of a per-chunk array are `variable_length_bytes`,
+however, which today only zarr-python reads, sharded or not (see
+[Reader support](../foundations/codec_pipeline.md#reader-support)).
+zarr-vectors-py creates sharded arrays through
 zarr-python's `shards=` argument, which needs zarr-python 3.2 or later. `zarr_vectors.sharding` is `internal`;
 `zarr_vectors.building.shard_store` and `shard_object_layer` are
 `supported`.

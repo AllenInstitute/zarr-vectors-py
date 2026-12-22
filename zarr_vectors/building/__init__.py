@@ -42,7 +42,6 @@ from typing import Any
 
 import numpy as np
 import zarr
-from zarr.core.sync import sync
 
 from zarr_vectors._api_version import parse_version
 
@@ -75,6 +74,7 @@ from zarr_vectors.constants import (
 from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core import dense_manifests as dense
 from zarr_vectors.core._batch_writer import _stamp_presence
+from zarr_vectors.core._zarr_compat import sync
 from zarr_vectors.core.arrays import (
     OBJECT_INDEX_LAYOUT_DENSE,
     OBJECT_INDEX_LAYOUT_V1,

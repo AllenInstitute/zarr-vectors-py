@@ -23,11 +23,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import zarr
-from zarr.core.buffer import default_buffer_prototype
-from zarr.core.sync import sync
 from zarr.storage import LocalStore
 
 from zarr_vectors.constants import RESOLUTION_PREFIX
+from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 from zarr_vectors.core.store import SWAPPING_KEY, list_resolution_levels
 from zarr_vectors.exceptions import StoreError
 

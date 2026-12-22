@@ -1,20 +1,15 @@
 """The entry point: a dataset you can ask questions of.
 
-``zarr_vectors``' top-level namespace currently exports ten names, all of
-them store-shaped — ``Group``, ``create_store``, ``open_store``,
-``rebind``.  Not one of them is about the data.  The consequence shows up
-downstream: across four consuming repositories only three import sites go
-through the top-level package, while ``core.store`` is imported in
-seventy-seven files and ``core.arrays`` in sixty-seven.  Every internal
-change breaks them, because the internals *are* the interface they were
-given.
-
-:class:`Dataset` is the interface they should have been given.  It talks
-about bounds, axes, geometry kinds and resolution levels; it never
-mentions a chunk, a bin, a shard, a compressor or a backend.  Underneath,
-in this phase, it delegates to exactly the readers and writers that exist
-today — so adopting it is safe before any internals move, which is the
-whole point of introducing it first.
+:func:`open` returns a :class:`Dataset` for an existing store and
+:func:`create` makes a new one.  A dataset is described by its data: bounds,
+axes, geometry kinds, attributes and resolution levels.  Reads go through
+:meth:`Dataset.select`, ``Dataset.read`` or one of :attr:`Dataset.levels`;
+writes through the ``add_*`` methods, which each write a geometry once;
+changes through :meth:`Dataset.editing`.  How the data is laid out on disk
+(chunks, bins, shards, compression, backend) is chosen with
+:class:`~zarr_vectors.api.schema.Layout` and
+:class:`~zarr_vectors.api.schema.StorageOptions`, and otherwise stays out of
+sight.
 """
 
 from __future__ import annotations
@@ -714,13 +709,8 @@ def require_format(dataset: Dataset, spec: str) -> None:
     """Raise unless ``dataset``'s on-disk format satisfies ``spec``.
 
     ``spec`` is a comma-separated list of ``>=``/``>``/``<=``/``<``/``==``
-    clauses, e.g. ``">=0.9,<0.11"``.
-
-    This exists because there is no backward-compatible reader: a store
-    written before 0.9.0 does not raise a clear error, it raises a
-    ``MetadataError`` from somewhere deep in the metadata parser.  One
-    consumer carries a hundred-and-eighteen-line module to turn that into
-    a sentence.
+    clauses, e.g. ``">=0.9,<0.11"``.  Use it to state up front which store
+    formats your code was written for.
     """
     found = dataset.format_version
     if _satisfies(found, spec) is not None:

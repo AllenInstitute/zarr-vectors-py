@@ -194,8 +194,8 @@ def _fetch_store(src: CellSource, cells: np.ndarray) -> RawCells:
     import asyncio
 
     from zarr.abc.store import RangeByteRequest
-    from zarr.core.buffer import default_buffer_prototype
-    from zarr.core.sync import sync
+
+    from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 
     proto = default_buffer_prototype()
 

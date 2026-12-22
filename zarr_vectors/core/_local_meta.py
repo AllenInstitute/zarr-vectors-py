@@ -17,10 +17,14 @@ import time
 from typing import Any
 
 import zarr
-from zarr.core.array import AsyncArray
-from zarr.core.group import AsyncGroup, _build_metadata_v3
-from zarr.core.metadata.v3 import ArrayV3Metadata
 from zarr.storage import LocalStore
+
+from zarr_vectors.core._zarr_compat import (
+    ArrayV3Metadata,
+    AsyncArray,
+    AsyncGroup,
+    build_node_metadata,
+)
 
 # A document modified this recently when it was read is not cached:
 # well above the filesystem timestamp granularity (a jiffy on Linux).
@@ -57,7 +61,7 @@ def _read_metadata(fn: str) -> Any:
             raw = fh.read()
     except _MISSING:
         return None
-    metadata = _build_metadata_v3(json.loads(raw))
+    metadata = build_node_metadata(json.loads(raw))
     if st.st_mtime_ns < started - _RACY_NS:
         if len(_CACHE) >= _MAX_ENTRIES:
             try:
