@@ -16,6 +16,12 @@ This page lists every key in the root attributes of a Zarr Vectors store.
   (v0.1.0), and every node that carries a `zarr_vectors` attribute
   registers it.
 
+**Required capability**
+: A token in `required_capabilities` names a feature that changes what the
+  stored arrays mean. A reader MUST refuse a store listing a token it does not
+  implement, and a writer MUST refuse to open it for writing. Tokens in
+  `format_capabilities` alone are informative.
+
 **Capability token**
 : A string in `format_capabilities` or `required_capabilities` naming an
   optional feature the store uses. The tokens are the `CAP_*` constants in

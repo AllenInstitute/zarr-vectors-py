@@ -65,6 +65,7 @@ from zarr_vectors._engine.fetch import AsyncFetcher
 from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core._consolidated import drop_before_next_write
 from zarr_vectors.core.group import _ABSENT, Group
+from zarr_vectors.core.metadata import check_root_layout
 
 T = TypeVar("T")
 
@@ -114,6 +115,9 @@ async def open_store_async(
             store=store, path="/", mode=mode, use_consolidated=False,
         )
         drop_before_next_write(store)
+    block = async_group.attrs.get("zarr_vectors")
+    if block is not None:
+        check_root_layout(block)
     return Group._from_zarr(zarr.Group(async_group))
 
 
