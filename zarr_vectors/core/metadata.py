@@ -128,11 +128,8 @@ def validate_axes(axes: list[dict[str, str]]) -> None:
     Raises:
         MetadataError: If axes are malformed or not in NGFF order.
     """
-    if not axes or len(axes) < 2:
-        raise MetadataError("At least 2 axes required")
-    space_count = sum(1 for a in axes if a.get("type") == "space")
-    if space_count < 2:
-        raise MetadataError(f"Need ≥2 space axes, found {space_count}")
+    if not any(a.get("type") == "space" for a in axes or ()):
+        raise MetadataError("at least one space axis is required")
     seen_names: set[str] = set()
     last_rank = -1
     for i, a in enumerate(axes):

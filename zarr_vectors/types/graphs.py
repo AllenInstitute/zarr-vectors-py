@@ -101,7 +101,7 @@ from zarr_vectors.types._cells import (
     require_vertices,
     vertex_rows,
 )
-from zarr_vectors.types._edge_values import edge_columns
+from zarr_vectors.types._edge_values import edge_columns, empty_edge_columns
 from zarr_vectors.types._validate import (
     declared_bounds,
     id_array,
@@ -854,7 +854,10 @@ def _read_graph(
         try:
             filter_bin = lm.chunk_attribute_values.index(fvalue)
         except ValueError:
-            return _with_attributes(_empty_graph_result(ndim), layouts, attribute_names)
+            return _with_attributes(
+                _empty_graph_result(ndim, dtype, level_group, edge_attribute_names),
+                layouts, attribute_names,
+            )
         chunk_keys = [k for k in chunk_keys if k and k[0] == filter_bin]
 
     if object_ids is not None:
@@ -933,7 +936,10 @@ def _read_graph(
                 running += len(fragment)
 
         if not all_positions:
-            return _with_attributes(_empty_graph_result(ndim), layouts, attribute_names)
+            return _with_attributes(
+                _empty_graph_result(ndim, dtype, level_group, edge_attribute_names),
+                layouts, attribute_names,
+            )
 
         positions_out = np.concatenate(all_positions, axis=0)
         attrs_out = {
@@ -1059,7 +1065,7 @@ def _read_graph_objects(
         row_maps_out=row_maps,
     )
     if read is None:
-        result = _empty_graph_result(ndim)
+        result = _empty_graph_result(ndim, dtype, level_group, edge_names)
         result["object_ids"] = np.zeros(0, dtype=np.int64)
         return result
     positions_out, owners_out, rows, starts, attrs_out = read
@@ -1130,9 +1136,12 @@ def _skeleton_edges(
     return edges
 
 
-def _empty_graph_result(ndim: int) -> dict[str, Any]:
+def _empty_graph_result(
+    ndim: int, dtype: Any, level_group: Any, edge_names: list[str] | None,
+) -> dict[str, Any]:
     return {
-        "positions": np.zeros((0, ndim), dtype=np.float32),
+        **({"edge_attributes": empty_edge_columns(level_group, edge_names)} if edge_names else {}),
+        "positions": np.zeros((0, ndim), dtype=dtype),
         "edges": np.zeros((0, 2), dtype=np.int64),
         "node_count": 0,
         "edge_count": 0,

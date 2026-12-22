@@ -217,7 +217,7 @@ def _layout(level_group: Group, name: str, kind: _Kind, ndim: int) -> _Layout:
     )
 
     if kind == "vertices":
-        return _Layout(kind, vertices_dtype(level_group), (ndim,) if ndim > 1 else ())
+        return _Layout(kind, vertices_dtype(level_group), (ndim,))
     meta = level_group.read_array_meta(name) or {}
     if kind in ("vertex_attr", "fragment_attr"):
         stamped = meta.get("row_shape") is not None or meta.get("channel_names")

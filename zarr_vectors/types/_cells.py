@@ -88,6 +88,13 @@ def columns(parts: list[npt.NDArray[Any]], dtype: np.dtype, ncols: int) -> npt.N
     return whole.reshape(-1) if whole.shape[1] == 1 else whole
 
 
+def empty_columns(
+    layouts: dict[str, tuple[np.dtype, int]],
+) -> dict[str, npt.NDArray[Any]]:
+    """The columns of a result with no rows."""
+    return {name: columns([], *layout) for name, layout in layouts.items()}
+
+
 def chunk_attributes(
     level_group: Any,
     layouts: dict[str, tuple[np.dtype, int]],

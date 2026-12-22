@@ -221,7 +221,7 @@ key and warns when there is no `ome` key.
   lists exactly while a level has octree chunks (warnings).
 
 L2 also runs `RootMetadata.validate()` (readers do not), which
-requires `zv_version` of at least `0.10.0`, at least two space axes with
+requires `zv_version` of at least `0.10.0`, at least one space axis with
 unique names, `reduction_factor` of at least 2, known `cross_level_storage`,
 `manifest_layout` and `manifest_block_dtype` values, and `shard_shape`
 whenever `octree_sharding` is set.

@@ -709,7 +709,7 @@ def _read_mesh(
             filter_bin = lm.chunk_attribute_values.index(fvalue)
         except ValueError:
             return _with_attributes(
-                _empty_mesh_result(ndim, link_width), layouts, attribute_names,
+                _empty_mesh_result(ndim, link_width, dtype), layouts, attribute_names,
             )
         chunk_keys = [k for k in chunk_keys if k and k[0] == filter_bin]
 
@@ -788,7 +788,7 @@ def _read_mesh(
 
         if not all_positions:
             return _with_attributes(
-                _empty_mesh_result(ndim, link_width), layouts, attribute_names,
+                _empty_mesh_result(ndim, link_width, dtype), layouts, attribute_names,
             )
 
         positions_out = np.concatenate(all_positions, axis=0)
@@ -860,7 +860,7 @@ def _read_mesh_objects(
         link_width=link_width, aligned=aligned, layouts=layouts, level=level,
     )
     if read is None:
-        result = _empty_mesh_result(ndim, link_width)
+        result = _empty_mesh_result(ndim, link_width, dtype)
         result["object_ids"] = np.zeros(0, dtype=np.int64)
         return result
     positions_out, owners_out, rows, _starts, attrs_out = read
@@ -1116,9 +1116,9 @@ def _bbox_filter(
     return positions[keep], faces, keep
 
 
-def _empty_mesh_result(ndim: int, link_width: int) -> dict[str, Any]:
+def _empty_mesh_result(ndim: int, link_width: int, dtype: Any) -> dict[str, Any]:
     return {
-        "vertices": np.zeros((0, ndim), dtype=np.float32),
+        "vertices": np.zeros((0, ndim), dtype=dtype),
         "faces": np.zeros((0, link_width), dtype=np.int64),
         "vertex_count": 0,
         "face_count": 0,

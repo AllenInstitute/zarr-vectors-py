@@ -57,13 +57,15 @@ from zarr_vectors.exceptions import EditError
 from zarr_vectors.ops.change_set import VacuumReport
 
 if TYPE_CHECKING:
+    from zarr.storage import StoreLike
+
     from zarr_vectors.core.group import Group
 
 _JOURNAL = "_vacuum/journal"
 
 
 def vacuum(
-    root: Group,
+    root: StoreLike | Group,
     *,
     compact_oids: bool = True,
     drop_empty_fragments: bool = False,
@@ -71,7 +73,7 @@ def vacuum(
     dry_run: bool = False,
     message: str = "vacuum",
 ) -> VacuumReport:
-    """Reclaim dead weight in a ZV store.
+    """Reclaim dead weight in a ZV store, given as a path or an open group.
 
     See module docstring for the per-pass contract.  This iteration
     only implements ``compact_oids``; the other two raise
@@ -89,8 +91,10 @@ def vacuum(
     if not compact_oids:
         return report
 
-    from zarr_vectors.core.store import commit
+    from zarr_vectors.core.store import commit, open_store
     from zarr_vectors.octree_chunks.guard import refuse_octree_levels
+
+    root = open_store(root, mode="r+")
 
     # Every level is rewritten below; refuse before the first one is.
     refuse_octree_levels(root, None, "vacuum")

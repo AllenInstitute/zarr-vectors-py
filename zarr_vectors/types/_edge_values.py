@@ -8,7 +8,17 @@ import numpy as np
 import numpy.typing as npt
 
 from zarr_vectors.core.arrays import read_link_arrays, read_link_attributes
+from zarr_vectors.core.paths import link_attributes_group_path
 from zarr_vectors.exceptions import DamagedDataError
+
+
+def empty_edge_columns(level_group: Any, names: list[str]) -> dict[str, npt.NDArray[Any]]:
+    """:func:`edge_columns` for no edges, from the arrays' metadata alone."""
+    out: dict[str, npt.NDArray[Any]] = {}
+    for name in names:
+        meta = level_group.read_array_meta(link_attributes_group_path(name, 0))
+        out[name] = np.zeros((0, *meta.get("row_shape", ())), dtype=np.dtype(meta["dtype"]))
+    return out
 
 
 def edge_columns(

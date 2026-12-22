@@ -698,7 +698,7 @@ def _read_points(
                 )
 
         if not by_chunk:
-            return _empty_result(ndim)
+            return _empty_result(ndim, dtype, level_group, attribute_names)
 
         key_strs = [_chunk_key(cc) for cc in by_chunk]
         prefetch: list[tuple[str, list[str]]] = [
@@ -745,7 +745,7 @@ def _read_points(
                     all_attrs[name].append(per_object_attrs[name][slot][pos])
 
         if not all_positions:
-            return _empty_result(ndim)
+            return _empty_result(ndim, dtype, level_group, attribute_names)
 
         positions_out = np.concatenate(all_positions, axis=0)
 
@@ -832,7 +832,7 @@ def _read_points(
         try:
             bin_idx = lm.chunk_attribute_values.index(filt_value)
         except ValueError:
-            return _empty_result(root_meta.sid_ndim)
+            return _empty_result(ndim, dtype, level_group, attribute_names)
         chunk_keys = [k for k in chunk_keys if k and k[0] == bin_idx]
 
     effective_bin = root_meta.effective_bin_shape
@@ -1086,7 +1086,7 @@ def _read_points(
                     all_positions.append(rows)
 
         if not all_positions:
-            return _empty_result(ndim)
+            return _empty_result(ndim, dtype, level_group, attribute_names)
 
         positions_out = np.concatenate(all_positions, axis=0)
         n_rows_read = len(positions_out)
@@ -1230,11 +1230,27 @@ def _read_attribute_meta(
     return dtype, ncols, dict_meta
 
 
-def _empty_result(ndim: int) -> dict[str, Any]:
-    """Return an empty result dict."""
+def _empty_result(
+    ndim: int,
+    dtype: np.dtype | type,
+    level_group: Any,
+    attribute_names: list[str] | None,
+) -> dict[str, Any]:
+    """No rows, in the types and columns a result with rows would have."""
+    attrs: dict[str, npt.NDArray] = {}
+    for name in attribute_names or ():
+        if not level_group.array_exists(f"{VERTEX_ATTRIBUTES}/{name}"):
+            continue
+        a_dtype, a_ncols, encoding = _read_attribute_meta(level_group, name)
+        column = np.zeros((0,) if a_ncols == 1 else (0, a_ncols), dtype=a_dtype)
+        if encoding is not None:
+            column = decode_categorical(
+                column, encoding["categories"], fill_value=encoding.get("_FillValue"),
+            )
+        attrs[name] = column
     return {
-        "positions": np.zeros((0, ndim), dtype=np.float32),
-        "vertex_attributes": {},
+        "positions": np.zeros((0, ndim), dtype=dtype),
+        "vertex_attributes": attrs,
         "vertex_count": 0,
     }
 

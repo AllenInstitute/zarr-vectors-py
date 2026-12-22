@@ -188,7 +188,22 @@ def make_icechunk_session(
     else:
         session = repo.writable_session(branch=branch)
 
-    return session.store, session
+    return tolerant_store(session.store), session
+
+
+def tolerant_store(store: Any) -> Any:
+    """``store`` with the byte-range rule every other zarr store follows.
+
+    See :mod:`zarr_vectors.core.backends._icechunk_store`.  A store that is
+    not icechunk's own class (a subclass of a caller's) is returned as is.
+    """
+    from zarr_vectors.core.backends._icechunk_store import IcechunkStore, icechunk
+
+    if type(store) is not icechunk.IcechunkStore:
+        return store
+    out = IcechunkStore.__new__(IcechunkStore)
+    out.__dict__.update(store.__dict__)
+    return out
 
 
 # ===================================================================

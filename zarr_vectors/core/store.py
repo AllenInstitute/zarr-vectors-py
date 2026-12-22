@@ -242,6 +242,10 @@ def _make_zarr_store_with_session(
         _reject_unused_backend_kwargs(backend_kwargs, backend="pre-built store")
         if mode == "r" and not path.read_only and hasattr(path, "with_read_only"):
             path = path.with_read_only(True)
+        if type(path).__module__.startswith("icechunk"):
+            from zarr_vectors.core.backends.icechunk_backend import tolerant_store
+
+            path = tolerant_store(path)
         return path, None
 
     # 2. Pre-built obstore object: wrap in ObjectStore.
@@ -1611,11 +1615,14 @@ def switch_branch(group: Group, name: str) -> None:
         raise StoreError(
             "switch_branch() requires an icechunk-backed store."
         )
-    from zarr_vectors.core.backends.icechunk_backend import switch_branch_wrapper
+    from zarr_vectors.core.backends.icechunk_backend import (
+        switch_branch_wrapper,
+        tolerant_store,
+    )
     new_session = switch_branch_wrapper(session, name)
     # Replace the session on the underlying Zarr store + rewire the
     # zarr.Group so future writes go through the new session's store.
-    store = new_session.store
+    store = tolerant_store(new_session.store)
     store._zv_icechunk_session = new_session  # type: ignore[attr-defined]
     new_zg = open_write_group(store)
     group._zarr = new_zg

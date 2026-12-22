@@ -555,6 +555,7 @@ def _derive_native_config(level_group: Group) -> dict[str, Any] | None:
         cfg = {
             "origin": origin,
             "grid_shape": grid_shape,
+            "bounds": root_meta.bounds,
             # The store's declared packing. Reading it HERE is what
             # reaches the arrays nobody passed it to: a links segment or
             # attribute array allocated on first write, in a worker that
@@ -911,7 +912,8 @@ def open_write_session(
             "I said no": only an explicit ``None`` asks for an unsharded
             array.
         bounds: ``(min_corner, max_corner)`` for the level — used to
-            compute the chunk grid extent and origin.
+            compute the chunk grid extent and origin, together with the
+            bounds the store declares.
         chunk_shape: Physical chunk size per axis — paired with
             ``bounds`` for the grid extent.
         bin_count: When the writer chunks by an attribute, every chunk
@@ -938,6 +940,16 @@ def open_write_session(
             "the per-axis chunk-grid extent can be computed"
         )
 
+    # The grid covers the bounds the store declares, not only the ones given
+    # here (a writer passes its data's extent): arrays created later are
+    # shaped from the declared bounds, and an edit may move a vertex to
+    # anywhere inside them.
+    derived = _derive_native_config(level_group)
+    if derived is not None and len(derived["bounds"][0]) == len(bounds[0]):
+        bounds = (
+            [min(a, b) for a, b in zip(bounds[0], derived["bounds"][0])],
+            [max(a, b) for a, b in zip(bounds[1], derived["bounds"][1])],
+        )
     origin, grid_shape = level_grid_layout(bounds, chunk_shape)
     if bin_count is not None:
         # chunk_by_attribute prepends a 0-based bin axis to every key.
@@ -947,8 +959,7 @@ def open_write_session(
     from zarr_vectors.core.metadata import normalise_shard_shape
 
     if shard_shape == "inherit":
-        cfg = _derive_native_config(level_group)
-        declared = cfg.get("shard_shape") if cfg else None
+        declared = derived.get("shard_shape") if derived else None
         # Already normalised against the SPATIAL grid by the derive; the
         # bin axis, if any, is prepended below by the same rule.
         shard_shape = list(declared) if declared is not None else None
@@ -6093,7 +6104,7 @@ def read_chunk_vertex_rows(
         ndim: Number of coordinate dimensions (D).
 
     Returns:
-        ``(M, D)`` array (``(M,)`` when ``ndim == 1``), where ``M`` is the
+        ``(M, D)`` array, where ``M`` is the
         total row count across every fragment.  Empty when the chunk has
         no fragments.
 
@@ -6169,7 +6180,7 @@ def read_chunk_vertex_buffer(
             wrote is NOT a failure — it reads back as ``(0, D)``.
 
     Returns:
-        ``(N, D)`` array (``(N,)`` when ``ndim == 1``), or ``default``.
+        ``(N, D)`` array, or ``default``.
 
     Raises:
         ArrayError: If the array cannot be read and no ``default`` is given.
@@ -6248,8 +6259,7 @@ def read_fragment(
             programming errors propagate.
 
     Returns:
-        Array of shape ``(N, D)`` (or ``(N,)`` when ``ndim == 1``), or
-        ``default`` when supplied and the read fails.
+        Array of shape ``(N, D)``, or ``default`` when supplied and the read fails.
     """
     key = _chunk_key(chunk_coords)
     dtype = np.dtype(dtype)
@@ -9272,17 +9282,14 @@ def _reshape_vertex_buffer(
     dtype: np.dtype,
     ndim: int,
 ) -> npt.NDArray[np.floating]:
-    """Return a ``(N_total, ndim)`` view onto a ``vertices/<chunk>`` blob.
-
-    Falls back to a 1-D array when ``ndim == 1``.
-    """
+    """Return a ``(N_total, ndim)`` view onto a ``vertices/<chunk>`` blob."""
     if bytes(raw[:5]) == b"DRACO":
         raise ArrayError(
             "this vertex cell is a Draco bitstream, not a row buffer; read "
             "Draco meshes with read_mesh or Level.read"
         )
     arr = np.frombuffer(raw, dtype=dtype)
-    return arr.reshape(-1, ndim) if ndim > 1 else arr
+    return arr.reshape(-1, ndim)
 
 
 def _fragment_vertex_extent(fi: ChunkFragmentIndex) -> int:
@@ -9312,7 +9319,7 @@ def _slice_vertex_range(
     bytes_per_vertex = int(dtype.itemsize) * int(ndim)
     seg = raw[int(start) * bytes_per_vertex : (int(start) + int(count)) * bytes_per_vertex]
     arr = np.frombuffer(seg, dtype=dtype)
-    return arr.reshape(-1, ndim) if ndim > 1 else arr
+    return arr.reshape(-1, ndim)
 
 
 def _read_vertex_offsets(

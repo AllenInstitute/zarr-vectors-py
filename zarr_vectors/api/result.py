@@ -518,7 +518,7 @@ class ReadResult:
         if arrays:
             positions = np.concatenate(arrays, axis=0)
         else:
-            positions = np.zeros((0, ndim), dtype=np.float32)
+            positions = np.zeros((0, ndim), dtype=raw.get("dtype", np.float32))
         part_objects = raw.get("object_ids")
         return cls(
             kind=kind,

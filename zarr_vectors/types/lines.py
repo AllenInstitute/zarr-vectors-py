@@ -78,6 +78,7 @@ from zarr_vectors.spatial.chunking import (
 from zarr_vectors.types._cells import (
     attribute_cell,
     attribute_layouts,
+    empty_columns,
     require_vertices,
     vertex_rows,
 )
@@ -602,7 +603,7 @@ def _read_lines(
         except ValueError:
             return {
                 "endpoints": np.zeros((0, 2, ndim), dtype=dtype),
-                "vertex_attributes": {},
+                "vertex_attributes": empty_columns(attr_layouts),
                 "line_count": 0,
             }
 
@@ -815,7 +816,7 @@ def _read_lines(
     if endpoints_out.shape[0] == 0:
         return {
             "endpoints": np.zeros((0, 2, ndim), dtype=dtype),
-            "vertex_attributes": {},
+            "vertex_attributes": empty_columns(attr_layouts),
             "line_count": 0,
         }
 

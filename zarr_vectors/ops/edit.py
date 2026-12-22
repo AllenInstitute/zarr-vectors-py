@@ -722,7 +722,11 @@ class EditSession:
         ``like`` supplies the leading (attribute) axis of a level chunked
         by an attribute; without it such a level is refused.
         """
-        from zarr_vectors.core.group import _coords_in_bounds
+        from zarr_vectors.core.group import (
+            _coord_to_index,
+            _coords_in_bounds,
+            _grid_origin,
+        )
         from zarr_vectors.core.store import get_resolution_level
         from zarr_vectors.spatial.chunking import compute_chunk_coords
 
@@ -736,11 +740,14 @@ class EditSession:
                     f"has no bin to go in"
                 )
             cc = tuple(like[:len(node.shape) - len(cc)]) + cc
-        if node is not None and not _coords_in_bounds(cc, node.shape):
+        if node is None:
+            return cc
+        origin = _grid_origin(node)
+        if not _coords_in_bounds(_coord_to_index(cc, origin), node.shape):
             raise EditError(
                 f"position {pos.tolist()} is in chunk {cc}, outside the "
-                f"store's chunk grid {node.shape}; rewrite the store with "
-                f"larger bounds"
+                f"store's chunk grid (first chunk {origin or (0,) * len(cc)}, "
+                f"shape {node.shape}); rewrite the store with larger bounds"
             )
         return cc
 

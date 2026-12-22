@@ -96,6 +96,7 @@ from zarr_vectors.types._cells import (
     attribute_cell,
     attribute_layouts,
     columns,
+    empty_columns,
     require_vertices,
     vertex_rows,
 )
@@ -697,6 +698,19 @@ def _read_polylines(
     except MISSING_ERRORS:
         pass
 
+    # The asked-for per-vertex attributes; every one the level carries
+    # when the caller does not say.
+    if attribute_names is None:
+        attribute_names = (
+            sorted(level_group[VERTEX_ATTRIBUTES].children())
+            if VERTEX_ATTRIBUTES in level_group else []
+        )
+    if attribute_names:
+        level_group.prime_nodes(
+            [f"{VERTEX_ATTRIBUTES}/{_n}" for _n in attribute_names],
+        )
+    attr_layouts = attribute_layouts(level_group, list(attribute_names))
+
     # attribute_filter pre-resolution: convert (name, value) into the
     # leading chunk bin index.  Only sub-segments whose chunk key starts
     # with this bin will be returned.
@@ -729,7 +743,7 @@ def _read_polylines(
         try:
             filter_bin = lm.chunk_attribute_values.index(fvalue)
         except ValueError:
-            return _empty_polyline_result(ndim)
+            return _empty_polyline_result(ndim, dtype, attr_layouts)
 
     # An explicitly-named object/group subset lets us read only those
     # objects' manifests and the chunks they reference, instead of the
@@ -753,7 +767,7 @@ def _read_polylines(
             meta = level_group.read_array_meta("object_index")
             object_ids = list(range(meta["num_objects"]))
         except MISSING_ERRORS:
-            return _empty_polyline_result(ndim)
+            return _empty_polyline_result(ndim, dtype, attr_layouts)
 
     # If bbox, find which chunks are relevant.  Resolved against the
     # level rather than enumerated from the grid: the box is a cartesian
@@ -800,19 +814,6 @@ def _read_polylines(
     result_attrs: list[dict[str, list[npt.NDArray]]] = []
     result_object_ids: list[int] = []
     total_verts = 0
-
-    # The asked-for per-vertex attributes; every one the level carries
-    # when the caller does not say.
-    if attribute_names is None:
-        attribute_names = (
-            sorted(level_group[VERTEX_ATTRIBUTES].children())
-            if VERTEX_ATTRIBUTES in level_group else []
-        )
-    if attribute_names:
-        level_group.prime_nodes(
-            [f"{VERTEX_ATTRIBUTES}/{_n}" for _n in attribute_names],
-        )
-    attr_layouts = attribute_layouts(level_group, list(attribute_names))
 
     # The whole level, unfiltered: vectorised fast path, else the loop below.
     if (
@@ -1046,6 +1047,9 @@ def _read_polylines(
     finally:
         _batched_reads_cm.__exit__(None, None, None)
 
+    if not result_polylines:
+        return _empty_polyline_result(ndim, dtype, attr_layouts)
+
     attrs_out: dict[str, npt.NDArray] = {}
     for _name in attr_layouts:
         parts = [rows for per_poly in result_attrs for rows in per_poly[_name]]
@@ -1190,7 +1194,7 @@ def _read_whole_level(
     rows = np.flatnonzero(listed & (per_row > 0))
     rows = rows[np.argsort(ids[rows], kind="stable")]
     if rows.size == 0:
-        return _empty_polyline_result(ndim)
+        return _empty_polyline_result(ndim, dtype, attr_layouts)
 
     per = per_row[rows]
     ends = np.cumsum(per)
@@ -1307,14 +1311,17 @@ def _read_manifest_run(
     return out
 
 
-def _empty_polyline_result(ndim: int = 3) -> dict[str, Any]:
+def _empty_polyline_result(
+    ndim: int, dtype: Any, attr_layouts: dict[str, tuple[np.dtype, int]],
+) -> dict[str, Any]:
     return {
         "polylines": [],
         "object_ids": [],
-        "vertex_attributes": {},
-        # Carried so an empty result still knows how wide the store is;
-        # the adapter cannot infer it from no data.
+        "vertex_attributes": empty_columns(attr_layouts),
+        # Carried so an empty result still knows how wide the store is and
+        # what it holds; the adapter cannot infer either from no data.
         "ndim": int(ndim),
+        "dtype": np.dtype(dtype),
         "polyline_count": 0,
         "vertex_count": 0,
     }
