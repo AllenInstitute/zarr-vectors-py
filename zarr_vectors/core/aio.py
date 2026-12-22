@@ -63,7 +63,8 @@ import zarr
 from zarr_vectors._engine.execute import aexecute
 from zarr_vectors._engine.fetch import AsyncFetcher
 from zarr_vectors.core import convention as _zvc
-from zarr_vectors.core._zarr_compat import async_array
+from zarr_vectors.core._concurrency import gather
+from zarr_vectors.core._zarr_compat import async_array, async_group
 from zarr_vectors.core.group import _ABSENT, Group
 
 T = TypeVar("T")
@@ -142,7 +143,7 @@ async def _resolve_nodes(
 
     if not paths:
         return {}
-    return dict(await asyncio.gather(*(one(p) for p in sorted(paths))))
+    return dict(await gather(one(p) for p in sorted(paths)))
 
 
 async def _fetch_chunks(
@@ -211,7 +212,10 @@ async def _fetch_chunks(
         # _gather_plan resolves array names against the group it is
         # given, so hand it the root and use root-relative paths as the
         # "names".
-        tasks.append(_gather_plan(root, gathered))
+        tasks.append(_gather_plan(
+            root, gathered,
+            {p: nodes[p] for p, _ in gathered if isinstance(nodes.get(p), zarr.Array)},
+        ))
     if direct:
         # One job for every direct array together, so the files pool
         # across arrays rather than per array.
@@ -284,7 +288,7 @@ async def _fetch_arrays(
 
     if not paths:
         return {}
-    pairs = await asyncio.gather(*(one(p) for p in sorted(paths)))
+    pairs = await gather(one(p) for p in sorted(paths))
     return {p: v for p, v in pairs if v is not None}
 
 
@@ -301,18 +305,27 @@ async def _fetch_listings(
     spinning.
     """
     from zarr_vectors._query_nodes import listing as primed_listing
-    from zarr_vectors._query_nodes import remember
+    from zarr_vectors._query_nodes import lookup, remember
 
     async def one(path: str) -> tuple[str, list[str]] | None:
         known = primed_listing(root.store, path)
         if known is not None:
             return path, known
+        primed = lookup(root.store, path) if path else None
         try:
-            node = await root.getitem(path) if path else root
+            if isinstance(primed, zarr.Group):
+                node = async_group(primed)
+            else:
+                node = await root.getitem(path) if path else root
         except KeyError:
+            remember(root.store, path, _ABSENT)
             return path, []
         if not isinstance(node, zarr.AsyncGroup):
+            if path:  # an array, such as links/<delta>
+                remember(root.store, path, zarr.Array(node))
             return path, []
+        if path:
+            remember(root.store, path, zarr.Group(node))
         try:
             # One pass (each loads every child's zarr.json); children kept.
             names = set()
@@ -329,7 +342,7 @@ async def _fetch_listings(
 
     if not paths:
         return {}
-    pairs = await asyncio.gather(*(one(p) for p in sorted(paths)))
+    pairs = await gather(one(p) for p in sorted(paths))
     return {p: v for pv in pairs if pv is not None for p, v in [pv]}
 
 

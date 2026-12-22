@@ -52,6 +52,7 @@ import zarr
 from zarr_vectors._engine.plan import ReadPlan, RowRequest
 from zarr_vectors._engine.snapshot import Snapshot
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._concurrency import gather
 from zarr_vectors.core._zarr_compat import async_group, sync
 from zarr_vectors.core.group import _ABSENT, Group
 
@@ -136,7 +137,7 @@ async def _fetch_rows(
 
     if not requests:
         return {}
-    pairs = await asyncio.gather(*(one(r) for r in requests))
+    pairs = await gather(one(r) for r in requests)
     return {array: rows for array, rows in pairs if rows}
 
 
@@ -212,12 +213,9 @@ async def _nothing(value: Any) -> Any:
 
 
 def _detect_capabilities(store: Any) -> Capabilities:
-    from zarr_vectors.core._batch_reader import _is_icechunk_store
+    from zarr_vectors.core._batch_reader import _needs_serial_reads
 
-    if _is_icechunk_store(store):
-        # Icechunk manages arrays as session entities; the async gather
-        # pattern bypasses that contract, and flush_prefetch already
-        # routes such stores to a serial fallback.
+    if _needs_serial_reads(store):
         return Capabilities(can_gather=False)
     return Capabilities(
         can_list=bool(getattr(store, "supports_listing", True)),

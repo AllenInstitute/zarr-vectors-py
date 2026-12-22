@@ -82,7 +82,10 @@ from zarr_vectors.core.store import (
     read_level_metadata,
     read_root_metadata,
 )
-from zarr_vectors.exceptions import ArrayError
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+    ArrayError,
+)
 from zarr_vectors.spatial.boundary import (
     build_vertex_chunk_mapping,
     partition_faces,
@@ -91,6 +94,14 @@ from zarr_vectors.spatial.boundary import (
 from zarr_vectors.spatial.chunking import (
     assign_chunks,
     compute_bounds,
+)
+from zarr_vectors.types._cells import (
+    attribute_cell,
+    attribute_layouts,
+    chunk_attributes,
+    columns,
+    require_vertices,
+    vertex_rows,
 )
 from zarr_vectors.typing import (
     BinShape,
@@ -509,6 +520,7 @@ def read_mesh(
     object_ids: list[int] | None = None,
     chunks: list[ChunkCoords] | None = None,
     attribute_filter: dict[str, Any] | None = None,
+    attribute_names: list[str] | None = None,
     backend: str | None = None,
 ) -> dict[str, Any]:
     """Read a mesh from a zarr vectors store.
@@ -528,6 +540,9 @@ def read_mesh(
             in those chunks is returned. AND-ed with ``bbox`` and
             ``object_ids``. ``chunks=[]`` yields an empty result;
             ``chunks=None`` (default) applies no chunk filter.
+
+        attribute_names: Per-vertex attributes to read; with it the
+            result has ``vertex_attributes``, one row per vertex returned.
 
     Returns:
         Dict with:
@@ -560,7 +575,21 @@ def read_mesh(
             object_ids=object_ids,
             chunks=chunks,
             attribute_filter=attribute_filter,
+            attribute_names=attribute_names,
         )
+
+
+def _with_attributes(
+    result: dict[str, Any],
+    layouts: dict[str, tuple[np.dtype, int]],
+    names: list[str] | None,
+) -> dict[str, Any]:
+    """``result`` with ``vertex_attributes`` when attributes were asked for."""
+    if names is not None and "vertex_attributes" not in result:
+        result["vertex_attributes"] = {
+            name: columns([], *layout) for name, layout in layouts.items()
+        }
+    return result
 
 
 def _read_mesh(
@@ -571,6 +600,7 @@ def _read_mesh(
     object_ids: list[int] | None,
     chunks: list[ChunkCoords] | None,
     attribute_filter: dict[str, Any] | None,
+    attribute_names: list[str] | None,
 ) -> dict[str, Any]:
     """Body of :func:`read_mesh`, against an already-open store.
 
@@ -580,12 +610,16 @@ def _read_mesh(
     """
     root_meta = read_root_metadata(root)
     level_group = get_resolution_level(root, level)
+    require_vertices(root, level_group, level)
     ndim = root_meta.sid_ndim
+
+    layouts = attribute_layouts(level_group, attribute_names or [])
+    level_group.prime_nodes([f"{VERTEX_ATTRIBUTES}/{name}" for name in layouts])
 
     # Per-level chunk_shape may override root (v0.7+).
     try:
         level_meta = read_level_metadata(root, level)
-    except Exception:
+    except MISSING_ERRORS:
         level_meta = None
     level_chunk_shape = get_level_chunk_shape(root_meta, level_meta)
 
@@ -595,7 +629,7 @@ def _read_mesh(
         vmeta = level_group.read_array_meta(VERTICES)
         dtype = np.dtype(vmeta.get("dtype", "float32"))
         encoding = vmeta.get("encoding", ENCODING_RAW)
-    except Exception:
+    except MISSING_ERRORS:
         pass
 
     if object_ids is not None and encoding == ENCODING_DRACO:
@@ -611,7 +645,7 @@ def _read_mesh(
     try:
         lmeta = level_group.read_array_meta(links_group_path(0))
         link_width = lmeta.get("link_width", 3)
-    except Exception:
+    except MISSING_ERRORS:
         pass
 
     # Is the read narrowed to some chunks?  If so, faces are read only
@@ -633,7 +667,7 @@ def _read_mesh(
     if attribute_filter:
         try:
             lm = read_level_metadata(root, level)
-        except Exception:
+        except MISSING_ERRORS:
             lm = None
         if (
             lm is None
@@ -656,11 +690,13 @@ def _read_mesh(
         try:
             filter_bin = lm.chunk_attribute_values.index(fvalue)
         except ValueError:
-            return _empty_mesh_result(ndim, link_width)
+            return _with_attributes(
+                _empty_mesh_result(ndim, link_width), layouts, attribute_names,
+            )
         chunk_keys = [k for k in chunk_keys if k and k[0] == filter_bin]
 
     if object_ids is not None:
-        return _read_mesh_objects(
+        out = _read_mesh_objects(
             level_group,
             object_ids,
             scope=None if chunk_keys is None else set(chunk_keys),
@@ -669,7 +705,9 @@ def _read_mesh(
             ndim=ndim,
             link_width=link_width,
             aligned=bool(level_meta and level_meta.link_fragments_aligned),
+            layouts=layouts, level=level,
         )
+        return _with_attributes(out, layouts, attribute_names)
     assert chunk_keys is not None
 
     # Faces come only from the link cells whose every endpoint chunk is
@@ -687,6 +725,7 @@ def _read_mesh(
         (VERTICES, chunk_key_strs),
         (VERTEX_FRAGMENTS, chunk_key_strs),
         (LINK_FRAGMENTS, chunk_key_strs),
+        *((f"{VERTEX_ATTRIBUTES}/{name}", chunk_key_strs) for name in layouts),
         *_link_plan(level_group, link_cells),
     ]
     _batched_reads_cm = level_group.batched_reads(_prefetch_plan)
@@ -696,6 +735,7 @@ def _read_mesh(
         all_positions: list[npt.NDArray] = []
         chunk_offsets: dict[ChunkCoords, int] = {}
         running = 0
+        attr_parts: dict[str, list[npt.NDArray]] = {name: [] for name in layouts}
 
         for chunk_coords in chunk_keys:
             chunk_offsets[chunk_coords] = running
@@ -703,16 +743,33 @@ def _read_mesh(
                 groups = read_chunk_vertices(
                     level_group, chunk_coords, dtype=dtype, ndim=ndim
                 )
-                for fragment in groups:
-                    all_positions.append(fragment)
-                    running += len(fragment)
             except ArrayError:
-                pass
+                continue
+            if layouts:
+                key = ".".join(str(c) for c in chunk_coords)
+                fi = read_vertex_fragment_index(level_group, chunk_coords)
+                # A Draco cell's length does not give its row count.
+                n_rows = (
+                    fi.vertex_extent if encoding == ENCODING_DRACO
+                    else vertex_rows(level_group, key, fi, dtype, ndim, level)
+                )
+                for name, rows in chunk_attributes(
+                    level_group, layouts, key, fi, n_rows, level,
+                ).items():
+                    attr_parts[name].append(rows)
+            for fragment in groups:
+                all_positions.append(fragment)
+                running += len(fragment)
 
         if not all_positions:
-            return _empty_mesh_result(ndim, link_width)
+            return _with_attributes(
+                _empty_mesh_result(ndim, link_width), layouts, attribute_names,
+            )
 
         positions_out = np.concatenate(all_positions, axis=0)
+        attrs_out = {
+            name: columns(parts, *layouts[name]) for name, parts in attr_parts.items()
+        }
 
         # Faces: one family, so intra and cross records come back from one
         # call, with winding restored from ``perm_idx``.  Each chunk's rows
@@ -727,6 +784,7 @@ def _read_mesh(
             row_of[~node_mask] = -1
             if not node_mask.all():
                 positions_out = positions_out[node_mask]
+                attrs_out = {name: v[node_mask] for name, v in attrs_out.items()}
         else:
             row_of = np.arange(running, dtype=np.int64)
         starts = list(chunk_offsets.items())
@@ -738,7 +796,9 @@ def _read_mesh(
         if faces_out.shape[1] != link_width:
             faces_out = np.zeros((0, link_width), dtype=np.int64)
 
+        extra = {} if attribute_names is None else {"vertex_attributes": attrs_out}
         return {
+            **extra,
             "vertices": positions_out,
             "faces": faces_out,
             "vertex_count": len(positions_out),
@@ -757,7 +817,9 @@ def _read_mesh_objects(
     dtype: np.dtype,
     ndim: int,
     link_width: int,
+    layouts: dict[str, tuple[np.dtype, int]],
     aligned: bool = False,
+    level: int = 0,
 ) -> dict[str, Any]:
     """:func:`read_mesh` for ``object_ids=``: the named objects and nothing else.
 
@@ -767,13 +829,13 @@ def _read_mesh_objects(
     """
     read = read_object_links(
         level_group, object_ids, scope=scope, dtype=dtype, ndim=ndim,
-        link_width=link_width, aligned=aligned,
+        link_width=link_width, aligned=aligned, layouts=layouts, level=level,
     )
     if read is None:
         result = _empty_mesh_result(ndim, link_width)
         result["object_ids"] = np.zeros(0, dtype=np.int64)
         return result
-    positions_out, owners_out, rows, _starts = read
+    positions_out, owners_out, rows, _starts, attrs_out = read
     faces_out = rows[(rows >= 0).all(axis=1)]
 
     if bbox is not None:
@@ -782,8 +844,10 @@ def _read_mesh_objects(
         )
         if keep is not None:
             owners_out = owners_out[keep]
+            attrs_out = {name: v[keep] for name, v in attrs_out.items()}
 
     return {
+        **({"vertex_attributes": attrs_out} if layouts else {}),
         "vertices": positions_out,
         "faces": faces_out,
         "vertex_count": len(positions_out),
@@ -800,10 +864,14 @@ def read_object_links(
     dtype: np.dtype,
     ndim: int,
     link_width: int,
+    level: int = 0,
     aligned: bool = False,
     touching: bool = False,
+    layouts: dict[str, tuple[np.dtype, int]] | None = None,
+    row_maps_out: dict[ChunkCoords, npt.NDArray[np.int64]] | None = None,
 ) -> tuple[
     npt.NDArray, npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64],
+    dict[str, npt.NDArray],
 ] | None:
     """The named objects' vertex rows and the links among their chunks.
 
@@ -815,7 +883,7 @@ def read_object_links(
     ``scope`` narrows the chunks read; ``aligned`` is the level's
     ``link_fragments_aligned`` claim.
 
-    Returns ``(positions, owners, link_rows, fragment_starts)`` -- rows
+    Returns ``(positions, owners, link_rows, fragment_starts, attributes)`` -- rows
     grouped by object in the order asked for, each row's object, links as
     output rows (``-1`` for an endpoint not ours), each fragment's first
     output row -- or ``None`` when no fragment is in scope.
@@ -867,6 +935,10 @@ def read_object_links(
         plan.append((VERTICES, key_strs))
     if link_fragments is not None:
         plan.append((LINK_FRAGMENTS, key_strs))
+    layouts = layouts or {}
+    plan += [(f"{VERTEX_ATTRIBUTES}/{name}", key_strs) for name in layouts]
+    cells: dict[tuple[str, ChunkCoords], npt.NDArray] = {}
+    attr_parts: dict[str, list[npt.NDArray]] = {name: [] for name in layouts}
 
     positions: list[npt.NDArray] = []
     owners: list[npt.NDArray[np.int64]] = []
@@ -906,6 +978,14 @@ def read_object_links(
                     read_fragment(level_group, cc, frag, dtype=dtype, ndim=ndim),
                 )
                 owners.append(np.full(len(rows), oid, dtype=np.int64))
+                for name, (a_dtype, a_ncols) in layouts.items():
+                    cell = cells.get((name, cc))
+                    if cell is None:
+                        cell = cells[(name, cc)] = attribute_cell(
+                            level_group, name, ".".join(str(c) for c in cc),
+                            len(row_maps[cc]), a_dtype, a_ncols, level,
+                        )
+                    attr_parts[name].append(cell[rows])
                 # An empty fragment's start could index past the end.
                 if len(rows):
                     starts.append(running)
@@ -916,6 +996,8 @@ def read_object_links(
                 link_fragments=link_fragments,
             )
 
+    if row_maps_out is not None:
+        row_maps_out.update(row_maps)
     link_rows = np.zeros((0, link_width), dtype=np.int64)
     if face_vi.shape[0] and face_vi.shape[1] == link_width:
         link_rows = _endpoints_through_row_maps(face_chunks, face_vi, row_maps)
@@ -924,6 +1006,7 @@ def read_object_links(
         np.concatenate(owners),
         link_rows,
         np.asarray(starts, dtype=np.int64),
+        {name: columns(parts, *layouts[name]) for name, parts in attr_parts.items()},
     )
 
 

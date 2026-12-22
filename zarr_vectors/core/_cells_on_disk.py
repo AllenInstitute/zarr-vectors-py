@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._concurrency import gather
 from zarr_vectors.core._zarr_compat import async_array
 
 # Windows has no os.pread, and os.open there defaults to text mode.
@@ -276,14 +277,25 @@ def _read_ranges(items: list[tuple[str, int, int]]) -> list[bytes | None | Excep
     return out
 
 
+#: Longest first read of a zarr-octree shard's index; a longer index takes a
+#: second read.  Real indexes are about 1 kB, far under the codec's bound.
+_OCTREE_INDEX_GUESS = 16 << 10
+
+
+def _octree_index_guess(shard_shape: tuple[int, ...]) -> int:
+    from zarr_octree.codec import index_read_nbytes
+
+    return min(index_read_nbytes(shard_shape), _OCTREE_INDEX_GUESS)
+
+
 def _read_octree_index(src: CellSource, path: str) -> Any:
     """A zarr-octree shard's sparse index as dense rows plus each cell's run:
     one tail read, a second if it is larger."""
-    from zarr_octree.codec import dense_rows, index_read_nbytes, index_tail_nbytes
+    from zarr_octree.codec import dense_rows, index_tail_nbytes
 
     with open(path, "rb") as fh:
         size = fh.seek(0, os.SEEK_END)
-        n = min(size, index_read_nbytes(src.shard_shape))
+        n = min(size, _octree_index_guess(src.shard_shape))
         fh.seek(size - n)
         tail = fh.read(n)
         need = index_tail_nbytes(tail)
@@ -384,13 +396,13 @@ def _coalescing(src: CellSource | None = None) -> tuple[str, int, int]:
     ``_batch_reader.shard_reader_for``: under the default ``auto``, every
     array); an array read by the standard reader reads one range per cell.
 
-    ``auto`` (the default): a zarr-octree shard's wanted cells are read one
-    range per run -- first to last wanted cell -- and any other shard's as
-    ``gap:65536:1048576``.  ``runs``: by run in zarr-octree shards, one range
-    per cell elsewhere.  ``none``: one range per cell everywhere.
-    ``gap:<bytes>:<span>``: any shard's cells in offset order share a range
-    while the gap to the next is at most ``bytes`` and the range at most
-    ``span``.
+    ``auto`` (the default): as ``gap:65536:1048576``, except that in a
+    zarr-octree shard the wanted cells of one run always share a read and
+    whole runs are what the gap and span rule joins.  ``runs``: by run in
+    zarr-octree shards, one range per cell elsewhere.  ``none``: one range
+    per cell everywhere.  ``gap:<bytes>:<span>``: any shard's cells in offset
+    order share a range while the gap to the next is at most ``bytes`` and
+    the range at most ``span``.
     """
     from zarr_vectors.core._batch_reader import shard_reader_for
 
@@ -417,20 +429,29 @@ def _spans(
 ) -> list[tuple[int, int, list[int]]]:
     """Group ``rows`` -- (row id, object, offset, size, run, :func:`_coalescing`),
     sorted by object then offset -- into ``(start, stop, row ids)`` reads."""
-    out: list[tuple[int, int, list[int]]] = []
+    # The cells that stay together whatever their span: those of one run.
+    units: list[tuple[Any, int, int, list[int], str, int, int]] = []
     prev_obj, prev_run = None, -1
     for row, obj, off, size, run, (mode, gap, span) in rows:
-        if out and size >= 0 and obj == prev_obj:
-            lo, hi, members = out[-1]
-            if mode in ("runs", "auto") and run >= 0 and run == prev_run:
-                out[-1] = (lo, max(hi, off + size), members + [row])
-                continue
-            by_gap = mode == "gap" or (mode == "auto" and run < 0)
-            if by_gap and off - hi <= gap and off + size - lo <= span:
-                out[-1] = (lo, max(hi, off + size), members + [row])
-                continue
-        out.append((off, off + size, [row]))
+        if (
+            units and size >= 0 and obj == prev_obj
+            and mode in ("runs", "auto") and run >= 0 and run == prev_run
+        ):
+            _, lo, hi, members, *_rest = units[-1]
+            units[-1] = (obj, lo, max(hi, off + size), members + [row], mode, gap, span)
+        else:
+            units.append((obj, off, off + size, [row], mode, gap, span))
         prev_obj, prev_run = obj, run
+    out: list[tuple[int, int, list[int]]] = []
+    prev_obj = None
+    for obj, off, end, members, mode, gap, span in units:
+        if out and obj == prev_obj and end >= off and mode in ("gap", "auto"):
+            lo, hi, joined = out[-1]
+            if off - hi <= gap and end - lo <= span:
+                out[-1] = (lo, max(hi, end), joined + members)
+                continue
+        out.append((off, end, members))
+        prev_obj = obj
     return out
 
 
@@ -542,26 +563,33 @@ def _span_starts(
     vectorised; a gap is measured from the previous cells' furthest end."""
     mode, gap, span = _coalescing(src)
     new = np.ones(len(off), dtype=bool)
-    same = shard[1:] == shard[:-1]
+    if mode == "none" or not len(off):
+        return new
     if mode in ("runs", "auto") and run is not None:  # zarr-octree: by run
-        new[1:] = ~(same & (run[1:] == run[:-1]))
+        new[1:] = (shard[1:] != shard[:-1]) | (run[1:] != run[:-1])
+    if mode == "runs":
         return new
-    if mode not in ("gap", "auto") or not len(off):
-        return new
+    # What the gap and span rule joins: whole runs, else single cells.
+    first = np.flatnonzero(new)
+    shard, off = shard[first], off[first]
+    end = np.maximum.reduceat(end, first)
+    joins = np.ones(len(first), dtype=bool)
     # The furthest end so far, within each shard: lifted by shard so a
     # running maximum does not carry over from one shard to the next.
     lift = shard * (int(end.max()) + 1)
     reach = np.maximum.accumulate(end + lift) - lift
-    new[1:] = ~(same & (off[1:] - reach[:-1] <= gap))
-    starts = np.flatnonzero(new).tolist() + [len(off)]
+    joins[1:] = ~((shard[1:] == shard[:-1]) & (off[1:] - reach[:-1] <= gap))
+    starts = np.flatnonzero(joins).tolist() + [len(off)]
     for lo, hi in zip(starts[:-1], starts[1:]):  # then no read longer than span
         if int(reach[hi - 1]) - int(off[lo]) <= span:
             continue
         ends = np.maximum.accumulate(end[lo:hi])
         i = lo
         while i < hi:
-            new[i] = True
+            joins[i] = True
             i = max(i + 1, lo + int(np.searchsorted(ends, int(off[i]) + span, side="right")))
+    new[:] = False
+    new[first[joins]] = True
     return new
 
 
@@ -667,8 +695,6 @@ SMALL_CELL_BYTES = 128
 
 def _store_get_many(store: Any, items: list[tuple[str, Any]]) -> list[bytes | None | Exception]:
     """``store.get(key, byte_range=...)`` for each item, gathered."""
-    import asyncio
-
     from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 
     prototype = default_buffer_prototype()
@@ -681,7 +707,7 @@ def _store_get_many(store: Any, items: list[tuple[str, Any]]) -> list[bytes | No
         return None if buf is None else buf.to_bytes()
 
     async def run() -> list[Any]:
-        return list(await asyncio.gather(*(one(k, r) for k, r in items)))
+        return await gather(one(k, r) for k, r in items)
 
     return sync(run())
 
@@ -697,12 +723,27 @@ def read_indexes(src: CellSource, keys: list[str]) -> list[np.ndarray | None | E
     """
     if src.local_root is not None:
         return _batched(_read_index, [(src, _file(src, k)) for k in keys])
+    from zarr_vectors._query_nodes import keep_shard_index, shard_index
+
+    held = [shard_index(src.store, k) for k in keys]
+    missing = [k for k, index in zip(keys, held) if index is None]
+    if not missing:
+        return held
+    got = dict(zip(missing, _fetch_indexes(src, missing)))
+    for key, index in got.items():
+        if isinstance(index, np.ndarray):
+            keep_shard_index(src.store, key, index)
+    return [got[k] if index is None else index for k, index in zip(keys, held)]
+
+
+def _fetch_indexes(src: CellSource, keys: list[str]) -> list[np.ndarray | None | Exception]:
+    """:func:`read_indexes` through the store."""
     from zarr.abc.store import RangeByteRequest, SuffixByteRequest
 
     if src.index_format == "zarr_octree":
-        from zarr_octree.codec import dense_rows, index_read_nbytes, index_tail_nbytes
+        from zarr_octree.codec import dense_rows, index_tail_nbytes
 
-        guess = SuffixByteRequest(index_read_nbytes(src.shard_shape))
+        guess = SuffixByteRequest(_octree_index_guess(src.shard_shape))
         tails = _store_get_many(src.store, [(k, guess) for k in keys])
         longer = [
             i for i, t in enumerate(tails) if isinstance(t, bytes) and index_tail_nbytes(t) > len(t)

@@ -33,8 +33,6 @@ from zarr_vectors.constants import (
 from zarr_vectors.core.arrays import (
     _chunk_key,
     _reshape_vertex_buffer,
-    attribute_buffer,
-    attribute_layout,
     create_attribute_array,
     create_object_attributes_array,
     create_object_index_array,
@@ -67,9 +65,20 @@ from zarr_vectors.core.store import (
     read_level_metadata,
     read_root_metadata,
 )
-from zarr_vectors.exceptions import ArrayError, StoreError, ZVDeprecationWarning
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+    ArrayError,
+    StoreError,
+    ZVDeprecationWarning,
+)
 from zarr_vectors.spatial.chunking import (
     compute_bounds,
+)
+from zarr_vectors.types._cells import (
+    attribute_cell,
+    attribute_layouts,
+    require_vertices,
+    vertex_rows,
 )
 from zarr_vectors.typing import (
     BinShape,
@@ -455,6 +464,7 @@ def read_lines(
     object_ids: list[int] | None = None,
     bbox: BoundingBox | None = None,
     attribute_filter: dict[str, Any] | None = None,
+    attribute_names: list[str] | None = None,
     backend: str | None = None,
 ) -> dict[str, Any]:
     """Read finite lines from a zarr vectors store.
@@ -466,10 +476,13 @@ def read_lines(
         object_ids: Optional list of line (object) IDs to read.
         bbox: Optional bounding box filter (lines with any endpoint
             inside the box are returned).
+        attribute_names: Per-vertex attributes to read.  ``None`` reads
+            every one the level holds, ``[]`` none.
 
     Returns:
         Dict with:
         - ``endpoints``: ``(M, 2, D)`` array of line endpoints
+        - ``object_ids``: ``(M,)`` id of each line returned
         - ``line_count``: number of lines returned
     """
     root = open_store(store_path, backend=backend)
@@ -494,6 +507,7 @@ def read_lines(
             object_ids=object_ids,
             bbox=bbox,
             attribute_filter=attribute_filter,
+            attribute_names=attribute_names,
         )
 
 
@@ -504,6 +518,7 @@ def _read_lines(
     object_ids: list[int] | None,
     bbox: BoundingBox | None,
     attribute_filter: dict[str, Any] | None,
+    attribute_names: list[str] | None,
 ) -> dict[str, Any]:
     """Body of :func:`read_lines`, against an already-open store.
 
@@ -513,13 +528,14 @@ def _read_lines(
     """
     root_meta = read_root_metadata(root)
     level_group = get_resolution_level(root, level)
+    require_vertices(root, level_group, level)
     ndim = root_meta.sid_ndim
 
     dtype = np.float32
     try:
         vmeta = level_group.read_array_meta(VERTICES)
         dtype = np.dtype(vmeta.get("dtype", "float32"))
-    except Exception:
+    except MISSING_ERRORS:
         pass
 
     # Per-endpoint attributes, if the store carries any.  Read here,
@@ -527,21 +543,17 @@ def _read_lines(
     # per-object assembly the endpoints below do -- the facade's
     # level-ordered gather cannot be aligned to it, and for a multi-chunk
     # store would silently pair each value with the wrong endpoint.
-    attr_layouts: dict[str, tuple[np.dtype, int]] = {}
-    try:
-        _attr_names = sorted(level_group[VERTEX_ATTRIBUTES].children())
-    except Exception:
-        _attr_names = []
-    if _attr_names:
+    if attribute_names is None:
+        attribute_names = (
+            sorted(level_group[VERTEX_ATTRIBUTES].children())
+            if VERTEX_ATTRIBUTES in level_group else []
+        )
+    if attribute_names:
         # One gather for the whole family rather than a lookup per name.
         level_group.prime_nodes(
-            [f"{VERTEX_ATTRIBUTES}/{_n}" for _n in _attr_names],
+            [f"{VERTEX_ATTRIBUTES}/{_n}" for _n in attribute_names],
         )
-    for _name in _attr_names:
-        try:
-            attr_layouts[_name] = attribute_layout(level_group, _name)
-        except Exception:
-            continue
+    attr_layouts = attribute_layouts(level_group, list(attribute_names))
 
     # Resolve attribute_filter → leading-bin index (per-object lines:
     # all of an object's chunks share the same leading coord).
@@ -549,7 +561,7 @@ def _read_lines(
     if attribute_filter:
         try:
             lm = read_level_metadata(root, level)
-        except Exception:
+        except MISSING_ERRORS:
             lm = None
         if (
             lm is None
@@ -590,7 +602,7 @@ def _read_lines(
             pruning = read_object_manifests(
                 level_group, ids=[int(o) for o in object_ids],
             )
-        except Exception:
+        except MISSING_ERRORS:
             pruning = {}
         kept: list[int] = []
         for oid in object_ids:
@@ -748,23 +760,16 @@ def _read_lines(
                 fi = read_vertex_fragment_index(level_group, cc)
             except (ArrayError, StoreError):
                 continue
+            n_rows = vertex_rows(level_group, key, fi, dtype, ndim, level)
             full = _reshape_vertex_buffer(raw, dtype, ndim)
             _gather_ends(full, fi, entries, first_rows, last_rows, row_counts, served)
             for _name, (_adt, _ancols) in attr_layouts.items():
-                try:
-                    buf = attribute_buffer(
-                        level_group.read_bytes(f"{VERTEX_ATTRIBUTES}/{_name}", key),
-                        fi, _adt, what=f"Attribute '{_name}' chunk {key}",
-                    )
-                except (ArrayError, StoreError):
-                    continue
-                # One row per vertex, ``ncols`` values each; a cell of any
-                # other width cannot be aligned and is skipped, which
-                # drops the column below rather than misaligning it.
-                if buf is None or buf.shape[0] != full.shape[0] or buf.shape[1] != _ancols:
-                    continue
+                buf = attribute_cell(level_group, _name, key, n_rows, _adt, _ancols, level)
+                if buf.shape[1] != _ancols and not attr_served[_name].any():
+                    attr_first[_name] = np.zeros((n_slots, buf.shape[1]), dtype=_adt)
+                    attr_last[_name] = np.zeros((n_slots, buf.shape[1]), dtype=_adt)
                 _gather_ends(
-                    buf[:, 0] if _ancols == 1 else buf, fi, entries,
+                    buf[:, 0] if buf.shape[1] == 1 else buf, fi, entries,
                     attr_first[_name], attr_last[_name],
                     attr_rows[_name], attr_served[_name],
                 )
@@ -773,6 +778,7 @@ def _read_lines(
         endpoints_out = np.stack(
             [first_rows[emitted], last_rows[emitted]], axis=1,
         )  # (M, 2, D)
+        ids_out = np.asarray(slot_oids, dtype=np.int64)[emitted]
         # Per attribute, the ``(2M, ...)`` column in endpoint order: row
         # 2k is endpoint 0 of line k and row 2k+1 endpoint 1, the order
         # ``endpoints`` flattens in.  Kept only when every emitted line
@@ -811,6 +817,7 @@ def _read_lines(
         )
         mask = in_a | in_b
         endpoints_out = endpoints_out[mask]
+        ids_out = ids_out[mask]
         # Two attribute rows per line, so the per-line mask repeats.
         keep_mask = np.repeat(mask, 2)
 
@@ -824,5 +831,6 @@ def _read_lines(
     return {
         "endpoints": endpoints_out,
         "vertex_attributes": attrs_out,
+        "object_ids": ids_out,
         "line_count": len(endpoints_out),
     }

@@ -15,7 +15,11 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import numpy.typing as npt
 
-from zarr_vectors.exceptions import ArrayError, StoreError
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+    ArrayError,
+    StoreError,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from zarr_vectors.api.level import Level
@@ -61,7 +65,7 @@ class ObjectCatalog:
             group = get_resolution_level(
                 self._level.dataset._group, self._level.index,
             )
-        except Exception:
+        except MISSING_ERRORS:
             return 0
         return object_count(group)
 
@@ -82,7 +86,7 @@ class ObjectCatalog:
 
         try:
             return object_present_count(self._group())
-        except Exception:
+        except MISSING_ERRORS:
             return len(self)
 
     def __getitem__(self, key: int | Sequence[int] | slice) -> ReadResult:
@@ -132,6 +136,39 @@ class ObjectCatalog:
             # decode failure too -- returning every id as present is a
             # plausible-looking wrong answer, which is the worst kind.
             return all_ids
+
+    def attributes(
+        self,
+        ids: Sequence[int] | None = None,
+        names: Sequence[str] | None = None,
+    ) -> dict[str, npt.NDArray[Any]]:
+        """Per-object attribute values, row ``i`` for ``ids[i]``.
+
+        Args:
+            ids: Object ids; the default is :meth:`ids`.
+            names: Attributes to read; the default is every one.
+
+        Raises:
+            SelectionError: For an id or a name the level does not have.
+        """
+        from zarr_vectors.api.select import SelectionError
+        from zarr_vectors.core.arrays import object_rows_for_ids, read_object_attributes
+
+        ids = self.ids() if ids is None else np.asarray(ids, dtype=np.int64)
+        known = self._level.attribute_names("object")
+        names = known if names is None else names
+        unknown = [n for n in names if n not in known]
+        if unknown:
+            raise SelectionError(
+                f"level {self._level.index} has no object attribute {unknown}; it "
+                f"has {list(known) or 'none'}"
+            )
+        group = self._group()
+        found, rows = object_rows_for_ids(group, ids)
+        if found.size != ids.size:
+            missing = np.setdiff1d(ids, found)[:10].tolist()
+            raise SelectionError(f"level {self._level.index} has no object id {missing}")
+        return {name: read_object_attributes(group, name)[rows] for name in names}
 
     def present_mask(self) -> npt.NDArray[Any]:
         """Per-slot boolean: does this id hold any geometry?

@@ -130,6 +130,36 @@ metadata. `Query.explain()` and `Query.cells()` show what a read will fetch
 before it runs. [Deferred reads and out-of-core
 access](../tutorials/multiscale/lazy_loading.md) covers reading cell by cell.
 
+`limit=n` returns the first `n` vertices of the whole read and fetches only
+what holds them: the first cells for points, meshes and graphs, the first
+objects for lines, polylines and streamlines. With `bbox=`, `near=`,
+`objects=`, `groups=`, `where=` or `cells=`, the selection is read and then
+cut.
+
+### What a handle keeps between reads
+
+A query opens every array it needs in one round. A read-only dataset (the
+default `mode="r"`) also keeps array metadata and shard indexes, so later
+queries on the same handle request only the cells.
+
+It therefore assumes the store does not change under it. After another
+process or handle writes to the store, call `ds.refresh()`; without that,
+new cells are missed, and a rewritten shard can fail to decode or decode
+wrongly. A `mode="r+"` dataset keeps nothing between reads.
+
+### Requests in flight
+
+A read asks for its cells concurrently, at most `ZARR_VECTORS_CONCURRENCY`
+requests at a time (default 256). Lower it if the store throttles or the
+connection pool is small; raise it for a fast store a long way off. It is
+separate from Zarr's `async.concurrency`, which does not apply to these reads.
+
+```python
+import os
+
+os.environ["ZARR_VECTORS_CONCURRENCY"] = "64"
+```
+
 ## Consolidate the metadata
 
 Opening a store reads one `zarr.json` per group and array. Consolidating

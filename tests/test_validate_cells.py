@@ -143,3 +143,21 @@ def test_draco_mesh_passes(tmp_path):
     )
     result = validate(path, level=5)
     assert result.ok, result.summary()
+
+
+def test_one_declared_column_over_wider_rows_is_a_warning(tmp_path):
+    """0.10's write_polylines declared one column for every attribute."""
+    from zarr_vectors.core import convention as zvc
+    from zarr_vectors.types.polylines import write_polylines
+
+    path = str(tmp_path / "s")
+    line = np.cumsum(np.full((20, 3), 2.5), 0).astype("f4")
+    write_polylines(path, [line], chunk_shape=(25.0,) * 3, bounds=([0] * 3, [100] * 3),
+                    vertex_attributes={"rgb": [np.zeros((20, 3), "f4")]})
+    assert validate(path, level=5).ok
+    array = zarr.open_array(f"{path}/0/vertex_attributes/rgb")
+    zvc.set_field(array.attrs, "row_shape", [])
+    zvc.del_field(array.attrs, "channel_names")
+    result = validate(path, level=5)
+    assert result.ok, result.errors
+    assert any("declares 1 column but its rows hold 3" in w for w in result.warnings)

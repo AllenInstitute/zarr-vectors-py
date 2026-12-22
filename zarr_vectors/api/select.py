@@ -183,7 +183,13 @@ class Selection:
             self.near is not None
             or self.limit is not None
             or self.cells is not None
+            or self.matches_nothing()
         )
+
+    def matches_nothing(self) -> bool:
+        """Whether the boxes and sphere asked for do not overlap."""
+        box = self.to_reader_kwargs(supports=("bbox",)).get("bbox")
+        return box is not None and bool((box[0] > box[1]).any())
 
     def cells_pushed_down(self, *, supports: Sequence[str]) -> bool:
         """Whether ``cells`` reached the reader rather than the post-filter."""
@@ -205,6 +211,38 @@ def _intersect_ids(
     return [i for i in a if i in keep]
 
 
+def _check_terms(terms: Mapping[str, Any], ndim: int) -> None:
+    """Refuse a box, sphere or limit that cannot mean what was typed.
+
+    Applied to each call's own arguments: two valid boxes that do not
+    overlap intersect to an empty one, which is not an error.
+    """
+    bbox = terms.get("bbox")
+    if bbox is not None:
+        lo, hi = (np.asarray(c, dtype=np.float64) for c in bbox)
+        if lo.shape != (ndim,) or hi.shape != (ndim,):
+            raise SelectionError(
+                f"bbox corners must each have {ndim} coordinates; got "
+                f"{lo.shape} and {hi.shape}"
+            )
+        if (lo > hi).any():
+            raise SelectionError(
+                f"bbox is reversed: min corner {lo.tolist()} exceeds max corner "
+                f"{hi.tolist()}"
+            )
+    near = terms.get("near")
+    if near is not None:
+        centre, radius = near
+        if np.shape(centre) != (ndim,) or radius < 0:
+            raise SelectionError(
+                f"near= takes a {ndim}-coordinate centre and a radius >= 0; "
+                f"got {near!r}"
+            )
+    limit = terms.get("limit")
+    if limit is not None and limit < 0:
+        raise SelectionError(f"limit must be >= 0; got {limit}")
+
+
 class Query:
     """A pending read.  Nothing happens until a terminal is called.
 
@@ -222,9 +260,11 @@ class Query:
 
     def select(self, **kw: Any) -> Query:
         """Narrow further.  Returns a new query; this one is unchanged."""
+        _check_terms(kw, self._level.dataset.ndim)
         return Query(self._level, self._selection.intersect(Selection(**kw)))
 
     def limit(self, n: int) -> Query:
+        _check_terms({"limit": n}, self._level.dataset.ndim)
         return Query(self._level, replace(self._selection, limit=int(n)))
 
     @property
@@ -236,11 +276,9 @@ class Query:
 
     def read(self) -> ReadResult:
         """Execute and return the whole answer."""
-        from zarr_vectors import _query_nodes
-
         level = self._level
-        with _query_nodes.primed(level._dataset._group, level.index), level._held_store():
-            return self._level._execute(self._selection)
+        with level._primed(), level._held_store():
+            return level._execute(self._selection)
 
     async def aread(self) -> ReadResult:
         """Execute without ever blocking on zarr's ``sync()`` bridge.

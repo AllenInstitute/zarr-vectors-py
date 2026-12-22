@@ -480,6 +480,11 @@ class Group:
             # short is re-run once the listing is in the snapshot.
             offline.misses.add(("list", own))
             return []
+        from zarr_vectors._query_nodes import listing
+
+        known = listing(self._zarr.store, self._zarr.path)
+        if known is not None:
+            return list(known)
         return sorted(
             set(self._zarr.group_keys()) | set(self._zarr.array_keys())
         )
@@ -500,7 +505,12 @@ class Group:
         """
         if self._offline is not None:
             return self.children()
+        from zarr_vectors._query_nodes import listing
+
         store_path = self._zarr.store_path
+        known = listing(store_path.store, store_path.path)
+        if known is not None:
+            return list(known)
         if isinstance(store_path.store, LocalStore):
             try:
                 names = os.listdir(

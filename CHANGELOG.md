@@ -17,6 +17,15 @@ Versioning is described in
   `to_uniform`, and reads return them.
 - `EditSession.vertex_ref`, `vertex_at`, `writable_refs`, `writable_object` and
   `current_id`. A session stays usable after `flush()`.
+- Reads return edge attributes and per-object attributes:
+  `ReadResult.edge_attributes`, `object_attributes` and `attribute_objects`, and
+  `level.objects.attributes()`. `attributes=()` turns them off.
+- Every `read_*` function takes `attribute_names`, `read_graph` also
+  `edge_attribute_names`, and `read_lines` returns `object_ids`.
+- `Dataset.refresh()`. A dataset opened read-only keeps metadata and shard
+  indexes between queries.
+- `ZARR_VECTORS_CONCURRENCY` (default 256) bounds the requests in flight.
+- `exceptions.DamagedDataError`, raised when cells disagree with each other.
 - `py.typed`, so type checkers use the package's annotations.
 - A reader-support table in the codec pipeline docs, a performance page, a
   versioning page and a contributing guide.
@@ -40,6 +49,9 @@ Versioning is described in
 - Edits refuse positions outside the chunk grid, unknown attribute names, links
   stored in `duplicate` mode, and adding vertices to a level chunked by an
   attribute.
+- A reversed or wrong-rank box, a negative limit or radius, or an unknown object
+  id or attribute raises `SelectionError`; these returned plausible answers.
+- `near=` on lines and polylines returns whole objects.
 - `vacuum` renumbers ids once for the whole store.
 - Octree-chunked levels return leaves in the order of their anchors.
 - Repacking and rebinning find cells by listing the store, keep each array's
@@ -60,6 +72,13 @@ Versioning is described in
 
 ### Fixed
 
+- `read(limit=n)` returns the first `n` vertices of the whole read, and fetches
+  only what it needs: `limit=10` on two million points reads 0.3 MB, not 79 MB.
+- A box read of points no longer fetches every object manifest.
+- Sharded reads on Icechunk fetch each shard index once (3.8 MB instead of
+  512 MB in one test).
+- Damaged data raises instead of returning fewer rows or dropping an attribute.
+- `ZVWriter.add_attribute` records the attribute's dtype and columns.
 - Moving, adding or removing a vertex keeps every other vertex, all vertex
   attributes and all links in step. Before, edits could shift attributes onto
   the wrong vertices and leave links pointing at the wrong rows.

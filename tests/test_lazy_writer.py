@@ -50,8 +50,17 @@ def test_add_attribute_round_trip(tmp_path):
 
     out = read_points(str(store), attribute_names=["normal"])
     assert "normal" in out["vertex_attributes"]
-    # Data flattens via read_points's ncols=1 path; total count matches.
-    assert out["vertex_attributes"]["normal"].size == 200 * 3
+    assert out["vertex_attributes"]["normal"].shape == (200, 3)
+
+
+def test_add_attribute_records_its_dtype_and_replaces_another(tmp_path):
+    store, _ = _make_store(tmp_path, n=120)
+    for values in (np.linspace(0, 1, 120), np.arange(240, dtype="i2").reshape(120, 2)):
+        with zv_writer(open_zv(str(store))[0]) as w:
+            w.add_attribute_sync("a", values)
+        got = read_points(str(store), attribute_names=["a"])["vertex_attributes"]["a"]
+        assert (got.dtype, got.shape) == (values.dtype, values.shape)
+        assert np.array_equal(np.sort(got.ravel()), np.sort(values.ravel()))
 
 
 def test_add_attribute_sync_mirror(tmp_path):

@@ -180,11 +180,9 @@ class TestAdapterFidelity:
         assert result.part_count >= 1
         assert sum(s.stop - s.start for s in result.parts) == result.vertex_count
 
-    def test_attributes_read_distinguishes_empty_from_unattempted(self, mesh_store):
-        # read_mesh has no attribute keyword at all, so "no attributes"
-        # here means "never looked", not "none exist".
+    def test_a_mesh_without_attributes_says_it_looked(self, mesh_store):
         got = zv.open(mesh_store).read()
-        assert got.attributes_read is False
+        assert got.attributes_read and not got.attributes
 
 
 class TestBboxAndObjectSelection:

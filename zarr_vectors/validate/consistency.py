@@ -382,6 +382,7 @@ def _check_chunks(
     attributes = _vertex_attribute_layouts(lg, prefix, report)
     # Row width of an attribute that records none: the first cell's.
     widths: dict[str, int] = {name: w for name, (_, w) in attributes.items() if w}
+    sized: set[str] = set()   # attributes a cell has confirmed the width of
     outside: list[tuple[tuple, int, int]] = []
 
     keys = [".".join(str(c) for c in ck) for ck in chunk_keys]
@@ -451,6 +452,20 @@ def _check_chunks(
                     if not row and len(cell) % (n * attr_dtype.itemsize) == 0:
                         widths[name] = len(cell) // (n * attr_dtype.itemsize)
                         row = attr_dtype.itemsize * widths[name]
+                    if (
+                        widths.get(name) == 1 and name not in sized
+                        and len(cell) != n * row and len(cell) % (n * row) == 0
+                    ):
+                        # Written by a release that recorded one column for
+                        # every attribute; readers size rows by the cell.
+                        widths[name] = len(cell) // (n * row)
+                        row *= widths[name]
+                        report.warning(
+                            "attribute-width",
+                            f"{prefix}: attribute {name!r} declares 1 column but its "
+                            f"rows hold {widths[name]}",
+                        )
+                    sized.add(name)
                     if not row or len(cell) != n * row:
                         report.error(
                             "attribute",

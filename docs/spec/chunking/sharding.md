@@ -201,6 +201,16 @@ so append in shard-sized blocks.
 
 Any other value raises `ValueError` on the first sharded read.
 
+`ZARR_VECTORS_COALESCE` selects which wanted cells of one shard share a byte
+range read (`optimised` reader):
+
+| Value | Behaviour |
+|-------|-----------|
+| `auto` (default) | Cells in offset order share a read while the gap is at most 64 KiB and the read at most 1 MiB. In an octree shard the cells of one run are never split, and whole runs are what the rule joins |
+| `runs` | One read per run in octree shards, one per cell elsewhere |
+| `none` | One read per cell |
+| `gap:<bytes>:<span>` | As `auto` with these limits, ignoring runs |
+
 ### Validation
 
 [`zarr_vectors.validate`](../validation/overview.md) reads sharded and

@@ -97,7 +97,7 @@ def _sorted(p):
 
 
 QUERIES = [((10, 10, 10), (60, 60, 60)), ((0, 0, 0), (BOX, BOX, BOX)), ((70, 5, 30), (95, 40, 90))]
-OBJECTS = [3, 17, 41]
+OBJECTS = [3, 7, 9]
 
 
 def _answers(ds):

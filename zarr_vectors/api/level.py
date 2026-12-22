@@ -23,8 +23,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import numpy.typing as npt
 
+from zarr_vectors import _query_nodes
 from zarr_vectors.api.result import Attributes, ReadResult
-from zarr_vectors.api.select import Query, Selection
+from zarr_vectors.api.select import Query, Selection, _check_terms
 from zarr_vectors.constants import (
     FRAGMENT_ATTRIBUTES,
     GEOM_GRAPH,
@@ -40,7 +41,9 @@ from zarr_vectors.constants import (
     VERTEX_ATTRIBUTES,
 )
 from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
     ArrayError,
+    DamagedDataError,
     MetadataError,
     StoreError,
     ZVError,
@@ -70,17 +73,19 @@ _READERS: dict[str, tuple[str, str, tuple[str, ...], str]] = {
     ),
     GEOM_LINE: (
         "zarr_vectors.types.lines", "read_lines",
-        ("bbox", "object_ids", "attribute_filter"),
+        ("bbox", "object_ids", "attribute_names", "attribute_filter"),
         "from_lines",
     ),
     GEOM_POLYLINE: (
         "zarr_vectors.types.polylines", "read_polylines",
-        ("bbox", "object_ids", "group_ids", "chunks", "attribute_filter"),
+        ("bbox", "object_ids", "group_ids", "chunks", "attribute_names",
+         "attribute_filter"),
         "from_polylines",
     ),
     GEOM_STREAMLINE: (
         "zarr_vectors.types.polylines", "read_polylines",
-        ("bbox", "object_ids", "group_ids", "chunks", "attribute_filter"),
+        ("bbox", "object_ids", "group_ids", "chunks", "attribute_names",
+         "attribute_filter"),
         "from_polylines",
     ),
     # Meshes, graphs and skeletons take no ``group_ids``, and
@@ -90,17 +95,19 @@ _READERS: dict[str, tuple[str, str, tuple[str, ...], str]] = {
     # it with a message about what the CALLER typed.
     GEOM_MESH: (
         "zarr_vectors.types.meshes", "read_mesh",
-        ("bbox", "object_ids", "chunks", "attribute_filter"),
+        ("bbox", "object_ids", "chunks", "attribute_names", "attribute_filter"),
         "from_mesh",
     ),
     GEOM_GRAPH: (
         "zarr_vectors.types.graphs", "read_graph",
-        ("bbox", "object_ids", "chunks", "attribute_filter"),
+        ("bbox", "object_ids", "chunks", "attribute_names", "edge_attribute_names",
+         "attribute_filter"),
         "from_graph",
     ),
     GEOM_SKELETON: (
         "zarr_vectors.types.graphs", "read_graph",
-        ("bbox", "object_ids", "chunks", "attribute_filter"),
+        ("bbox", "object_ids", "chunks", "attribute_names", "edge_attribute_names",
+         "attribute_filter"),
         "from_graph",
     ),
 }
@@ -121,6 +128,14 @@ _ATTR_GROUPS: dict[str, str] = {
     "group": GROUP_ATTRIBUTES,
     "link": LINK_ATTRIBUTES,
 }
+
+
+def _or_true(get: Any) -> bool:
+    """``get()``, or True when the level cannot say what it is."""
+    try:
+        return bool(get())
+    except (ZVError, KeyError):
+        return True
 
 
 def _narrows(selection: Selection) -> bool:
@@ -324,11 +339,11 @@ class Level:
         level_group = self.store
         try:
             family = level_group[_ATTR_GROUPS[kind]]
-        except Exception:
+        except MISSING_ERRORS:
             return ()
         try:
             return tuple(sorted(family.children()))
-        except Exception:
+        except MISSING_ERRORS:
             return ()
 
     # ---------------- selection ----------------
@@ -370,9 +385,21 @@ class Level:
         finally:
             self._held = None
 
+    @contextlib.contextmanager
+    def _primed(self) -> Iterator[None]:
+        """Resolve what a read of this level needs in one gather; a
+        read-only dataset starts from, and keeps, what earlier reads did."""
+        dataset = self._dataset
+        root = dataset._group
+        links = _or_true(lambda: self.kind in (GEOM_MESH, GEOM_GRAPH, GEOM_SKELETON))
+        cache = dataset._cache if root._zarr.store.read_only else None
+        with _query_nodes.primed(root, self._index, links=links, cache=cache):
+            yield
+
     def select(self, **kw: Any) -> Query:
         """Build a query against this level.  Nothing is read yet."""
         kw.setdefault("level", self._index)
+        _check_terms(kw, self._dataset.ndim)
         return Query(self, Selection(**kw))
 
     def read(self, **kw: Any) -> ReadResult:
@@ -406,9 +433,12 @@ class Level:
         outcome -- and is said here in the caller's own terms rather
         than as a reader parameter they never passed.
         """
+        self._check_attribute_names(selection)
         if selection.objects is None and selection.groups is None:
             return
         self._check_has_objects(selection)
+        if selection.objects is not None:
+            self._check_object_ids(selection)
         if selection.groups is None:
             return
         if self.kind not in (GEOM_MESH, GEOM_GRAPH, GEOM_SKELETON):
@@ -535,6 +565,44 @@ class Level:
                     break
         return np.unique(np.asarray(out, dtype=np.int64))
 
+    def _check_attribute_names(self, selection: Selection) -> None:
+        """Refuse an attribute the level does not hold."""
+        from zarr_vectors.api.select import SelectionError
+
+        asked = selection.attributes
+        if asked == "all" or not asked:
+            return
+        target = self._target(selection)
+        known = target.attribute_names("vertex")
+        unknown = [n for n in ([asked] if isinstance(asked, str) else asked) if n not in known]
+        if unknown:
+            raise SelectionError(
+                f"level {target.index} has no vertex attribute {unknown}; it has "
+                f"{list(known) or 'none'}"
+            )
+
+    def _check_object_ids(self, selection: Selection) -> None:
+        """Refuse an id that neither this level nor level 0 knows.
+
+        An id a sparser level dropped is known at level 0 and reads empty.
+        """
+        from zarr_vectors.api.select import SelectionError
+        from zarr_vectors.core.arrays import object_rows_for_ids
+
+        ids = np.asarray([int(i) for i in (selection.objects or ())], dtype=np.int64)
+        if not ids.size:
+            return
+        target = self._target(selection)
+        unknown = np.setdiff1d(ids, object_rows_for_ids(target.store, ids)[0])
+        if unknown.size and target.index != 0 and 0 in self._dataset.levels:
+            base = self._dataset.level(0).store
+            unknown = np.setdiff1d(unknown, object_rows_for_ids(base, unknown)[0])
+        if unknown.size:
+            raise SelectionError(
+                f"level {target.index} has no object id {unknown[:10].tolist()}; "
+                f"level.objects.ids() lists the ids"
+            )
+
     def _check_has_objects(self, selection: Selection) -> None:
         """Refuse ``objects=`` / ``groups=`` on a level that has none."""
         from zarr_vectors.api.select import SelectionError
@@ -563,12 +631,8 @@ class Level:
     def _reader_kwargs(self, selection: Selection, supports: Sequence[str]) -> dict[str, Any]:
         """Selection terms this reader can express, with ``"all"`` resolved.
 
-        ``read_points`` returns **no** attributes when ``attribute_names``
-        is omitted — the parameter defaults to ``None`` and ``None`` means
-        none, not all.  So ``attributes="all"`` has to be turned into the
-        actual list, which means asking the level what it holds.  Getting
-        this wrong is silent: the read succeeds and simply has no
-        attributes in it.
+        A reader given no ``attribute_names`` reads none or all depending on
+        its geometry, so the list the selection asks for is always passed.
         """
         kwargs = selection.to_reader_kwargs(supports=supports)
         # A Selection built directly (rather than through Level.select)
@@ -576,88 +640,114 @@ class Level:
         # the level this query is actually bound to.
         if kwargs.get("level") is None:
             kwargs["level"] = self._index
-        if (
-            selection.attributes == "all"
-            and "attribute_names" in supports
-            and "attribute_names" not in kwargs
-        ):
-            names = self.attribute_names("vertex")
+        if "attribute_names" in supports:
+            kwargs["attribute_names"] = list(self._wanted_attributes(selection))
+        if "edge_attribute_names" in supports and selection.attributes != ():
+            names = self._target(selection).attribute_names("link")
             if names:
-                kwargs["attribute_names"] = list(names)
-        if "chunks" in supports and "chunks" not in kwargs:
-            prefix = self._cells_covering_limit(selection)
-            if prefix is not None:
-                kwargs["chunks"] = prefix
+                kwargs["edge_attribute_names"] = list(names)
+        kwargs.update(self._limit_pushdown(selection, supports))
         return kwargs
 
-    def _cells_covering_limit(
-        self, selection: Selection,
-    ) -> list[tuple[int, ...]] | None:
-        """Enough leading cells to satisfy ``limit``, or ``None``.
+    def _limit_pushdown(
+        self, selection: Selection, supports: Sequence[str],
+    ) -> dict[str, Any]:
+        """Reader terms that cut a ``limit`` read down to a prefix.
 
-        A limit was applied only after the read, so ``select(limit=10)``
-        against five million points read all five million and then kept
-        ten -- 239 MB of peak memory for ten rows.  The reader emits
-        cells in sorted key order and the post-filter keeps the first
-        ``limit`` survivors, so the same rows come from a prefix of that
-        order.  Which prefix is decided by the fragment indices, walked
-        in order and stopped at the first cell that makes the total
-        enough -- index reads, not vertex reads.
+        ``limit`` keeps the first rows of the whole read, so the reader
+        may be narrowed only to something that yields a prefix of those
+        rows: the leading cells (``chunks=``) for points, meshes and
+        graphs, whose rows come out cell by cell; the leading objects
+        (``object_ids=``) for lines, polylines and streamlines, whose
+        rows come out object by object and which ``chunks=`` would crop.
 
-        ``None`` whenever anything else narrows the selection, since then
-        the surviving rows are not a prefix of the cells, and whenever
-        the indices cannot be read, which simply leaves the previous
-        read-everything behaviour in place.
+        Empty when anything else narrows the selection, when the limit
+        covers the level, or when the indices cannot be read.
         """
         limit = selection.limit
-        if (
-            limit is None
-            or selection.bbox is not None
-            or selection.near is not None
-            or selection.objects is not None
-            or selection.groups is not None
-            or selection.cells is not None
-            or selection.where is not None
-        ):
-            return None
-        if int(limit) <= 0:
-            return None
+        if limit is None or _narrows(selection):
+            return {}
+        target = self._target(selection)
+        from zarr_vectors.octree_chunks.guard import is_octree_level
+
+        try:
+            # An octree level's chunks are leaves, which chunks= cannot name.
+            if int(limit) >= target.vertex_count > 0 or is_octree_level(target.store):
+                return {}
+            if self.kind in (GEOM_LINE, GEOM_POLYLINE, GEOM_STREAMLINE):
+                ids = target._objects_covering_limit(int(limit))
+                return {} if ids is None else {"object_ids": ids}
+            if "chunks" not in supports:
+                return {}
+            cells = target._cells_covering_limit(int(limit))
+        except (ArrayError, StoreError, MetadataError, KeyError):
+            return {}
+        return {} if cells is None else {"chunks": cells}
+
+    def _cells_covering_limit(self, limit: int) -> list[tuple[int, ...]] | None:
+        """The leading cells holding more than ``limit`` vertices, or
+        ``None`` when that is all of them.  Reads fragment indices only.
+
+        "More than" so that a cut result is known to be cut.
+        """
         from zarr_vectors.core.arrays import (
             _fragment_vertex_extent,
             list_chunk_keys,
             read_vertex_fragment_index,
         )
 
-        target = (
-            self if selection.level in (None, self._index)
-            else self._dataset.level(selection.level)
-        )
-        level_group = target.store
-        from zarr_vectors.octree_chunks.guard import is_octree_level
-
-        if is_octree_level(level_group):
-            # chunks= cannot name leaves: read the level, keep the first ``limit``.
-            return None
-        try:
-            keys = list_chunk_keys(level_group)
-        except (ArrayError, StoreError, KeyError):
-            return None
-        if not keys:
-            return None
-        taken: list[tuple[int, ...]] = []
+        level_group = self.store
+        keys = list_chunk_keys(level_group)
         total = 0
-        for cc in keys:
-            taken.append(tuple(int(c) for c in cc))
-            try:
-                total += _fragment_vertex_extent(
-                    read_vertex_fragment_index(level_group, cc),
-                )
-            except (ArrayError, StoreError, KeyError):
-                return None
-            if total >= int(limit):
-                break
-        # Every cell was needed, so naming them narrows nothing.
-        return None if len(taken) == len(keys) else taken
+        for n, cc in enumerate(keys, 1):
+            total += _fragment_vertex_extent(read_vertex_fragment_index(level_group, cc))
+            if total > limit:
+                return None if n == len(keys) else [
+                    tuple(int(c) for c in k) for k in keys[:n]
+                ]
+        return None
+
+    def _objects_covering_limit(self, limit: int) -> list[int] | None:
+        """The leading object ids holding more than ``limit`` vertices, or
+        ``None`` when that is all of them.  Reads the manifests of those
+        objects and the fragment indices of the cells they name.
+        """
+        from zarr_vectors.constants import OBJECT_INDEX, VERTEX_FRAGMENTS
+        from zarr_vectors.core.arrays import (
+            read_object_manifests,
+            read_vertex_fragment_index,
+        )
+
+        level_group = self.store
+        # The readers enumerate ids in this order for a whole read.
+        n_objects = int(level_group.read_array_meta(OBJECT_INDEX)["num_objects"])
+        indices: dict[tuple[int, ...], Any] = {}
+        total = start = 0
+        step = 16
+        while start < n_objects:
+            ids = range(start, min(start + step, n_objects))
+            manifests = read_object_manifests(level_group, ids=list(ids))
+            new = sorted({
+                cc for m in manifests.values() for cc, _ in m if cc not in indices
+            })
+            with level_group.batched_reads(
+                [(VERTEX_FRAGMENTS, [".".join(map(str, cc)) for cc in new])]
+            ):
+                for cc in new:
+                    indices[cc] = read_vertex_fragment_index(level_group, cc)
+            for oid in ids:
+                for cc, frag in manifests.get(oid, ()):
+                    fi = indices[cc]
+                    if 0 <= frag < fi.num_fragments:
+                        total += (
+                            fi.range(frag)[1] if fi.is_range(frag)
+                            else len(fi.indices(frag))
+                        )
+                if total > limit:
+                    return None if oid + 1 >= n_objects else list(range(oid + 1))
+            start += step
+            step *= 4
+        return None
 
     def cells(
         self, bbox: tuple[Sequence[float], Sequence[float]] | None = None,
@@ -731,7 +821,9 @@ class Level:
             return None
         return None if count is None else int(count)
 
-    def plan(self, selection: Selection) -> Any:
+    def plan(
+        self, selection: Selection, kwargs: dict[str, Any] | None = None,
+    ) -> Any:
         """The I/O this selection implies, before any of it is performed.
 
         Metadata arithmetic: the level's attrs and its presence manifest
@@ -739,10 +831,27 @@ class Level:
         hold data, and no chunk is fetched.  Inside a
         :meth:`~zarr_vectors.core.group.Group.cached_nodes` block those
         reads are already paid for.
-        """
-        from zarr_vectors._engine.resolve import context_from_level, resolve
 
-        return resolve(selection, context_from_level(self))
+        A ``limit`` is planned as the reader is called (see
+        :meth:`_limit_pushdown`); ``kwargs`` passes that in when the
+        caller already has it.
+        """
+        from dataclasses import replace
+
+        from zarr_vectors._engine.resolve import context_from_level, resolve
+        from zarr_vectors.api.grid import CellRef
+
+        target = self._target(selection)
+        if selection.limit is not None and not _narrows(selection):
+            if kwargs is None:
+                kwargs = self._limit_pushdown(selection, self._reader()[1])
+            if "chunks" in kwargs:
+                selection = replace(
+                    selection, cells=[CellRef(cc) for cc in kwargs["chunks"]],
+                )
+            elif "object_ids" in kwargs:
+                selection = replace(selection, objects=kwargs["object_ids"])
+        return resolve(selection, context_from_level(target))
 
     def _execute(self, selection: Selection) -> ReadResult:
         """Fetch in batches, then decode.
@@ -785,10 +894,13 @@ class Level:
                 group,
                 lambda g: reader(g, **kwargs),
                 fetcher=GroupFetcher(group),
-                plan=self.plan(selection),
+                plan=self.plan(selection, kwargs),
                 strict=True,
                 label=reader.__name__,
             )
+        except DamagedDataError:
+            # Bad data: the direct reader would only find it again.
+            raise
         except (ArrayError, StoreError, ZVError, KeyError, ValueError) as e:
             # Narrowed from a bare ``except Exception``.  The fallback is
             # sound -- it is the identical computation without the
@@ -853,7 +965,34 @@ class Level:
     def _finish(self, raw: Any, adapter: str, selection: Selection) -> ReadResult:
         result = getattr(ReadResult, adapter)(raw, kind=self.kind)
         result = self._gather_attributes(result, selection)
+        result = self._add_object_attributes(result, selection)
         return self._post_filter(result, selection)
+
+    def _add_object_attributes(
+        self, result: ReadResult, selection: Selection,
+    ) -> ReadResult:
+        """Fill ``object_attributes`` where the objects read are known."""
+        if selection.attributes == () or result.vertex_count == 0:
+            return result
+        target = self._target(selection)
+        names = target.attribute_names("object")
+        if not names:
+            return result
+        ids = result.part_objects
+        if ids is None and result.object_ids is not None:
+            _, first = np.unique(result.object_ids, return_index=True)
+            ids = np.asarray(result.object_ids)[np.sort(first)]
+        if ids is None and not _narrows(selection):
+            ids = target.objects.ids()
+        if ids is None or not len(ids):
+            return result
+        from dataclasses import replace
+
+        return replace(
+            result,
+            object_attributes=Attributes(target.objects.attributes(ids, names)),
+            attribute_objects=np.asarray(ids),
+        )
 
     def _wanted_attributes(self, selection: Selection) -> tuple[str, ...]:
         """The vertex attributes this selection asks for, resolved."""
@@ -866,22 +1005,11 @@ class Level:
     def _gather_attributes(
         self, result: ReadResult, selection: Selection,
     ) -> ReadResult:
-        """Attach per-vertex attributes for a reader that cannot return them.
+        """Attach per-vertex attributes for a reader that returned none.
 
-        Only ``read_points`` takes ``attribute_names``; the other four
-        adapters hardcode ``attributes_read=False``.  So a polyline level
-        advertised ``level.attribute_names("vertex") == ("fa",)`` and then
-        answered ``level.read().attributes == {}`` — the request was
-        dropped by ``to_reader_kwargs`` (which silently discards a term
-        the reader cannot express) and nothing downstream recovered it.
-
-        The gather is level-ordered: ``chunk_local_to_global_offsets``
-        defines the same vertex order the readers concatenate in, so the
-        columns line up with ``result.positions`` before any post-filter
-        runs.  ``restrict`` then cuts attributes alongside positions.
-
-        Anything unreadable leaves ``attributes_read`` False rather than
-        reporting an empty mapping as a complete answer.
+        The readers return them, except on an octree graph level.  This
+        gather is level-ordered, so it covers whole reads only; anything
+        else leaves ``attributes_read`` False.
         """
         if result.attributes_read or result.vertex_count == 0:
             return result
@@ -957,7 +1085,7 @@ class Level:
                 attributes=Attributes({**dict(result.attributes), **gathered}),
                 attributes_read=True,
             )
-        except Exception:
+        except (ArrayError, StoreError, KeyError):
             return result
 
     def _post_filter(self, result: ReadResult, selection: Selection) -> ReadResult:
@@ -971,7 +1099,7 @@ class Level:
             return result
 
         _, supports, _ = self._reader()
-        keep = np.ones(result.vertex_count, dtype=bool)
+        keep = np.full(result.vertex_count, not selection.matches_nothing())
         if selection.cells is not None and not selection.cells_pushed_down(
             supports=supports
         ):
@@ -1020,7 +1148,12 @@ class Level:
         if selection.near is not None:
             centre, radius = selection.near
             offset = result.positions - np.asarray(centre, dtype=result.positions.dtype)
-            keep &= (offset ** 2).sum(axis=1) <= float(radius) ** 2
+            inside = (offset ** 2).sum(axis=1) <= float(radius) ** 2
+            if self.kind in (GEOM_LINE, GEOM_POLYLINE, GEOM_STREAMLINE):
+                # Whole lines, as bbox= returns them.
+                for part in result.parts:
+                    inside[part] = inside[part].any()
+            keep &= inside
 
         truncated = False
         if selection.limit is not None:

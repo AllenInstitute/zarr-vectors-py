@@ -52,6 +52,7 @@ from zarr_vectors.core.arrays import (
     link_read_plan,
     read_chunk_vertices,
     read_link_rows,
+    read_vertex_fragment_index,
     resolve_chunk_keys,
     stamp_fragments_tile,
     write_chunk_attributes,
@@ -82,12 +83,24 @@ from zarr_vectors.core.store import (
     read_level_metadata,
     read_root_metadata,
 )
-from zarr_vectors.exceptions import ArrayError, ZVDeprecationWarning
+from zarr_vectors.exceptions import (
+    MISSING_ERRORS,
+    ArrayError,
+    ZVDeprecationWarning,
+)
 from zarr_vectors.spatial.boundary import build_vertex_chunk_mapping
 from zarr_vectors.spatial.chunking import (
     assign_chunks,
     compute_bounds,
 )
+from zarr_vectors.types._cells import (
+    attribute_layouts,
+    chunk_attributes,
+    columns,
+    require_vertices,
+    vertex_rows,
+)
+from zarr_vectors.types._edge_values import edge_columns
 from zarr_vectors.types.meshes import _bbox_filter, read_object_links
 from zarr_vectors.typing import (
     BinShape,
@@ -668,6 +681,8 @@ def read_graph(
     bbox: BoundingBox | None = None,
     chunks: list[ChunkCoords] | None = None,
     attribute_filter: dict[str, Any] | None = None,
+    attribute_names: list[str] | None = None,
+    edge_attribute_names: list[str] | None = None,
     backend: str | None = None,
 ) -> dict[str, Any]:
     """Read a graph or skeleton from a zarr vectors store.
@@ -686,6 +701,13 @@ def read_graph(
             with ``bbox`` and ``object_ids``. Edges spanning a listed
             chunk and an unlisted chunk are dropped. ``chunks=[]`` yields
             an empty result; ``chunks=None`` (default) applies no filter.
+
+        attribute_names: Per-vertex attributes to read; with it the
+            result has ``vertex_attributes``, one row per vertex returned.
+
+        edge_attribute_names: Link attributes to read; the result then has
+            ``edge_attributes``, one row per edge returned.  Reads every
+            link of the level.  Not available on octree-chunked levels.
 
     Returns:
         Dict with:
@@ -717,7 +739,22 @@ def read_graph(
             bbox=bbox,
             chunks=chunks,
             attribute_filter=attribute_filter,
+            attribute_names=attribute_names,
+            edge_attribute_names=edge_attribute_names,
         )
+
+
+def _with_attributes(
+    result: dict[str, Any],
+    layouts: dict[str, tuple[np.dtype, int]],
+    names: list[str] | None,
+) -> dict[str, Any]:
+    """``result`` with ``vertex_attributes`` when attributes were asked for."""
+    if names is not None and "vertex_attributes" not in result:
+        result["vertex_attributes"] = {
+            name: columns([], *layout) for name, layout in layouts.items()
+        }
+    return result
 
 
 def _read_graph(
@@ -728,6 +765,8 @@ def _read_graph(
     bbox: BoundingBox | None,
     chunks: list[ChunkCoords] | None,
     attribute_filter: dict[str, Any] | None,
+    attribute_names: list[str] | None,
+    edge_attribute_names: list[str] | None,
 ) -> dict[str, Any]:
     """Body of :func:`read_graph`, against an already-open store.
 
@@ -737,13 +776,16 @@ def _read_graph(
     """
     root_meta = read_root_metadata(root)
     level_group = get_resolution_level(root, level)
+    require_vertices(root, level_group, level)
     ndim = root_meta.sid_ndim
+    layouts = attribute_layouts(level_group, attribute_names or [])
+    level_group.prime_nodes([f"{VERTEX_ATTRIBUTES}/{name}" for name in layouts])
     is_tree = root_meta.links_convention == LINKS_IMPLICIT_BRANCHES
 
     # Per-level chunk_shape may override root (v0.7+).
     try:
         level_meta_for_cs = read_level_metadata(root, level)
-    except Exception:
+    except MISSING_ERRORS:
         level_meta_for_cs = None
     level_chunk_shape = get_level_chunk_shape(root_meta, level_meta_for_cs)
 
@@ -751,7 +793,7 @@ def _read_graph(
     try:
         vmeta = level_group.read_array_meta(VERTICES)
         dtype = np.dtype(vmeta.get("dtype", "float32"))
-    except Exception:
+    except MISSING_ERRORS:
         pass
 
     scoped = bbox is not None or chunks is not None or bool(attribute_filter)
@@ -776,7 +818,7 @@ def _read_graph(
     if attribute_filter:
         try:
             lm = read_level_metadata(root, level)
-        except Exception:
+        except MISSING_ERRORS:
             lm = None
         if (
             lm is None
@@ -799,11 +841,11 @@ def _read_graph(
         try:
             filter_bin = lm.chunk_attribute_values.index(fvalue)
         except ValueError:
-            return _empty_graph_result(ndim)
+            return _with_attributes(_empty_graph_result(ndim), layouts, attribute_names)
         chunk_keys = [k for k in chunk_keys if k and k[0] == filter_bin]
 
     if object_ids is not None:
-        return _read_graph_objects(
+        out = _read_graph_objects(
             level_group,
             object_ids,
             scope=None if chunk_keys is None else set(chunk_keys),
@@ -812,7 +854,9 @@ def _read_graph(
             ndim=ndim,
             is_tree=is_tree,
             aligned=bool(level_meta_for_cs and level_meta_for_cs.link_fragments_aligned),
+            layouts=layouts, level=level, edge_names=edge_attribute_names,
         )
+        return _with_attributes(out, layouts, attribute_names)
     assert chunk_keys is not None
 
     # A read narrowed to some chunks keeps only edges wholly inside them,
@@ -835,6 +879,7 @@ def _read_graph(
         (VERTICES, _chunk_key_strs),
         (VERTEX_FRAGMENTS, _chunk_key_strs),
         (LINK_FRAGMENTS, _chunk_key_strs),
+        *((f"{VERTEX_ATTRIBUTES}/{name}", _chunk_key_strs) for name in layouts),
         *link_read_plan(level_group, link_cells),
     ]
     _batched_reads_cm = level_group.batched_reads(_prefetch_plan)
@@ -852,6 +897,7 @@ def _read_graph(
         # applying -- see the tree reconstruction further down.
         fragment_starts: list[int] = []
         running = 0
+        attr_parts: dict[str, list[npt.NDArray]] = {name: [] for name in layouts}
         for chunk_coords in chunk_keys:
             chunk_offsets[chunk_coords] = running
             try:
@@ -860,6 +906,13 @@ def _read_graph(
                 )
             except ArrayError:
                 continue
+            key = ".".join(str(c) for c in chunk_coords)
+            fi = read_vertex_fragment_index(level_group, chunk_coords)
+            n_rows = vertex_rows(level_group, key, fi, dtype, ndim, level)
+            for name, rows in chunk_attributes(
+                level_group, layouts, key, fi, n_rows, level,
+            ).items():
+                attr_parts[name].append(rows)
             for fragment in groups:
                 if len(fragment):
                     fragment_starts.append(running)
@@ -867,9 +920,12 @@ def _read_graph(
                 running += len(fragment)
 
         if not all_positions:
-            return _empty_graph_result(ndim)
+            return _with_attributes(_empty_graph_result(ndim), layouts, attribute_names)
 
         positions_out = np.concatenate(all_positions, axis=0)
+        attrs_out = {
+            name: columns(parts, *layouts[name]) for name, parts in attr_parts.items()
+        }
 
         # Edges (delta=0; cross-pyramid-level edges live under delta != 0
         # and are not part of a single-level read).  One family, so intra
@@ -918,6 +974,12 @@ def _read_graph(
         else:
             edges_out = np.zeros((0, 2), dtype=np.int64)
 
+        edge_values = edge_columns(
+            level_group, edge_attribute_names,
+            {cc: row_of[start:end] for (cc, start), end in zip(starts, ends)},
+            edges_out, len(positions_out), level,
+        ) if edge_attribute_names else None
+
         # Filter by bbox on positions — vectorized edge remap via LUT.
         if bbox is not None:
             bbox_min, bbox_max = np.asarray(bbox[0]), np.asarray(bbox[1])
@@ -929,6 +991,7 @@ def _read_graph(
                 n_total = len(positions_out)
                 keep_indices = np.flatnonzero(node_mask)
                 positions_out = positions_out[keep_indices]
+                attrs_out = {name: v[keep_indices] for name, v in attrs_out.items()}
                 if len(edges_out) > 0:
                     remap = np.full(n_total, -1, dtype=np.int64)
                     remap[keep_indices] = np.arange(
@@ -940,10 +1003,16 @@ def _read_graph(
                     edges_out = np.stack(
                         [new_src[keep_mask], new_dst[keep_mask]], axis=1,
                     ).astype(np.int64, copy=False)
+                    if edge_values:
+                        edge_values = {k: v[keep_mask] for k, v in edge_values.items()}
                 else:
                     edges_out = np.zeros((0, 2), dtype=np.int64)
 
+        extra = {} if attribute_names is None else {"vertex_attributes": attrs_out}
+        if edge_values is not None:
+            extra["edge_attributes"] = edge_values
         return {
+            **extra,
             "positions": positions_out,
             "edges": edges_out,
             "node_count": len(positions_out),
@@ -962,20 +1031,25 @@ def _read_graph_objects(
     dtype: np.dtype,
     ndim: int,
     is_tree: bool,
+    layouts: dict[str, tuple[np.dtype, int]],
     aligned: bool = False,
+    level: int = 0,
+    edge_names: list[str] | None = None,
 ) -> dict[str, Any]:
     """:func:`read_graph` for ``object_ids=``, via
     :func:`~zarr_vectors.types.meshes.read_object_links`.  A skeleton reads
     the link cells touching the objects' chunks too, then :func:`_skeleton_edges`."""
+    row_maps: dict[ChunkCoords, npt.NDArray[np.int64]] = {}
     read = read_object_links(
         level_group, object_ids, scope=scope, dtype=dtype, ndim=ndim,
-        link_width=2, aligned=aligned, touching=is_tree,
+        link_width=2, aligned=aligned, layouts=layouts, touching=is_tree, level=level,
+        row_maps_out=row_maps,
     )
     if read is None:
         result = _empty_graph_result(ndim)
         result["object_ids"] = np.zeros(0, dtype=np.int64)
         return result
-    positions_out, owners_out, rows, starts = read
+    positions_out, owners_out, rows, starts, attrs_out = read
 
     if is_tree:
         edges_out = _skeleton_edges(
@@ -984,12 +1058,24 @@ def _read_graph_objects(
     else:
         edges_out = np.ascontiguousarray(rows[(rows >= 0).all(axis=1)])
 
+    edge_values = edge_columns(
+        level_group, edge_names, row_maps, edges_out, len(positions_out), level,
+    ) if edge_names else None
+
     if bbox is not None:
+        ends = edges_out
         positions_out, edges_out, keep = _bbox_filter(positions_out, edges_out, bbox, 2)
         if keep is not None:
+            if edge_values:
+                kept = np.zeros(len(owners_out), dtype=bool)
+                kept[keep] = True
+                edge_values = {k: v[kept[ends].all(axis=1)] for k, v in edge_values.items()}
             owners_out = owners_out[keep]
+            attrs_out = {name: v[keep] for name, v in attrs_out.items()}
 
     return {
+        **({} if edge_values is None else {"edge_attributes": edge_values}),
+        **({"vertex_attributes": attrs_out} if layouts else {}),
         "positions": positions_out,
         "edges": edges_out,
         "node_count": len(positions_out),

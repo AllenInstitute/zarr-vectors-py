@@ -39,7 +39,10 @@ import numpy.typing as npt
 
 from zarr_vectors._engine.plan import CellRequest, ReadPlan
 from zarr_vectors.constants import (
+    GEOM_LINE,
     GEOM_POINT_CLOUD,
+    GEOM_POLYLINE,
+    GEOM_STREAMLINE,
     OBJECT_ATTRIBUTES,
     OBJECT_INDEX,
     VERTEX_ATTRIBUTES,
@@ -51,6 +54,9 @@ __all__ = ["LevelContext", "resolve"]
 
 # Arrays every geometry read touches, in the order a reader touches them.
 _CORE_ARRAYS = (VERTICES, VERTEX_FRAGMENTS)
+
+# Geometry whose whole and box reads are assembled from every manifest.
+_MANIFEST_KINDS = (GEOM_LINE, GEOM_POLYLINE, GEOM_STREAMLINE)
 
 # The row -> object id table under ``object_index/`` --
 # ``core.arrays.OBJECT_IDS_ARRAY``, spelled here so this module keeps
@@ -120,6 +126,10 @@ def _arrays_for(
     none unless named, so requesting every attribute array by default
     would fetch data the reader will then not even decode.
 
+    Only the line and polyline readers walk every manifest; a point,
+    mesh or graph read that names no object touches none of them, and
+    they grow with the object count, not with what was asked for.
+
     A read scoped by object does not take the manifests whole.  It wants
     the rows of the ids it names, and those it discovers on the first
     pass (see ``Group.read_vlen_elements``) and fetches by coordinate
@@ -153,6 +163,8 @@ def _arrays_for(
                 # One span row per object; the blocks it names are
                 # fetched when the reader asks for them.
                 whole.append(ctx.path(OBJECT_INDEX, "manifest_spans"))
+        elif ctx.kind not in (None, *_MANIFEST_KINDS):
+            pass
         elif dense:
             whole.append(ctx.path(OBJECT_INDEX, "manifest_spans"))
             whole.append(ctx.path(OBJECT_INDEX, "manifest_blocks"))
@@ -382,7 +394,7 @@ def context_from_level(level: Any) -> LevelContext:
             if bounds else None
         ),
         attribute_names=level.attribute_names("vertex"),
-        has_object_index=True,
+        has_object_index=_or(lambda: OBJECT_INDEX in level.store),
         manifest_layout=(
             "dense" if getattr(root, "manifest_layout", None) == "dense" else "vlen"
         ),

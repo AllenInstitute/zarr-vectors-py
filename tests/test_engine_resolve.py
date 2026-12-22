@@ -260,14 +260,14 @@ def store(tmp_path):
 # query should imply. A diff here is a deliberate decision, not a
 # surprise.
 GOLDEN = [
-    ("full level", {}, 1, 0, 1, 3),
-    ("one cell", {"bbox": ([10.0, 10.0, 10.0], [20.0, 20.0, 20.0])}, 4, 3, 1, 0),
-    ("eight cells", {"bbox": ([0.0, 0.0, 0.0], [100.0, 100.0, 100.0])}, 4, 24, 1, 0),
-    ("sphere", {"near": ([400.0, 400.0, 400.0], 50.0)}, 4, 24, 1, 0),
-    ("one attribute", {"attributes": ["a"]}, 1, 0, 1, 3),
+    ("full level", {}, 1, 0, 0, 3),
+    ("one cell", {"bbox": ([10.0, 10.0, 10.0], [20.0, 20.0, 20.0])}, 4, 3, 0, 0),
+    ("eight cells", {"bbox": ([0.0, 0.0, 0.0], [100.0, 100.0, 100.0])}, 4, 24, 0, 0),
+    ("sphere", {"near": ([400.0, 400.0, 400.0], 50.0)}, 4, 24, 0, 0),
+    ("one attribute", {"attributes": ["a"]}, 1, 0, 0, 3),
     # A tiled point level: vertices whole, and the one fragment cell the
     # reader re-checks the tiling claim on.
-    ("no attributes", {"attributes": []}, 2, 1, 1, 1),
+    ("no attributes", {"attributes": []}, 2, 1, 0, 1),
 ]
 
 

@@ -49,6 +49,7 @@ from zarr_vectors.core._zarr_compat import sync
 from zarr_vectors.core.arrays import (
     _chunk_key,
     _maybe_batched_reads,
+    create_attribute_array,
     list_chunk_keys,
     object_count,
     patch_object_manifests,
@@ -314,7 +315,16 @@ class ZVWriter:
         def _write_all() -> None:
             # Allocated once, before the writes: the target is one
             # grid-shaped vlen array, and every cell write goes into it.
-            _ensure_chunk_array(group, f"{subpath}/{name}")
+            path = f"{subpath}/{name}"
+            if subpath == "vertex_attributes":
+                ncols = 1 if arr.ndim == 1 else int(np.prod(arr.shape[1:]))
+                want = (arr.dtype.name, [] if ncols == 1 else [ncols])
+                meta = group.read_array_meta(path) if group.array_exists(path) else None
+                if meta is not None and (meta.get("dtype"), meta.get("row_shape")) != want:
+                    group.delete_subtree(path)  # every row is replaced below
+                create_attribute_array(group, name, dtype=arr.dtype.name, ncols=ncols)
+            else:
+                _ensure_chunk_array(group, path)
             with _queued_writes(group):
                 for cc in chunk_keys:
                     start = offsets[cc]
