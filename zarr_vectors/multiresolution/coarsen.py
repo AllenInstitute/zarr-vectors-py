@@ -16,6 +16,7 @@ between objects, and per-object OIDs are preserved across levels.
 from __future__ import annotations
 
 import copy
+import math
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -134,7 +135,7 @@ def coarsen_level(
             coarsen_factor``, seeded from the root's effective bin at level 0.
             Factors therefore compound down a pyramid.  ``1.0`` is the identity
             (no aggregation).
-        sparsity_factor: Object-dropping factor (≥ 1).  Survivors keep
+        sparsity_factor: Object-dropping factor (finite, ≥ 1).  Survivors keep
             their OIDs; dropped objects leave empty manifest slots.
             ``1.0`` is the identity (no drop).
         chunk_scale_factor: Per-axis multiplier applied to the source
@@ -187,6 +188,8 @@ def coarsen_level(
         # Advanced coarsening methods live in zarr-vectors-tools.
         from zarr_vectors.multiresolution.registry import require_coarsen_strategy
         strategy = require_coarsen_strategy(method)
+    _check_factor("coarsen_factor", coarsen_factor)
+    _check_factor("sparsity_factor", sparsity_factor)
     # Before any write, and for registered methods too: an octree level's
     # chunks are leaves, which the coarseners would read as uniform cells,
     # and the cross-level links they write would address its rows by
@@ -215,6 +218,11 @@ def coarsen_level(
     # undone if it raises, as the built-in step undoes its own.
     with _rollback_build_on_failure(store_path):
         return strategy(**kwargs, **(options or {}))
+
+
+def _check_factor(name: str, value: float) -> None:
+    if not (math.isfinite(value) and value >= 1.0):
+        raise ValueError(f"{name} must be a finite number >= 1, got {value!r}")
 
 
 def _refuse_octree_levels(store_path: Any, levels: list[int] | None, what: str) -> None:
@@ -1622,6 +1630,14 @@ def build_pyramid(
             f"chunk_scale_factors length {len(chunk_scale_factors)} != "
             f"factors length {len(factors)}",
         )
+    for i, fac in enumerate(factors):
+        if not (isinstance(fac, (tuple, list)) and len(fac) == 2):
+            raise ValueError(
+                f"factors[{i}] must be a (coarsen_factor, sparsity_factor) "
+                f"tuple; got {fac!r}"
+            )
+        _check_factor(f"factors[{i}] coarsen_factor", float(fac[0]))
+        _check_factor(f"factors[{i}] sparsity_factor", float(fac[1]))
     # Every level, not only those coarsened: the cross-level pass below
     # writes links into any level pair it finds.
     _refuse_octree_levels(store_path, None, "building a pyramid")
@@ -1671,13 +1687,7 @@ def _build_levels(
     """The steps and finalize pass of :func:`build_pyramid`, unguarded."""
     summaries: list[dict[str, Any]] = []
     for i, fac in enumerate(factors):
-        if isinstance(fac, (tuple, list)) and len(fac) == 2:
-            cf, sf = float(fac[0]), float(fac[1])
-        else:
-            raise ValueError(
-                f"factors[{i}] must be a (coarsen_factor, sparsity_factor) "
-                f"tuple; got {fac!r}"
-            )
+        cf, sf = float(fac[0]), float(fac[1])
         chunk_scale = (
             chunk_scale_factors[i] if chunk_scale_factors is not None else 1
         )

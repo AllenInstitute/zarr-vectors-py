@@ -193,6 +193,7 @@ requested and the store has at least two levels. Example:
 | `build_pyramid` | `ValueError` | `cross_level_depth < -1` |
 | `build_pyramid` | `ValueError` | `chunk_scale_factors` length differs from `factors` |
 | `build_pyramid` | `ValueError` | an entry of `factors` is not a pair |
+| `build_pyramid`, `coarsen_level` | `ValueError` | a coarsen or sparsity factor is below 1 or not finite |
 | `coarsen_level` | `CoarseningError` | a `chunk_scale_factor` tuple lacks `sid_ndim` entries, or a value is below 1 |
 | `coarsen_level` | `CoarseningError` | the target level exists |
 | `build_pyramid` | `OctreeError` | any level has [octree chunks](../chunking/octree_chunks.md) |
