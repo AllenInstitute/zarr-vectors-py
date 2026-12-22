@@ -103,12 +103,21 @@ links = links[links[:, 0] != links[:, 1]]
 weight = rng.uniform(0.0, 1.0, len(links)).astype(np.float32)
 
 vessels.add_graph(nodes, links, edge_attributes={"weight": weight})
-print(vessels.read())
+result = vessels.read()
+print(result)
+print(result.edge_attributes["weight"].shape)
 ```
 
 ```text
-ReadResult(kind='graph', vertices=2000, edges=5994)
+ReadResult(kind='graph', vertices=2000, edges=5994, edge_attributes=['weight'])
+(5994,)
 ```
+
+`result.edge_attributes[name][i]` belongs to `result.edges[i]`, on every
+query. Per-object values are in `result.object_attributes`, row `i` for
+`result.attribute_objects[i]`, and `level.objects.attributes(ids)` reads them
+for ids of your choosing. Both are filled when the store has them, unless you
+pass `attributes=()`. They are not filled on octree-chunked levels.
 
 Edges are directed: `[b, a]` is a separate edge from `[a, b]`.
 

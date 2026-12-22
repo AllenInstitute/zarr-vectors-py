@@ -100,12 +100,14 @@ _READERS: dict[str, tuple[str, str, tuple[str, ...], str]] = {
     ),
     GEOM_GRAPH: (
         "zarr_vectors.types.graphs", "read_graph",
-        ("bbox", "object_ids", "chunks", "attribute_names", "attribute_filter"),
+        ("bbox", "object_ids", "chunks", "attribute_names", "edge_attribute_names",
+         "attribute_filter"),
         "from_graph",
     ),
     GEOM_SKELETON: (
         "zarr_vectors.types.graphs", "read_graph",
-        ("bbox", "object_ids", "chunks", "attribute_names", "attribute_filter"),
+        ("bbox", "object_ids", "chunks", "attribute_names", "edge_attribute_names",
+         "attribute_filter"),
         "from_graph",
     ),
 }
@@ -640,6 +642,10 @@ class Level:
             kwargs["level"] = self._index
         if "attribute_names" in supports:
             kwargs["attribute_names"] = list(self._wanted_attributes(selection))
+        if "edge_attribute_names" in supports and selection.attributes != ():
+            names = self._target(selection).attribute_names("link")
+            if names:
+                kwargs["edge_attribute_names"] = list(names)
         kwargs.update(self._limit_pushdown(selection, supports))
         return kwargs
 
@@ -959,7 +965,34 @@ class Level:
     def _finish(self, raw: Any, adapter: str, selection: Selection) -> ReadResult:
         result = getattr(ReadResult, adapter)(raw, kind=self.kind)
         result = self._gather_attributes(result, selection)
+        result = self._add_object_attributes(result, selection)
         return self._post_filter(result, selection)
+
+    def _add_object_attributes(
+        self, result: ReadResult, selection: Selection,
+    ) -> ReadResult:
+        """Fill ``object_attributes`` where the objects read are known."""
+        if selection.attributes == () or result.vertex_count == 0:
+            return result
+        target = self._target(selection)
+        names = target.attribute_names("object")
+        if not names:
+            return result
+        ids = result.part_objects
+        if ids is None and result.object_ids is not None:
+            _, first = np.unique(result.object_ids, return_index=True)
+            ids = np.asarray(result.object_ids)[np.sort(first)]
+        if ids is None and not _narrows(selection):
+            ids = target.objects.ids()
+        if ids is None or not len(ids):
+            return result
+        from dataclasses import replace
+
+        return replace(
+            result,
+            object_attributes=Attributes(target.objects.attributes(ids, names)),
+            attribute_objects=np.asarray(ids),
+        )
 
     def _wanted_attributes(self, selection: Selection) -> tuple[str, ...]:
         """The vertex attributes this selection asks for, resolved."""

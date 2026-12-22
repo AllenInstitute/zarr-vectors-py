@@ -872,6 +872,7 @@ def read_object_links(
     aligned: bool = False,
     touching: bool = False,
     layouts: dict[str, tuple[np.dtype, int]] | None = None,
+    row_maps_out: dict[ChunkCoords, npt.NDArray[np.int64]] | None = None,
 ) -> tuple[
     npt.NDArray, npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64],
     dict[str, npt.NDArray],
@@ -999,6 +1000,8 @@ def read_object_links(
                 link_fragments=link_fragments,
             )
 
+    if row_maps_out is not None:
+        row_maps_out.update(row_maps)
     link_rows = np.zeros((0, link_width), dtype=np.int64)
     if face_vi.shape[0] and face_vi.shape[1] == link_width:
         link_rows = _endpoints_through_row_maps(face_chunks, face_vi, row_maps)

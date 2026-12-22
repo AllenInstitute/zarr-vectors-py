@@ -131,6 +131,9 @@ def replace_truncated(result: ReadResult, value: bool) -> ReadResult:
         attributes_read=result.attributes_read,
         truncated=value,
         errors=result.errors,
+        edge_attributes=result.edge_attributes,
+        object_attributes=result.object_attributes,
+        attribute_objects=result.attribute_objects,
     )
 
 
@@ -229,6 +232,18 @@ class ReadResult:
     octree-chunked level, which return them on whole reads only.
     """
 
+    edge_attributes: Attributes = field(default_factory=Attributes)
+    """Per-edge attributes of graphs and skeletons, row ``i`` for
+    ``edges[i]``."""
+
+    object_attributes: Attributes = field(default_factory=Attributes)
+    """Per-object attributes, row ``i`` for ``attribute_objects[i]``."""
+
+    attribute_objects: npt.NDArray[Any] | None = None
+    """Object ids the rows of :attr:`object_attributes` belong to: one per
+    part for lines and polylines (equal to :attr:`part_objects`), otherwise
+    the distinct objects read."""
+
     truncated: bool = False
     """A ``limit=`` cut the result short."""
 
@@ -287,6 +302,10 @@ class ReadResult:
             bits.append(f"faces={len(self.faces)}")
         if self.attributes:
             bits.append(f"attributes={list(self.attributes.names())}")
+        if self.edge_attributes:
+            bits.append(f"edge_attributes={list(self.edge_attributes.names())}")
+        if self.object_attributes:
+            bits.append(f"object_attributes={list(self.object_attributes.names())}")
         if self.errors:
             bits.append(f"errors={len(self.errors)}")
         return f"ReadResult({', '.join(bits)})"
@@ -307,6 +326,13 @@ class ReadResult:
             return None if a is None else _xp.to_device(a, target)
 
         return type(self)(
+            edge_attributes=Attributes(
+                {k: move(v) for k, v in self.edge_attributes.items()}
+            ),
+            object_attributes=Attributes(
+                {k: move(v) for k, v in self.object_attributes.items()}
+            ),
+            attribute_objects=move(self.attribute_objects),
             kind=self.kind,
             positions=move(self.positions),
             parts=self.parts,
@@ -355,7 +381,33 @@ class ReadResult:
             surviving = [i for i, n in enumerate(kept_per_part) if n]
             part_objects = np.asarray(part_objects)[surviving]
 
+        edge_attributes = self.edge_attributes
+        if edge_attributes:
+            kept = (remap[np.asarray(self.edges)] >= 0).all(axis=1)
+            edge_attributes = Attributes(
+                {k: np.asarray(v)[kept] for k, v in edge_attributes.items()}
+            )
+
+        # Object rows follow the parts where there is one per part, else the
+        # objects that still have a vertex.
+        object_attributes = self.object_attributes
+        attribute_objects = self.attribute_objects
+        if object_attributes and attribute_objects is not None:
+            rows: Any = None
+            if self.part_objects is not None:
+                rows = [i for i, n in enumerate(kept_per_part) if n]
+            elif self.object_ids is not None:
+                rows = np.isin(attribute_objects, np.asarray(self.object_ids)[keep])
+            if rows is not None:
+                attribute_objects = np.asarray(attribute_objects)[rows]
+                object_attributes = Attributes(
+                    {k: np.asarray(v)[rows] for k, v in object_attributes.items()}
+                )
+
         return ReadResult(
+            edge_attributes=edge_attributes,
+            object_attributes=object_attributes,
+            attribute_objects=attribute_objects,
             kind=self.kind,
             positions=self.positions[keep],
             parts=parts,
@@ -434,6 +486,9 @@ class ReadResult:
             edges=edges,
             attributes=Attributes(raw.get("vertex_attributes") or {}),
             attributes_read="vertex_attributes" in raw,
+            part_objects=(
+                np.asarray(raw["object_ids"]) if n_lines and "object_ids" in raw else None
+            ),
         )
 
     @classmethod
@@ -511,4 +566,5 @@ class ReadResult:
             edges=np.asarray(raw["edges"]),
             attributes=Attributes(raw.get("vertex_attributes") or {}),
             attributes_read="vertex_attributes" in raw,
+            edge_attributes=Attributes(raw.get("edge_attributes") or {}),
         )
