@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -198,3 +199,20 @@ def test_coarsen_level_refuses_an_unfinished_source(tmp_path):
         coarsen_level(path, 1, 2, coarsen_factor=2.0)
     coarsen_level(path, 0, 1, coarsen_factor=2.0)  # replaces the marked level
     check_complete(get_resolution_level(open_store(path), 1))
+
+
+def test_memory_does_not_follow_the_number_of_empty_bins(tmp_path):
+    # 260,000 bins, 2,000 of them occupied: one record per bin costs tens of MB.
+    path = str(tmp_path / "s.zv")
+    positions = np.random.default_rng(0).uniform(0, 100, (2000, 3))
+    write_points(
+        path, positions.astype(np.float32), chunk_shape=(50.0,) * 3,
+        bounds=([0.0] * 3, [100.0] * 3), bin_shape=(50 / 32,) * 3,
+    )
+    tracemalloc.start()
+    try:
+        build_pyramid(path, factors=[(2.0, 1.0)])
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 20e6, f"{peak / 1e6:.0f} MB"

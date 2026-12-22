@@ -457,9 +457,11 @@ class _Source:
     """One level's vertices as flat arrays.
 
     ``pos`` holds every chunk's buffer end to end; chunk ``i`` owns rows
-    ``row_start[i]:row_start[i + 1]`` and fragments
-    ``frag_start[i]:frag_start[i + 1]``.  Fragment ``f`` is
-    ``rows[frag_ptr[f]:frag_ptr[f + 1]]``; ``rows`` is None when that is
+    ``row_start[i]:row_start[i + 1]``.  Only fragments with rows are held: a
+    bulk writer records one per bin, and with small bins nearly all are
+    empty.  ``frag_id`` gives each held fragment its number among all of the
+    level's (chunk ``i``'s start at ``frag_start[i]``).  Held fragment ``f``
+    is ``rows[frag_ptr[f]:frag_ptr[f + 1]]``; ``rows`` is None when that is
     just ``arange`` (every store as written in bulk).
     """
 
@@ -467,20 +469,23 @@ class _Source:
     pos: npt.NDArray[np.float32]
     row_start: npt.NDArray[np.int64]
     frag_start: npt.NDArray[np.int64]
+    frag_id: npt.NDArray[np.int64]
     frag_ptr: npt.NDArray[np.int64]
     rows: npt.NDArray[np.int64] | None
 
     def gather(self, frags: npt.NDArray[np.int64]) -> npt.NDArray[np.int64] | None:
-        """The rows of ``frags`` in order; None for "every row, in order"."""
+        """The rows of held fragments ``frags`` in order; None for "every row,
+        in order"."""
         lengths = self.frag_ptr[frags + 1] - self.frag_ptr[frags]
         total = int(lengths.sum())
+        if (
+            self.rows is None and total == len(self.pos)
+            and np.all(frags[1:] > frags[:-1])
+        ):
+            return None
         out = np.repeat(self.frag_ptr[frags] - (np.cumsum(lengths) - lengths), lengths)
         out += np.arange(total, dtype=np.int64)
-        if self.rows is not None:
-            return self.rows[out]
-        if total == len(self.pos) and (total == 0 or np.all(out[1:] > out[:-1])):
-            return None
-        return out
+        return out if self.rows is None else self.rows[out]
 
 
 _READ_BATCH = 64
@@ -490,11 +495,13 @@ def _read_source(src_group, src_keys: list[ChunkCoords], ndim: int) -> _Source:
     dtype = vertices_dtype(src_group)
     positions: list[np.ndarray] = []
     lengths: list[np.ndarray] = []
+    ids: list[np.ndarray] = []
     rows: list[np.ndarray] = []
     n_rows = np.zeros(len(src_keys), dtype=np.int64)
     n_frags = np.zeros(len(src_keys), dtype=np.int64)
     contiguous = True
     offset = 0
+    frag_offset = 0
     for i, cc in enumerate(src_keys):
         if i % _READ_BATCH == 0:
             batch = [_chunk_key(k) for k in src_keys[i:i + _READ_BATCH]]
@@ -525,7 +532,10 @@ def _read_source(src_group, src_keys: list[ChunkCoords], ndim: int) -> _Source:
             local[np.repeat(~is_range, counts)] = explicit
         rows.append(local + offset)
         positions.append(np.array(full, dtype=np.float32))
-        lengths.append(counts)
+        held = np.flatnonzero(counts)
+        lengths.append(counts[held])
+        ids.append(held + frag_offset)
+        frag_offset += len(counts)
         n_rows[i] = len(full)
         n_frags[i] = len(counts)
         offset += len(full)
@@ -535,7 +545,9 @@ def _read_source(src_group, src_keys: list[ChunkCoords], ndim: int) -> _Source:
         else np.empty((0, ndim), dtype=np.float32)
     )
     positions.clear()
-    frag_ptr = np.zeros(int(n_frags.sum()) + 1, dtype=np.int64)
+    frag_id = np.concatenate(ids) if ids else np.empty(0, dtype=np.int64)
+    ids.clear()
+    frag_ptr = np.zeros(len(frag_id) + 1, dtype=np.int64)
     if lengths:
         np.cumsum(np.concatenate(lengths), out=frag_ptr[1:])
     return _Source(
@@ -543,6 +555,7 @@ def _read_source(src_group, src_keys: list[ChunkCoords], ndim: int) -> _Source:
         pos=pos,
         row_start=np.concatenate([[0], np.cumsum(n_rows)]),
         frag_start=np.concatenate([[0], np.cumsum(n_frags)]),
+        frag_id=frag_id,
         frag_ptr=frag_ptr,
         rows=None if contiguous else np.concatenate(rows),
     )
@@ -553,9 +566,9 @@ def _read_manifests(
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64]]:
     """Every manifest as ``(offsets, fragment, has_blocks)``.
 
-    Object row ``o`` owns ``fragment[offsets[o]:offsets[o + 1]]``, global
-    fragment numbers in ``source``.  Blocks naming a fragment the level does
-    not have are left out; ``has_blocks`` still counts them.
+    Object row ``o`` owns ``fragment[offsets[o]:offsets[o + 1]]``, held
+    fragment numbers in ``source``.  Blocks naming a fragment that is empty
+    or not there are left out; ``has_blocks`` still counts them.
     """
     offsets, coords, frags = read_all_object_manifests_csr(src_group)
     has_blocks = np.diff(offsets)
@@ -568,7 +581,12 @@ def _read_manifests(
     n_in_chunk = np.diff(source.frag_start)
     valid = (chunk >= 0) & (frags >= 0)
     valid[valid] = frags[valid] < n_in_chunk[chunk[valid]]
-    fragment = source.frag_start[chunk[valid]] + frags[valid]
+    number = source.frag_start[chunk[valid]] + frags[valid]
+    fragment = np.searchsorted(source.frag_id, number)
+    held = fragment < len(source.frag_id)
+    held[held] = source.frag_id[fragment[held]] == number[held]
+    fragment = fragment[held]
+    valid[valid] = held
     kept_before = np.concatenate([[0], np.cumsum(valid)])
     return kept_before[offsets], fragment, has_blocks
 
@@ -873,6 +891,11 @@ def _per_object_coarsen(
         found[unique_keys[found] != part] = -1
         parent[at:at + (1 << 20)] = found
     del keys, unique_keys
+    if source.rows is not None:
+        # A row no fragment holds has been deleted: it gets no parent.
+        live = np.zeros(n_rows, dtype=bool)
+        live[source.rows] = True
+        parent[~live] = -1
     # The metavertex of each occurrence, in per-object order.
     inverse = parent if occurrences is None else parent[occurrences]
 
@@ -913,6 +936,7 @@ def _per_object_coarsen(
     # Only the row layout of the source is needed from here.
     source.pos = source.pos[:0].copy()
     source.rows = None
+    source.frag_id = source.frag_id[:0].copy()
     source.frag_ptr = source.frag_ptr[:0].copy()
 
     # --- Step 4: chunk-assign metavertices ------------------------------
