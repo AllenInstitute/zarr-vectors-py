@@ -71,6 +71,10 @@ from zarr_vectors.exceptions import ArrayError, StoreError, ZVDeprecationWarning
 from zarr_vectors.spatial.chunking import (
     compute_bounds,
 )
+from zarr_vectors.types._validate import (
+    check_finite,
+    declared_bounds,
+)
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,
@@ -162,6 +166,9 @@ def write_lines(
         )
 
     n_lines, _, ndim = endpoints.shape
+    check_finite(endpoints, "endpoints")
+    if bounds is None and not n_lines:
+        bounds = declared_bounds(store_path, backend)
 
     # Per-line attribute chunking: each line goes into one bin.  The
     # attribute name must appear in ``line_attributes`` (per-line) — or
@@ -409,7 +416,10 @@ def write_lines(
                     dtype=arr.dtype,
                 )
 
-        write_object_index(level_group, object_manifests, sid_ndim=idx_ndim)
+        # total_objects so that a write of no lines still records the index.
+        write_object_index(
+            level_group, object_manifests, sid_ndim=idx_ndim, total_objects=n_lines,
+        )
 
         if cross_links:
             write_links(

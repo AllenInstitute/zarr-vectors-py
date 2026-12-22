@@ -97,6 +97,12 @@ from zarr_vectors.encoding.categorical import (
 )
 from zarr_vectors.exceptions import ArrayError, StoreError, ZVDeprecationWarning
 from zarr_vectors.spatial.chunking import compute_bounds
+from zarr_vectors.types._validate import (
+    check_groups,
+    declared_bounds,
+    id_array,
+    positions_array,
+)
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,
@@ -188,14 +194,18 @@ def write_points(
     attributes = vertex_attributes  # internal alias for the rest of the body
 
     np_dtype = np.dtype(dtype)
-    positions = np.asarray(positions, dtype=np_dtype)
+    positions = positions_array(positions, "positions", np_dtype)
     n_vertices, ndim = positions.shape
+    if object_ids is not None:
+        object_ids = id_array(object_ids, "object_ids", n_vertices)
+    check_groups(groups, np.arange(n_vertices) if object_ids is None else object_ids)
+    if bounds is None and not n_vertices:
+        bounds = declared_bounds(store_path, backend)
 
     if chunk_shape is None:
-        bounds = compute_bounds(positions)
-        extent = bounds[1] - bounds[0]
-        max_extent = float(np.max(extent))
-        side = max_extent + abs(float(np.max(bounds[1]))) + 1.0
+        data = compute_bounds(positions) if n_vertices else np.asarray(bounds, dtype=float)
+        max_extent = float(np.max(data[1] - data[0]))
+        side = max_extent + abs(float(np.max(data[1]))) + 1.0
         chunk_shape = tuple(side for _ in range(ndim))
 
     if bin_shape is not None:

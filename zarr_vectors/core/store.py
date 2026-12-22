@@ -63,7 +63,7 @@ from zarr_vectors.core.metadata import (
     normalise_shard_shape,
     serialise_parametric_types,
 )
-from zarr_vectors.exceptions import MetadataError, StoreError
+from zarr_vectors.exceptions import ArrayError, MetadataError, StoreError
 
 # ===================================================================
 # Path / URL → Zarr store
@@ -281,7 +281,9 @@ def _make_zarr_store_with_session(
         # argument with no parameter to land in was collected by
         # ``**backend_kwargs``, carried this far, and discarded.
         _reject_unused_backend_kwargs(backend_kwargs, backend="local")
-        scheme = _detect_scheme(path)
+        from zarr_vectors.core.backends import detect_scheme
+
+        scheme = detect_scheme(str(path))
         if scheme not in ("", "file"):
             raise StoreError(
                 f"the local backend cannot open {path!r}: it has the scheme "
@@ -1037,6 +1039,11 @@ def _apply_out_of_bounds_policy(
         )
     bmin = np.asarray(cur_bounds[0], dtype=positions.dtype)
     bmax = np.asarray(cur_bounds[1], dtype=positions.dtype)
+    if positions.shape[1] != len(bmin):
+        raise ArrayError(
+            f"positions must have shape (N, {len(bmin)}) for this store, "
+            f"got {positions.shape}"
+        )
     # Fast path: per-column extremes inside the bounds (a NaN fails this
     # test and takes the exact path below).
     ndim = positions.shape[1]

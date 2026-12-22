@@ -94,6 +94,12 @@ from zarr_vectors.spatial.chunking import (
     assign_chunks,
     compute_bounds,
 )
+from zarr_vectors.types._validate import (
+    declared_bounds,
+    id_array,
+    index_array,
+    positions_array,
+)
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,
@@ -148,13 +154,14 @@ def write_mesh(
         Summary dict.
     """
     np_dtype = np.dtype(dtype)
-    vertices = np.asarray(vertices, dtype=np_dtype)
-    faces = np.asarray(faces, dtype=np.int64)
+    vertices = positions_array(vertices, "vertices", np_dtype)
     n_verts, ndim = vertices.shape
+    faces = index_array(faces, "faces", n_verts)
     n_faces, link_width = faces.shape
-
-    if faces.ndim != 2 or link_width < 3:
-        raise ArrayError(f"faces must be (F, L) with L≥3, got shape {faces.shape}")
+    if object_ids is not None:
+        object_ids = id_array(object_ids, "object_ids", n_verts)
+    if bounds is None and not n_verts:
+        bounds = declared_bounds(store_path, backend)
 
     if object_ids is None:
         # When attribute-chunking, each vertex becomes its own object so

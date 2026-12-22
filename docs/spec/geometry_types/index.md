@@ -78,6 +78,11 @@ The type pages state only what differs from this section.
   writes one `links/0/` family that is undirected with
   `store: "canonical"`: each link is stored once, under the
   lexicographically positive offset. See [Links](../object_model/links.md).
+- **Inputs.** Writers check their arguments before creating anything and
+  raise `ArrayError` naming the argument: positions must be finite `(N, D)`,
+  edges and faces integers in `[0, N)`, object IDs non-negative integers,
+  and group members objects of the same write. A write of no rows is
+  allowed when `bounds=` is given or the store already declares them.
 - **Reading.** Each reader takes `level=` and filters that combine with
   AND. `bbox=` is a `(min_corner, max_corner)` pair of arrays.
 

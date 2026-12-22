@@ -88,6 +88,11 @@ from zarr_vectors.spatial.boundary import (
 from zarr_vectors.spatial.chunking import (
     compute_bounds,
 )
+from zarr_vectors.types._validate import (
+    check_finite,
+    check_groups,
+    declared_bounds,
+)
 from zarr_vectors.typing import (
     BinShape,
     BoundingBox,
@@ -272,14 +277,26 @@ def write_polylines(
     np_dtype = np.dtype(dtype)
     n_polylines = len(polylines)
 
-    if n_polylines == 0:
-        raise ArrayError("Cannot write empty polyline list")
+    polylines = [np.asarray(p) for p in polylines]
+    total = sum(len(p) for p in polylines if p.ndim)
+    if bounds is None and not total:
+        bounds = declared_bounds(store_path, backend)
+    check_groups(groups, np.arange(n_polylines))
 
-    # Determine dimensionality from first polyline
-    ndim = polylines[0].shape[1]
+    # Dimensionality from the first polyline, or from the declared bounds.
+    if polylines:
+        ndim = polylines[0].shape[1] if polylines[0].ndim == 2 else 0
+    else:
+        ndim = len(bounds[0])
+    for i, polyline in enumerate(polylines):
+        if polyline.ndim != 2 or polyline.shape[1] != ndim or not ndim:
+            raise ArrayError(
+                f"polylines[{i}] must have shape (N, {ndim or 'D'}), got {polyline.shape}"
+            )
 
     # Compute global bounds from all vertices unless caller pinned them.
-    all_pts = np.concatenate(polylines, axis=0)
+    all_pts = np.concatenate(polylines) if polylines else np.zeros((0, ndim), np_dtype)
+    check_finite(all_pts, "polylines (concatenated)")
     if bounds is None:
         inferred = compute_bounds(all_pts)
         bounds_list = (inferred[0].tolist(), inferred[1].tolist())
