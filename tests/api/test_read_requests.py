@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from _counting import CountingStore
 
 import zarr_vectors as zv
 from zarr_vectors.types.points import write_points
 from zarr_vectors.types.polylines import write_polylines
-
-from _counting import CountingStore
 
 BOX = ([1.0, 1.0, 1.0], [20.0, 20.0, 20.0])
 

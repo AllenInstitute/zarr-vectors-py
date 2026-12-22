@@ -754,8 +754,11 @@ def _read_lines(
             _gather_ends(full, fi, entries, first_rows, last_rows, row_counts, served)
             for _name, (_adt, _ancols) in attr_layouts.items():
                 buf = attribute_cell(level_group, _name, key, n_rows, _adt, _ancols, level)
+                if buf.shape[1] != _ancols and not attr_served[_name].any():
+                    attr_first[_name] = np.zeros((n_slots, buf.shape[1]), dtype=_adt)
+                    attr_last[_name] = np.zeros((n_slots, buf.shape[1]), dtype=_adt)
                 _gather_ends(
-                    buf[:, 0] if _ancols == 1 else buf, fi, entries,
+                    buf[:, 0] if buf.shape[1] == 1 else buf, fi, entries,
                     attr_first[_name], attr_last[_name],
                     attr_rows[_name], attr_served[_name],
                 )

@@ -40,20 +40,26 @@ def attribute_cell(
     ncols: int,
     level: int,
 ) -> npt.NDArray[Any]:
-    """The ``(n_rows, ncols)`` rows of vertex attribute ``name`` in chunk
-    ``key``, whose ``vertices`` cell holds ``n_rows`` rows."""
+    """The ``(n_rows, width)`` rows of vertex attribute ``name`` in chunk
+    ``key``, whose ``vertices`` cell holds ``n_rows`` rows.
+
+    The width comes from the cell's length: some writers declare 1 for a
+    multi-column attribute.  A declared width above 1 must match.
+    """
     array = f"{VERTEX_ATTRIBUTES}/{name}"
     try:
         raw = level_group.read_bytes(array, key)
     except (ArrayError, StoreError) as e:
         raise StoreError(f"level {level}: cannot read {array} chunk {key}: {e}") from e
-    if len(raw) != n_rows * ncols * dtype.itemsize:
+    row = n_rows * dtype.itemsize
+    width = len(raw) // row if row else ncols
+    if len(raw) != width * row or (n_rows and (not width or (ncols > 1 and width != ncols))):
         raise StoreError(
-            f"level {level}: {array} chunk {key} holds {len(raw)} bytes, not the "
-            f"{n_rows} rows of {ncols} {dtype} its vertices have. Read without "
+            f"level {level}: {array} chunk {key} holds {len(raw)} bytes, not "
+            f"{n_rows} rows of {ncols} {dtype}, one per vertex. Read without "
             f"this attribute to get the rest."
         )
-    return np.frombuffer(raw, dtype=dtype).reshape(n_rows, ncols)
+    return np.frombuffer(raw, dtype=dtype).reshape(n_rows, width)
 
 
 def attribute_layouts(level_group: Any, names: list[str]) -> dict[str, tuple[np.dtype, int]]:
@@ -75,6 +81,24 @@ def fragment_order(buf: npt.NDArray[Any], fi: Any) -> npt.NDArray[Any]:
 
 
 def columns(parts: list[npt.NDArray[Any]], dtype: np.dtype, ncols: int) -> npt.NDArray[Any]:
-    """Per-chunk ``(n, ncols)`` rows as one column, flat when scalar."""
+    """Per-chunk ``(n, width)`` rows as one column, flat when scalar;
+    ``ncols`` is the width of an empty one."""
     whole = np.concatenate(parts) if parts else np.empty((0, ncols), dtype=dtype)
-    return whole.reshape(-1) if ncols == 1 else whole
+    return whole.reshape(-1) if whole.shape[1] == 1 else whole
+
+
+def chunk_attributes(
+    level_group: Any,
+    layouts: dict[str, tuple[np.dtype, int]],
+    key: str,
+    fi: Any,
+    n_rows: int,
+    level: int,
+) -> dict[str, npt.NDArray[Any]]:
+    """One chunk's attribute rows, in the order of its vertex fragments."""
+    return {
+        name: fragment_order(
+            attribute_cell(level_group, name, key, n_rows, dtype, ncols, level), fi,
+        )
+        for name, (dtype, ncols) in layouts.items()
+    }

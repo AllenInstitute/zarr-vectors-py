@@ -77,8 +77,7 @@ def test_limit_is_a_prefix_of_the_whole_read(tmp_path, kind, shard):
         rows = min(n, full.vertex_count)
         np.testing.assert_array_equal(got.positions, full.positions[:rows])
         assert got.truncated == (n < full.vertex_count)
-        if kind not in ("graph", "skeleton"):
-            assert sorted(got.attributes) == sorted(full.attributes) or not rows
+        assert sorted(got.attributes) == sorted(full.attributes) or not rows
         for name in got.attributes:
             np.testing.assert_array_equal(got.attributes[name], full.attributes[name][:rows])
         assert _links(got, rows) == _links(full, rows)

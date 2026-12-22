@@ -915,7 +915,7 @@ def _read_polylines(
                     level_group, name, key, n_rows, a_dtype, a_ncols, level,
                 )
             rows = fragment_rows(buf, index, fragment_idx)
-            return rows.reshape(-1) if attr_layouts[name][1] == 1 else rows
+            return rows.reshape(-1) if buf.shape[1] == 1 else rows
 
         def _read_run(
             entries: list[FragmentRef],

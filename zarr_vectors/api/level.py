@@ -71,17 +71,19 @@ _READERS: dict[str, tuple[str, str, tuple[str, ...], str]] = {
     ),
     GEOM_LINE: (
         "zarr_vectors.types.lines", "read_lines",
-        ("bbox", "object_ids", "attribute_filter"),
+        ("bbox", "object_ids", "attribute_names", "attribute_filter"),
         "from_lines",
     ),
     GEOM_POLYLINE: (
         "zarr_vectors.types.polylines", "read_polylines",
-        ("bbox", "object_ids", "group_ids", "chunks", "attribute_filter"),
+        ("bbox", "object_ids", "group_ids", "chunks", "attribute_names",
+         "attribute_filter"),
         "from_polylines",
     ),
     GEOM_STREAMLINE: (
         "zarr_vectors.types.polylines", "read_polylines",
-        ("bbox", "object_ids", "group_ids", "chunks", "attribute_filter"),
+        ("bbox", "object_ids", "group_ids", "chunks", "attribute_names",
+         "attribute_filter"),
         "from_polylines",
     ),
     # Meshes, graphs and skeletons take no ``group_ids``, and
@@ -91,17 +93,17 @@ _READERS: dict[str, tuple[str, str, tuple[str, ...], str]] = {
     # it with a message about what the CALLER typed.
     GEOM_MESH: (
         "zarr_vectors.types.meshes", "read_mesh",
-        ("bbox", "object_ids", "chunks", "attribute_filter"),
+        ("bbox", "object_ids", "chunks", "attribute_names", "attribute_filter"),
         "from_mesh",
     ),
     GEOM_GRAPH: (
         "zarr_vectors.types.graphs", "read_graph",
-        ("bbox", "object_ids", "chunks", "attribute_filter"),
+        ("bbox", "object_ids", "chunks", "attribute_names", "attribute_filter"),
         "from_graph",
     ),
     GEOM_SKELETON: (
         "zarr_vectors.types.graphs", "read_graph",
-        ("bbox", "object_ids", "chunks", "attribute_filter"),
+        ("bbox", "object_ids", "chunks", "attribute_names", "attribute_filter"),
         "from_graph",
     ),
 }
@@ -583,12 +585,8 @@ class Level:
     def _reader_kwargs(self, selection: Selection, supports: Sequence[str]) -> dict[str, Any]:
         """Selection terms this reader can express, with ``"all"`` resolved.
 
-        ``read_points`` returns **no** attributes when ``attribute_names``
-        is omitted — the parameter defaults to ``None`` and ``None`` means
-        none, not all.  So ``attributes="all"`` has to be turned into the
-        actual list, which means asking the level what it holds.  Getting
-        this wrong is silent: the read succeeds and simply has no
-        attributes in it.
+        A reader given no ``attribute_names`` reads none or all depending on
+        its geometry, so the list the selection asks for is always passed.
         """
         kwargs = selection.to_reader_kwargs(supports=supports)
         # A Selection built directly (rather than through Level.select)
@@ -596,14 +594,8 @@ class Level:
         # the level this query is actually bound to.
         if kwargs.get("level") is None:
             kwargs["level"] = self._index
-        if (
-            selection.attributes == "all"
-            and "attribute_names" in supports
-            and "attribute_names" not in kwargs
-        ):
-            names = self.attribute_names("vertex")
-            if names:
-                kwargs["attribute_names"] = list(names)
+        if "attribute_names" in supports:
+            kwargs["attribute_names"] = list(self._wanted_attributes(selection))
         kwargs.update(self._limit_pushdown(selection, supports))
         return kwargs
 
@@ -933,22 +925,11 @@ class Level:
     def _gather_attributes(
         self, result: ReadResult, selection: Selection,
     ) -> ReadResult:
-        """Attach per-vertex attributes for a reader that cannot return them.
+        """Attach per-vertex attributes for a reader that returned none.
 
-        Only ``read_points`` takes ``attribute_names``; the other four
-        adapters hardcode ``attributes_read=False``.  So a polyline level
-        advertised ``level.attribute_names("vertex") == ("fa",)`` and then
-        answered ``level.read().attributes == {}`` — the request was
-        dropped by ``to_reader_kwargs`` (which silently discards a term
-        the reader cannot express) and nothing downstream recovered it.
-
-        The gather is level-ordered: ``chunk_local_to_global_offsets``
-        defines the same vertex order the readers concatenate in, so the
-        columns line up with ``result.positions`` before any post-filter
-        runs.  ``restrict`` then cuts attributes alongside positions.
-
-        Anything unreadable leaves ``attributes_read`` False rather than
-        reporting an empty mapping as a complete answer.
+        The readers return them, except on an octree graph level.  This
+        gather is level-ordered, so it covers whole reads only; anything
+        else leaves ``attributes_read`` False.
         """
         if result.attributes_read or result.vertex_count == 0:
             return result
@@ -1024,7 +1005,7 @@ class Level:
                 attributes=Attributes({**dict(result.attributes), **gathered}),
                 attributes_read=True,
             )
-        except Exception:
+        except (ArrayError, StoreError, KeyError):
             return result
 
     def _post_filter(self, result: ReadResult, selection: Selection) -> ReadResult:

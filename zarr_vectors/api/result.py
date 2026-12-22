@@ -225,25 +225,8 @@ class ReadResult:
     :attr:`attributes` says nothing about the store.  A caller that cannot
     tell those apart will conclude a store has none when it has plenty.
 
-    Where they are available today, by geometry and query shape:
-
-    ========  =====  ====  =======  =====
-    kind      whole  bbox  objects  limit
-    ========  =====  ====  =======  =====
-    points    yes    yes   yes      yes
-    polyline  yes    yes   yes      yes
-    line      yes    yes   yes      yes
-    mesh      yes    no    n/a      yes
-    graph     yes    no    n/a      yes
-    ========  =====  ====  =======  =====
-
-    ``mesh`` and ``graph`` lose them on a narrowed read because their
-    readers return no attributes at all and the facade's fallback gather
-    is level-ordered, which cannot be aligned to a cut-down result.
-    ``objects=`` is ``n/a`` for those two: the readers raise
-    ``NotImplementedError`` for it rather than silently ignoring it.
-    Closing the two gaps needs the resolver phase, which plans the
-    attribute reads alongside everything else.
+    Every geometry returns them on every query shape, except graphs on an
+    octree-chunked level, which return them on whole reads only.
     """
 
     truncated: bool = False
@@ -510,7 +493,8 @@ class ReadResult:
             parts=(slice(0, len(positions)),) if len(positions) else (),
             object_ids=None if object_ids is None else np.asarray(object_ids),
             faces=np.asarray(raw["faces"]),
-            attributes_read=False,
+            attributes=Attributes(raw.get("vertex_attributes") or {}),
+            attributes_read="vertex_attributes" in raw,
         )
 
     @classmethod
@@ -525,5 +509,6 @@ class ReadResult:
             parts=(slice(0, len(positions)),) if len(positions) else (),
             object_ids=None if object_ids is None else np.asarray(object_ids),
             edges=np.asarray(raw["edges"]),
-            attributes_read=False,
+            attributes=Attributes(raw.get("vertex_attributes") or {}),
+            attributes_read="vertex_attributes" in raw,
         )

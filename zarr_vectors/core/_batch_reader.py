@@ -28,7 +28,6 @@ a clean session reads as any other store does.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import struct
 import threading
