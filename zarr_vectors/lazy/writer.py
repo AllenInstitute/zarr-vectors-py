@@ -38,7 +38,8 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -133,7 +134,8 @@ class ZVWriter:
             "add_node_attribute_sync / add_face_attribute_sync have NO "
             "replacement on Dataset -- a bulk per-vertex attribute column is "
             "not an edit -- so use "
-            "zarr_vectors.building.write_vertex_attribute for those.",
+            "zarr_vectors.building.write_chunk_attributes, chunk by chunk, "
+            "for per-vertex columns and write_link_attributes for per-face ones.",
             ZVDeprecationWarning,
             stacklevel=2,
         )
@@ -310,63 +312,40 @@ class ZVWriter:
                 f"!= level vertex count {total}"
             )
 
-        # Schedule one per-chunk write in parallel.  Each task slices the
-        # values array by the chunk's fragment sizes and emits the
-        # attribute bytes.
-        async def _write_one(cc: ChunkCoords) -> None:
-            start = offsets[cc]
-            sizes = chunk_sizes[cc]
-            chunk_total = sum(sizes)
-            if chunk_total == 0:
-                return
-            chunk_values = arr[start:start + chunk_total]
-            # Split into groups aligned with the chunk's fragments.
-            attr_groups: list[npt.NDArray] = []
-            cursor = 0
-            for s in sizes:
-                attr_groups.append(chunk_values[cursor:cursor + s])
-                cursor += s
-            # If the writer is targeting non-default subpath (e.g.
-            # face attributes), patch the array name; otherwise the
-            # standard helper writes under "vertex_attributes/".
-            # record_presence=False: these tasks run concurrently over
-            # disjoint cells, but nonempty_chunks is array-wide, so
-            # stamping it rewrites the shared zarr.json once per cell and
-            # the tasks collide on it.  The manifest is rebuilt once after
-            # the gather.
-            if subpath == "vertex_attributes":
-                await asyncio.to_thread(
-                    write_chunk_attributes,
-                    self._group, name, cc, attr_groups, arr.dtype,
-                    record_presence=False,
-                )
-            else:
-                await asyncio.to_thread(
-                    _write_custom_subpath,
-                    self._group, subpath, name, cc, attr_groups, arr.dtype,
-                )
+        def _write_all() -> None:
+            # Allocated once, before the writes: the target is one
+            # grid-shaped vlen array, and every cell write goes into it.
+            _ensure_chunk_array(group, f"{subpath}/{name}")
+            with _queued_writes(group):
+                for cc in chunk_keys:
+                    start = offsets[cc]
+                    sizes = chunk_sizes[cc]
+                    chunk_total = sum(sizes)
+                    if chunk_total == 0:
+                        continue
+                    chunk_values = arr[start:start + chunk_total]
+                    # Split into groups aligned with the chunk's fragments.
+                    attr_groups: list[npt.NDArray] = []
+                    cursor = 0
+                    for s in sizes:
+                        attr_groups.append(chunk_values[cursor:cursor + s])
+                        cursor += s
+                    # record_presence=False: the manifest is rebuilt once,
+                    # below.  A non-default subpath (e.g. face attributes)
+                    # has its own array name.
+                    if subpath == "vertex_attributes":
+                        write_chunk_attributes(
+                            group, name, cc, attr_groups, arr.dtype,
+                            record_presence=False,
+                        )
+                    else:
+                        _write_custom_subpath(
+                            group, subpath, name, cc, attr_groups, arr.dtype,
+                        )
 
-        # Allocate the array once, before the per-chunk fan-out below.
-        #
-        # This used to be a ``require_group(f"{subpath}/{name}")``, which
-        # pre-created the per-array *group* the removed per-chunk-sub-array
-        # layout wrote into — the parallel writes then raced to create it,
-        # hence the pre-create.  Under the single-array layout the target is
-        # one grid-shaped vlen array, so there is no group to race on;
-        # pre-creating one instead left a Group where the array belongs and
-        # every cell write failed against it.
-        #
-        # It still has to happen here rather than inside the per-chunk
-        # write: ``_write_one`` is fanned out concurrently by the gather,
-        # so allocating there would race for real.
-        await asyncio.to_thread(
-            _ensure_chunk_array, self._group, f"{subpath}/{name}",
-        )
+        await asyncio.to_thread(_write_all)
 
-        await asyncio.gather(*(_write_one(cc) for cc in chunk_keys))
-
-        # Rebuild the presence manifest the fanned-out writes deliberately
-        # skipped.  One listing, after every task has landed.
+        # Rebuild the presence manifest the writes skipped, in one listing.
         await asyncio.to_thread(
             self._group.derive_nonempty_chunks, f"{subpath}/{name}",
         )
@@ -450,8 +429,7 @@ class ZVWriter:
 
         Routes each vertex to its spatial chunk, reads the existing
         chunk data, appends one fragment per new object, and
-        rewrites the chunk.  Per-chunk RMW is parallelised over chunks
-        via :func:`asyncio.gather`.
+        rewrites the chunks in one batch (each shard is written once).
 
         Per-object manifest entries are staged in memory and flushed to
         a pending sidecar by :meth:`commit`.
@@ -591,13 +569,13 @@ class ZVWriter:
         # Every read (and every check) happens here, before any write.
         existing, existing_attrs = await asyncio.to_thread(_read_existing)
 
-        # RMW per chunk in parallel.  Each chunk gets one new vertex
+        # Rewrite each touched chunk.  Each chunk gets one new vertex
         # group per **unique** object id present in the chunk; an
         # object whose vertices span multiple chunks gets multiple
         # manifest entries.
         results: dict[ChunkCoords, dict[int, int]] = {}  # cc → {oid: fragment_idx_added}
 
-        async def _rmw_chunk(cc: ChunkCoords, indices) -> None:
+        def _rmw_chunk(cc: ChunkCoords, indices) -> None:
             sub_positions = positions[indices]
             sub_oids = object_ids[indices]
 
@@ -620,26 +598,25 @@ class ZVWriter:
                 )
 
             all_groups = existing_groups + new_groups
-            # record_presence=False: these run concurrently over disjoint
-            # cells, but nonempty_chunks is array-wide — stamping it
-            # rewrites the shared zarr.json per cell and the tasks collide
-            # on it.  Rebuilt once after the gather.
-            await asyncio.to_thread(
-                write_chunk_vertices, self._group, cc, all_groups, dtype,
-                record_presence=False,
+            # record_presence=False: the manifests are rebuilt once, below.
+            write_chunk_vertices(
+                self._group, cc, all_groups, dtype, record_presence=False,
             )
             # Same fragment order as the vertices: existing, then new.
             for n, (adtype, _nc, _vals) in new_attrs.items():
-                await asyncio.to_thread(
-                    write_chunk_attributes, self._group, n, cc,
+                write_chunk_attributes(
+                    self._group, n, cc,
                     existing_attrs[n][cc] + new_attr_groups[n], adtype,
                     record_presence=False,
                 )
             results[cc] = chunk_assignments_per_oid
 
-        await asyncio.gather(*(
-            _rmw_chunk(cc, idxs) for cc, idxs in chunk_assignments.items()
-        ))
+        def _write_chunks() -> None:
+            with _queued_writes(self._group):
+                for cc, idxs in chunk_assignments.items():
+                    _rmw_chunk(cc, idxs)
+
+        await asyncio.to_thread(_write_chunks)
 
         for _arr in (
             VERTICES, VERTEX_FRAGMENTS,
@@ -947,6 +924,21 @@ def _safe_read_chunk_vertices(
         return []
 
 
+@contextmanager
+def _queued_writes(group) -> Iterator[None]:
+    """Write the block's cells in one batch, so each shard is written once.
+
+    Cells of one shard written concurrently overwrite each other.  A caller
+    already batching, staging or collecting presence keeps its own handling.
+    """
+    if (group._pending_writes is not None or group._pending_presence is not None
+            or group._shard_txn is not None):
+        yield
+        return
+    with group.batched_writes():
+        yield
+
+
 def _ensure_chunk_array(level_group, full_name: str) -> None:
     """Allocate a per-chunk array node if it is not there yet.
 
@@ -982,6 +974,6 @@ def _write_custom_subpath(
     key = _chunk_key(chunk_coords)
     full_name = f"{subpath}/{name}"
     # The array must already exist — see _ensure_chunk_array, which the
-    # caller runs once before fanning these writes out.
+    # caller runs once before writing.
     raw_bytes, _ = encode_ragged_floats(attr_groups, dtype)
     level_group.write_bytes(full_name, key, raw_bytes)
