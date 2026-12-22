@@ -1533,14 +1533,63 @@ def _canonical(url: str) -> str:
 # ===================================================================
 
 
+# ===================================================================
+# Incomplete levels
+# ===================================================================
+
+#: Key of a level's ``zarr_vectors`` object naming the write in progress.
+_INCOMPLETE_KEY = "incomplete"
+
+
+def incomplete_marker(level_group: Group) -> str | None:
+    """What was writing ``level_group`` and never finished, or ``None``."""
+    block = level_group.attrs.get("zarr_vectors")
+    marker = block.get(_INCOMPLETE_KEY) if isinstance(block, dict) else None
+    return None if marker is None else str(marker)
+
+
+def mark_incomplete(level_group: Group, what: str) -> None:
+    """Record that ``what`` is writing this level.
+
+    Set before the first cell and cleared with :func:`clear_incomplete`
+    after the last, so an interrupted write is refused by readers rather
+    than read as a finished level.
+    """
+    block = dict(level_group.attrs.get("zarr_vectors") or {})
+    block[_INCOMPLETE_KEY] = str(what)
+    level_group.attrs.update({"zarr_vectors": block})
+
+
+def clear_incomplete(level_group: Group) -> None:
+    """Declare the level's write finished."""
+    block = dict(level_group.attrs.get("zarr_vectors") or {})
+    if block.pop(_INCOMPLETE_KEY, None) is not None:
+        level_group.attrs.update({"zarr_vectors": block})
+
+
+def check_complete(level_group: Group) -> None:
+    """Raise :class:`StoreError` if the level carries an incomplete marker."""
+    marker = incomplete_marker(level_group)
+    if marker is not None:
+        raise StoreError(
+            f"the level at {level_group.url} (group "
+            f"{level_group.zarr_group.path!r}) is incomplete: {marker} did not "
+            f"finish writing it. Write it again, or delete the level."
+        )
+
+
 def create_resolution_level(
     root: Group,
     level: int,
     level_metadata: LevelMetadata,
     *,
     strict: bool = True,
+    incomplete: str | None = None,
 ) -> Group:
     """Create a new resolution level group within the store.
+
+    ``incomplete`` names the writer filling the level; it is recorded in
+    the same metadata write, see :func:`mark_incomplete`.
 
     The level is listed in the root's ``multiscales`` layout via
     :func:`zarr_vectors.core.multiscale.upsert_level_transform`.  Every
@@ -1575,6 +1624,8 @@ def create_resolution_level(
     payload = level_metadata.to_dict()
     payload["zarr_vectors"].pop("bin_shape", None)
     payload["zarr_vectors"].pop("bin_ratio", None)
+    if incomplete is not None:
+        payload["zarr_vectors"][_INCOMPLETE_KEY] = str(incomplete)
 
     from zarr_vectors.core.multiscale import (
         read_level_transform,
@@ -1795,17 +1846,25 @@ def update_root_metadata(
     return read_root_metadata(root)
 
 
-def get_resolution_level(root: Group, level: int) -> Group:
+def get_resolution_level(
+    root: Group, level: int, *, allow_incomplete: bool = False,
+) -> Group:
     """Get an existing resolution level group.
 
+    ``allow_incomplete`` returns a level whose write never finished, for
+    the code that writes, repairs or reports on it.
+
     Raises:
-        StoreError: If the level does not exist.
+        StoreError: If the level does not exist, or is incomplete.
     """
     group_name = f"{RESOLUTION_PREFIX}{level}"
     try:
-        return root[group_name]
+        level_group = root[group_name]
     except StoreError:
         raise StoreError(f"Resolution level {level} not found in store") from None
+    if not allow_incomplete:
+        check_complete(level_group)
+    return level_group
 
 
 def list_resolution_levels(root: Group) -> list[int]:
