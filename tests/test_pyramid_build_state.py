@@ -258,7 +258,8 @@ def test_a_registered_method_reads_its_source_from_other_processes(tmp_path, mon
             [sys.executable, "-c", _READ_LEVEL, path, str(source_level)], check=True,
         )
         sources.append(source_level)
-        kwargs = {k: kwargs[k] for k in ("coarsen_factor", "sparsity_factor", "sparsity_strategy", "sparsity_seed")}
+        names = ("coarsen_factor", "sparsity_factor", "sparsity_strategy", "sparsity_seed")
+        kwargs = {k: kwargs[k] for k in names}
         return coarsen._per_object_coarsen(
             store_path=store_path, source_level=source_level,
             target_level=target_level, request={}, **kwargs,

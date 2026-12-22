@@ -6,7 +6,7 @@ Covers each `compressor` shape accepted by
 * ``None`` / ``"none"`` / ``False`` — no compression (``bytes`` only).
   This is the default; keeps the fast async PUT path.
 * ``"zstd"`` — zarr v3's default compressor (``bytes`` + ``zstd``).
-* ``"blosc"`` — Blosc(Zstd, BitShuffle, l5) shorthand.
+* ``"blosc"`` — Blosc(Zstd, byte shuffle, l5) shorthand.
 * Caller-supplied codec list.
 
 For each codec configuration we (a) inspect the per-chunk
@@ -86,7 +86,7 @@ def test_resolve_compressor_blosc_shorthand() -> None:
     assert codecs[0] == {"name": "bytes"}
     assert codecs[1]["name"] == "blosc"
     assert codecs[1]["configuration"]["cname"] == "zstd"
-    assert codecs[1]["configuration"]["shuffle"] == "bitshuffle"
+    assert codecs[1]["configuration"]["shuffle"] == "shuffle"
 
 
 def test_resolve_compressor_passes_through_list() -> None:
@@ -147,7 +147,7 @@ def test_write_points_blosc_shorthand_round_trips(positions: np.ndarray) -> None
     codecs = _read_vertices_codecs(store)
     compressors = _compressor_codecs(codecs)
     assert compressors[0]["name"] == "blosc"
-    assert compressors[0]["configuration"]["shuffle"] == "bitshuffle"
+    assert compressors[0]["configuration"]["shuffle"] == "shuffle"
     out = read_points(store)
     assert np.allclose(
         _sorted_positions(positions),

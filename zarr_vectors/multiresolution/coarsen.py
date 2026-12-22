@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
-from zarr.abc.codec import BytesBytesCodec
 
 from zarr_vectors.constants import (
     CAP_MULTISCALE_LINKS,
@@ -455,13 +454,9 @@ def _finish_levels(store_path: Any, levels) -> None:
 
 def _source_codecs(level_group: Group, array_name: str) -> list[dict[str, Any]]:
     """The compressors of an existing array (inside its shards, if sharded)."""
-    codecs = level_group.zarr_group[array_name].metadata.codecs
-    for codec in codecs:
-        inner = getattr(codec, "codecs", None)
-        if inner is not None:  # a sharding codec
-            codecs = inner
-            break
-    return [c.to_dict() for c in codecs if isinstance(c, BytesBytesCodec)]
+    from zarr_vectors.encoding.octree_marker import array_compressors
+
+    return array_compressors(level_group.zarr_group[array_name])
 
 
 def _cross_level_codecs(

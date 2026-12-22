@@ -89,6 +89,15 @@ def cell_codecs(array: Any) -> list[Any]:
     return codecs
 
 
+def array_compressors(array: Any) -> list[dict[str, Any]]:
+    """The compressors of ``array``'s cells, as codec specs a ``compressor=``
+    argument takes."""
+    return [
+        c.to_dict() for c in cell_codecs(array)
+        if isinstance(c, BytesBytesCodec) and not is_marker(c)
+    ]
+
+
 def has_marker(array: Any) -> bool:
     """Whether ``array``'s cell codecs hold the marker."""
     return any(is_marker(c) for c in cell_codecs(array))

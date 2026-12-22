@@ -51,6 +51,12 @@ Versioning is described in
 - The `write_*` functions raise `ArrayError`, before creating anything, on
   out-of-range or fractional indices and ids, positions that are not finite, and
   wrong shapes. Writing zero rows works when bounds are given.
+- A store created without a layout gets its chunk size from its first write,
+  aiming at 64 MB a chunk. It used to put everything in one chunk.
+- Automatic shards of meshes, graphs and skeletons span at most 8 chunks an axis,
+  because each shard stores an index entry for every chunk it covers.
+- The `"blosc"` preset shuffles bytes, not bits, which compresses positions
+  better.
 - `write_parametric_objects` appends, as documented; it replaced every object.
 - An unknown URL scheme raises instead of writing to a local folder of that name.
 - A 0.10 store opened for writing raises and names `migrate_0_11`.
@@ -93,6 +99,8 @@ Versioning is described in
 - A network error while opening a store no longer leads to it being overwritten.
 - Writing to a store with consolidated metadata removes the stale copy first;
   before, chunks could vanish from presence lists and new levels stay hidden.
+- The first write keeps the compression given to `create()`. `"none"` and
+  `"blosc"` were ignored and zstd used.
 - Building a pyramid with small bins no longer holds every empty bin in memory
   (542 to 26 times the raw data in one test, 251 s to 2 s).
 - A pyramid build that was killed leaves its levels marked incomplete, and

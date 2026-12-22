@@ -31,11 +31,17 @@ print(resolved.chunk_shape, resolved.bin_shape)
 (500.0, 500.0, 500.0) (125.0, 125.0, 125.0)
 ```
 
+A store made by `create` with neither a `cells`/`cell_size` nor
+`expected.n_vertices` takes its grid from the data of the first `add_*`. The
+64 MiB target means fewer than about 5 million 3-D vertices still make one
+cell, so a bbox read returns everything: set `cells=` for smaller data you
+query by region.
+
 Every field has a working `"auto"`:
 
 | Field | What it sets | `"auto"` (default) |
 |-------|--------------|--------------------|
-| `cells` | Cells per axis; one number or one per axis | From `Schema.expected.n_vertices`, aiming at 64 MiB of coordinates per cell; 1 per axis with no hint |
+| `cells` | Cells per axis; one number or one per axis | From `Schema.expected.n_vertices`, aiming at 64 MiB of coordinates per cell; with no hint, sized from the first `add_*` |
 | `cell_size` | Cell size in coordinate units; wins over `cells` | `None` |
 | `subcells` | Bins per axis inside each cell | 4 |
 | `pack` | Whether cells are packed into shards | On for object stores, off for local paths |

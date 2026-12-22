@@ -27,15 +27,15 @@ ZARR_V3_DEFAULT_ZSTD_CODEC: dict[str, Any] = {
     "configuration": {"level": 0, "checksum": False},
 }
 
-# The opt-in ``"blosc"`` shorthand (not a default): the Blosc(Zstd,
-# BitShuffle, l5) pipeline that ``docs/spec/foundations/codec_pipeline.md``
-# recommends for ``vertices/``.
-_BLOSC_BITSHUFFLE_L5_CODEC: dict[str, Any] = {
+# The opt-in ``"blosc"`` shorthand (not a default): Blosc(Zstd, byte
+# shuffle, l5), the pipeline ``docs/spec/foundations/codec_pipeline.md``
+# lists.
+_BLOSC_SHUFFLE_L5_CODEC: dict[str, Any] = {
     "name": "blosc",
     "configuration": {
         "cname": "zstd",
         "clevel": 5,
-        "shuffle": "bitshuffle",
+        "shuffle": "shuffle",
         "typesize": 4,
         "blocksize": 0,
     },
@@ -60,7 +60,7 @@ def resolve_compressor(
               path active.
             - ``"zstd"`` — zarr v3's default compressor (``bytes`` +
               ``zstd``, level 0).  Forces the sync codec-encoding path.
-            - ``"blosc"`` — Blosc(Zstd, BitShuffle, l5) shorthand
+            - ``"blosc"`` — Blosc(Zstd, byte shuffle, l5) shorthand
               matching ``codec_pipeline.md``.
             - ``list[dict]`` — explicit codec specs; the BytesCodec
               serializer is prepended unless already present.
@@ -78,7 +78,7 @@ def resolve_compressor(
     if value == "zstd":
         return [dict(_BYTES_SERIALIZER), dict(ZARR_V3_DEFAULT_ZSTD_CODEC)]
     if value == "blosc":
-        return [dict(_BYTES_SERIALIZER), dict(_BLOSC_BITSHUFFLE_L5_CODEC)]
+        return [dict(_BYTES_SERIALIZER), dict(_BLOSC_SHUFFLE_L5_CODEC)]
     if isinstance(value, list):
         if not all(isinstance(c, dict) and "name" in c for c in value):
             raise ValueError(

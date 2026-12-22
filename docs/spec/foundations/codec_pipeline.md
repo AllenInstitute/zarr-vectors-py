@@ -53,7 +53,7 @@ The type writers and `create_store` take `compressor`, resolved by
 |--------------|---------------------------|
 | `None` (default), `"none"`, `False` | none |
 | `"zstd"` | `{"name": "zstd", "configuration": {"level": 0, "checksum": false}}` |
-| `"blosc"` | `{"name": "blosc", "configuration": {"cname": "zstd", "clevel": 5, "shuffle": "bitshuffle", "typesize": 4, "blocksize": 0}}` |
+| `"blosc"` | `{"name": "blosc", "configuration": {"cname": "zstd", "clevel": 5, "shuffle": "shuffle", "typesize": 4, "blocksize": 0}}` |
 | a list of codec dicts | the list as given |
 
 Any other value raises `ValueError`. Every per-chunk array a call

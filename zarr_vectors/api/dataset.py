@@ -14,7 +14,9 @@ sight.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -29,7 +31,13 @@ from zarr_vectors._api_version import satisfies as _satisfies
 from zarr_vectors._query_nodes import HandleCache
 from zarr_vectors.api.level import Level
 from zarr_vectors.api.result import ReadResult
-from zarr_vectors.api.schema import Layout, Schema, SchemaConflict, StorageOptions
+from zarr_vectors.api.schema import (
+    Layout,
+    Schema,
+    SchemaConflict,
+    SizeHints,
+    StorageOptions,
+)
 from zarr_vectors.api.select import Query
 from zarr_vectors.constants import GEOM_POLYLINE
 from zarr_vectors.core.group import Group
@@ -48,6 +56,17 @@ __all__ = [
 
 class FormatError(ZVError):
     """The store's on-disk format is not one this code can serve."""
+
+
+#: Root-metadata key marking a grid that the first write may still choose.
+_AUTO_LAYOUT_KEY = "auto_layout"
+
+
+def _vertex_total(writer: Any, data: Any) -> int:
+    """How many vertices ``writer`` will store for ``data``."""
+    if writer.__name__ == "write_polylines":
+        return sum(len(p) for p in data)
+    return 2 * len(data) if writer.__name__ == "write_lines" else len(data)
 
 
 class Dataset:
@@ -446,8 +465,15 @@ class Dataset:
         second write into an existing store lands on the same grid as the
         first, rather than on whatever grid the caller happened to pass.
         """
-        schema = Schema.from_store(self._root_meta)
         self._refuse_overwrite()
+        # Read before any regrid, which removes the empty level that records them.
+        dtype = self._position_dtype()
+        codecs = None
+        if layout is None or layout.compression == "auto":
+            codecs = self._declared_codecs()
+        if layout is None:
+            self._size_auto_grid(_vertex_total(writer, data[0]))
+        schema = Schema.from_store(self._root_meta)
         effective = (
             schema.layout if layout is None
             else _inherit_grid(layout, schema.layout)
@@ -457,7 +483,7 @@ class Dataset:
             _check_layout_matches_store(self.url, schema, resolved)
         kwargs = {k: v for k, v in kwargs.items() if v is not None}
         # The schema's position dtype; the writers default to float32.
-        kwargs.setdefault("dtype", self._position_dtype())
+        kwargs.setdefault("dtype", dtype)
         # Checked BEFORE the write: a declaration the data contradicts is
         # worth catching while the store is still as it was.
         _check_declared(schema, kwargs)
@@ -468,11 +494,80 @@ class Dataset:
             chunk_shape=resolved.chunk_shape,
             bin_shape=resolved.bin_shape,
             shard_shape=resolved.shard_shape,
-            compressor=resolved.compressor,
+            compressor=resolved.compressor if codecs is None else codecs,
             **kwargs,
         )
+        self._set_root_key(_AUTO_LAYOUT_KEY, None)  # the grid is now in use
         _stamp_declared(self, schema, kwargs)
         return report
+
+    def _declared_codecs(self) -> list[dict[str, Any]] | None:
+        """The compressors :func:`create` gave level 0, or ``None`` when the
+        store has no level 0 yet."""
+        from zarr_vectors.constants import VERTICES
+        from zarr_vectors.encoding.octree_marker import array_compressors
+
+        try:
+            return array_compressors(self._group.zarr_group[f"0/{VERTICES}"])
+        except KeyError:
+            return None
+
+    def _size_auto_grid(self, n_vertices: int) -> None:
+        """Choose the grid of a store created without one, from its first write.
+
+        :func:`create` marks a store whose layout was left ``"auto"`` with no
+        size hint.  Does nothing to any other store.
+        """
+        block = self._group.attrs.to_dict().get("zarr_vectors", {})
+        auto = block.get(_AUTO_LAYOUT_KEY)
+        if not auto:
+            return
+        self._meta = None
+        schema = Schema.from_store(self._root_meta)
+        sharded = block.get("shard_shape") is not None
+        sized = replace(
+            schema,
+            expected=SizeHints(n_vertices=n_vertices),
+            layout=replace(
+                schema.layout, cell_size=None, cells="auto", pack=sharded,
+                shard_cells="auto" if auto["shards"] else block.get("shard_shape"),
+            ),
+        )
+        resolved = sized.layout.resolve(sized, store_kind=self._store_kind())
+        if tuple(resolved.chunk_shape) == tuple(schema.layout.cell_size or ()):
+            return
+        levels = self.levels
+        if set(levels) - {0}:
+            warnings.warn(
+                f"{self.url} has levels {levels}, so its grid stays at chunk "
+                f"shape {schema.layout.cell_size}; choose one with "
+                f"Layout(cells=...) at create().",
+                stacklevel=4,
+            )
+            return
+        if levels:
+            # The empty level's arrays are shaped for the old grid; the
+            # writer creates them again.
+            self._group.delete_subtree("0")
+        self._set_root_key("chunk_shape", list(resolved.chunk_shape))
+        self._set_root_key("base_bin_shape", list(resolved.bin_shape))
+        shard = resolved.shard_shape
+        self._set_root_key(
+            "shard_shape", list(shard) if isinstance(shard, tuple) else shard,
+        )
+        self._levels.clear()
+
+    def _set_root_key(self, key: str, value: Any) -> None:
+        """Set or (with ``None``) remove one key of the root metadata block."""
+        block = dict(self._group.attrs.to_dict().get("zarr_vectors", {}))
+        if value is None:
+            if key not in block:
+                return
+            del block[key]
+        else:
+            block[key] = value
+        self._group.attrs.update({"zarr_vectors": block})
+        self._meta = None
 
     def _refuse_overwrite(self) -> None:
         """Raise if level 0 already holds geometry: ``add_*`` cannot append."""
@@ -660,7 +755,17 @@ def create(
         storage_options=storage.resolve_options(str(target)),
         overwrite=overwrite,
     )
-    return Dataset(group, storage=storage)
+    dataset = Dataset(group, storage=storage)
+    layout = schema.layout
+    if (
+        layout.cells == "auto"
+        and layout.cell_size is None
+        and not (schema.expected and schema.expected.n_vertices)
+    ):
+        dataset._set_root_key(_AUTO_LAYOUT_KEY, {
+            "shards": layout.shard_cells == "auto",
+        })
+    return dataset
 
 
 def open_or_create(
