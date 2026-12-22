@@ -38,9 +38,11 @@ Public API
 
 ``set_octree(path, octree=True)``
     Mark the store octree (zarr-octree's ``zarr_octree_sharding`` codec)
-    or unmark it, and repack its shards to match; each array through a
-    scratch copy, so an interrupted run loses nothing and a re-run
-    finishes it.
+    or unmark it, and repack its shards to match.
+
+All of these build each new array beside the old one and swap it in
+(:mod:`zarr_vectors.sharding.swap`), so an interrupted run loses nothing and
+the next run finishes or discards it.  Cell compressors are kept.
 
 ``is_sharded(path) -> bool`` / ``get_shard_info(path) -> dict``
     Status queries — checks whether any array in the store uses the
@@ -74,7 +76,6 @@ silently does nothing.
 
 from __future__ import annotations
 
-import shutil
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -86,6 +87,13 @@ from zarr_vectors.core.store import (
     get_resolution_level,
     list_resolution_levels,
     open_store,
+)
+from zarr_vectors.exceptions import StoreError
+from zarr_vectors.sharding.swap import (
+    finish_all,
+    finish_interrupted,
+    raw_level,
+    replace_arrays,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -140,17 +148,78 @@ def _refuse_unfinished_conversions(root: Group, what: str) -> None:
     refuse_unfinished_conversions(root, what)
 
 
-def _octree_chunks_marker(zarr_node: Any) -> list[dict[str, Any]] | None:
-    """``[marker]`` when ``zarr_node``'s cell codecs hold the octree-chunks
-    marker (:mod:`zarr_vectors.encoding.octree_marker`), else ``None``.
+def _cell_compressors(existing: Any, compressor: Any) -> list[Any]:
+    """The compressors for a repacked array's cells: ``existing``'s when
+    ``compressor`` is None, else the ones it names.  The octree-chunks marker
+    (:mod:`zarr_vectors.encoding.octree_marker`) is kept either way: without it
+    a reader that does not know octree chunks would read the level's leaves as
+    uniform cells."""
+    from zarr_vectors.encoding.compression import (
+        codecs_for_create_array,
+        resolve_compressor,
+    )
+    from zarr_vectors.encoding.octree_marker import (
+        OCTREE_MARKER_CODEC,
+        cell_codecs,
+        has_marker,
+        is_marker,
+    )
 
-    The repackers below rebuild an array without its cell compressors;
-    the marker is kept, since without it a reader that does not know
-    octree chunks would read the level's leaves as uniform cells.
-    """
-    from zarr_vectors.encoding.octree_marker import OCTREE_MARKER_CODEC, has_marker
+    if compressor is None:
+        return [c for c in cell_codecs(existing) if c.to_dict().get("name") != "vlen-bytes"]
+    out = [c for c in codecs_for_create_array(resolve_compressor(compressor))
+           if c.get("name") != OCTREE_MARKER_CODEC and not is_marker(c)]
+    if has_marker(existing):
+        out.append({"name": OCTREE_MARKER_CODEC})
+    return out
 
-    return [{"name": OCTREE_MARKER_CODEC}] if has_marker(zarr_node) else None
+
+def _stored_cells(level: Group, array_name: str, arr: Any) -> list[str]:
+    """Every cell to carry over: those listed and those the store holds, so a
+    ``nonempty_chunks`` that lags behind its writers drops nothing."""
+    keys = {k for k in level.list_chunks(array_name) if _parse_chunk_coords(k) is not None}
+    if getattr(level.zarr_group.store, "supports_listing", True):
+        keys.update(level._presence_from_store(array_name, arr, verify=False))
+    return sorted(keys)
+
+
+def _repack(
+    level: Group,
+    array_name: str,
+    existing: Any,
+    chunk_keys: list[str],
+    *,
+    shard_shape: tuple[int, ...] | None,
+    compressors: list[Any],
+    **create: Any,
+) -> None:
+    """Replace ``array_name`` with a copy in another packing."""
+    grid_shape = tuple(int(s) for s in existing.shape)
+    raw_origin = _zvc.get_field(existing.attrs, "chunk_grid_origin")
+    origin = tuple(int(x) for x in raw_origin) if raw_origin else None
+    # Presence and origin are set by the create and write calls below.
+    preserved_attrs = dict(level.read_array_meta(array_name))
+    preserved_attrs.pop("nonempty_chunks", None)
+    preserved_attrs.pop("chunk_grid_origin", None)
+
+    def build(prefix: str) -> None:
+        # One gather rather than a round trip per cell.
+        with level.batched_reads([(array_name, chunk_keys)]):
+            payloads = {k: level.read_bytes(array_name, k) for k in chunk_keys}
+        tmp = f"{prefix}/{array_name}"
+        level.create_sharded_chunk_array(
+            tmp, grid_shape=grid_shape, shard_shape=shard_shape, origin=origin,
+            compressors=compressors, attributes=preserved_attrs, **create,
+        )
+        # One batch: each shard is written once.  The cells are unchanged, so
+        # the octree and shard-ownership write guards let this through.
+        with _repacking(level), level.batched_writes():
+            for k in chunk_keys:
+                data = payloads.pop(k)
+                if data:
+                    level.write_bytes(tmp, k, data)
+
+    replace_arrays(level, [array_name], build)
 
 
 def _list_array_names(level_group, requested: list[str] | None) -> list[str]:
@@ -230,6 +299,7 @@ def shard_store(
     shard_shape: int | Sequence[int] = 8,
     arrays: list[str] | None = None,
     object_shard_rows: int | None = None,
+    compressor: Any = None,
 ) -> dict[str, Any]:
     """Repack every per-chunk array in the store with the
     ``sharding_indexed`` codec.
@@ -255,6 +325,9 @@ def shard_store(
         object_shard_rows: Also repack every level's object layer into
             shards of this many rows (a multiple of 65,536); see
             :func:`shard_object_layer`.  ``None`` leaves it alone.
+        compressor: Cell compressor for the repacked arrays (see
+            :func:`~zarr_vectors.encoding.compression.resolve_compressor`;
+            ``"none"`` removes it).  ``None`` keeps each array's own.
 
     Returns:
         Stats dict with ``arrays_sharded``, ``chunks_packed``,
@@ -263,6 +336,7 @@ def shard_store(
     """
 
     root = open_store(store_path, mode="r+")
+    finish_all(root)
     _refuse_unfinished_conversions(root, "shard_store")
 
     arrays_sharded = 0
@@ -284,85 +358,30 @@ def shard_store(
                 # of one of its ``<offsets>`` children.  Its children
                 # shard fine; name them.
                 continue
-            # Reuse the source array's grid shape + origin verbatim —
-            # re-sharding only repacks cells into shards, it does not
-            # change the grid.
-            grid_shape = tuple(int(s) for s in existing.shape)
-            raw_origin = _zvc.get_field(existing.attrs, "chunk_grid_origin")
-            origin: tuple[int, ...] | None = (
-                tuple(int(x) for x in raw_origin) if raw_origin else None
-            )
-            ndim = len(grid_shape)
+            ndim = len(existing.shape)
             this_shard_shape = _normalise_shard_shape(shard_shape, ndim)
             if final_shard_shape is None:
                 final_shard_shape = this_shard_shape
 
             # Already native-sharded with the right shape → skip.
-            # Tested BEFORE the manifest walk below: on a store that was
+            # Tested BEFORE the cell listing below: on a store that was
             # born sharded this is every array, and the answer is one
             # zarr.json read rather than a presence enumeration per array.
-            if _is_native_sharded(existing) and existing.shards == this_shard_shape:
+            if (compressor is None and _is_native_sharded(existing)
+                    and existing.shards == this_shard_shape):
                 continue
 
-            chunk_keys = [
-                k for k in level.list_chunks(array_name)
-                if _parse_chunk_coords(k) is not None
-            ]
+            chunk_keys = _stored_cells(level, array_name, existing)
             if not chunk_keys:
                 continue
 
-            # Snapshot existing per-chunk payloads + array metadata so
-            # we can rebuild after replacing the node at this path.  The
-            # presence manifest and origin are managed by the create /
-            # write calls below, so drop them from the carried-over attrs.
-            # The reads go out in one gather: they are the whole array,
-            # and one round-trip per cell is exactly what sharding is
-            # being asked to fix.
-            chunk_payloads: dict[str, bytes] = {}
-            with level.batched_reads([(array_name, list(chunk_keys))]):
-                for k in chunk_keys:
-                    chunk_payloads[k] = level.read_bytes(array_name, k)
-            preserved_attrs = dict(level.read_array_meta(array_name))
-            preserved_attrs.pop("nonempty_chunks", None)
-            preserved_attrs.pop("chunk_grid_origin", None)
-            marker = _octree_chunks_marker(existing)
-
-            # Drop the prior array before re-creating at this path.
-            del level.zarr_group[array_name]
-
-            # Allocate the native-sharded vlen-bytes array.  Deliberately
-            # outside the write batch below: this call writes the array's
-            # own ``zarr.json``, and the batch's deferred-metadata path
-            # is for *group* nodes.
-            level.create_sharded_chunk_array(
-                array_name,
-                grid_shape=grid_shape,
+            _repack(
+                level, array_name, existing, chunk_keys,
                 shard_shape=this_shard_shape,
-                origin=origin,
-                compressors=marker,
-                attributes=preserved_attrs,
+                compressors=_cell_compressors(existing, compressor),
             )
-
-            n_packed = len(chunk_payloads)
-            # Write every cell in one batch. Unbatched, each write_bytes
-            # is a read-modify-write of the whole shard the cell lands in
-            # plus a parse-insert-sort-rewrite of the array's presence
-            # manifest -- ~60ms per cell measured, so packing 13,824
-            # cells did not finish in 15 minutes and a million cells
-            # would take the better part of a day. Batched, the cells
-            # land in one ``set_coordinate_selection`` (zarr writes each
-            # shard once) and presence is stamped once for the array.
-            # The cells go back unchanged, so a level with octree chunks
-            # stays one: let its write guard pass this repack.
-            with _repacking(level), level.batched_writes():
-                for k in chunk_keys:
-                    data = chunk_payloads.pop(k)
-                    if not data:
-                        continue
-                    level.write_bytes(array_name, k, data)
-
             arrays_sharded += 1
-            chunks_packed += n_packed
+            chunks_packed += len(chunk_keys)
 
     out: dict[str, Any] = {
         "arrays_sharded": arrays_sharded,
@@ -383,6 +402,7 @@ def unshard_store(
     store_path: str | Path | Group,
     *,
     arrays: list[str] | None = None,
+    compressor: Any = None,
 ) -> dict[str, Any]:
     """Reverse of :func:`shard_store`: rewrite every native-sharded
     per-chunk array as an **unsharded** single vlen-bytes array — one
@@ -394,11 +414,13 @@ def unshard_store(
     workflows where shard read-modify-write contention hurts throughput,
     or when a reader prefers one file per chunk.  On a store marked octree
     (:func:`set_octree`) the marker and its capability are removed once no
-    ``zarr_octree_sharding`` array is left.
+    ``zarr_octree_sharding`` array is left.  Cell compressors are kept unless
+    ``compressor`` names others (as in :func:`shard_store`).
     """
     import zarr
 
     root = open_store(store_path, mode="r+")
+    finish_all(root)
     _refuse_unfinished_conversions(root, "unshard_store")
 
     arrays_unsharded = 0
@@ -415,43 +437,13 @@ def unshard_store(
             ):
                 continue  # already unsharded
 
-            grid_shape = tuple(int(s) for s in existing.shape)
-            raw_origin = _zvc.get_field(existing.attrs, "chunk_grid_origin")
-            origin = (
-                tuple(int(x) for x in raw_origin) if raw_origin else None
+            chunk_keys = _stored_cells(level, array_name, existing)
+            _repack(
+                level, array_name, existing, chunk_keys, shard_shape=None,
+                compressors=_cell_compressors(existing, compressor),
             )
-            chunk_keys = level.list_chunks(array_name)
-            # One gather rather than a round trip per cell, as the shard
-            # direction already does. It matters more here: every one of
-            # these reads is currently a whole-shard fetch.
-            with level.batched_reads([(array_name, chunk_keys)]):
-                chunk_payloads: dict[str, bytes] = {
-                    k: level.read_bytes(array_name, k) for k in chunk_keys
-                }
-            preserved_attrs = dict(level.read_array_meta(array_name))
-            preserved_attrs.pop("nonempty_chunks", None)
-            preserved_attrs.pop("chunk_grid_origin", None)
-            marker = _octree_chunks_marker(existing)
-
-            del level.zarr_group[array_name]
-
-            level.create_sharded_chunk_array(
-                array_name,
-                grid_shape=grid_shape,
-                shard_shape=None,
-                origin=origin,
-                compressors=marker,
-                attributes=preserved_attrs,
-            )
-
-            with _repacking(level):  # cells unchanged: see shard_store
-                for k, data in chunk_payloads.items():
-                    if not data:
-                        continue
-                    level.write_bytes(array_name, k, data)
-
             arrays_unsharded += 1
-            chunks_extracted += len(chunk_payloads)
+            chunks_extracted += len(chunk_keys)
 
     # Arrays allocated later honour the root shard_shape.
     if arrays is None:
@@ -487,9 +479,9 @@ def shard_object_layer(level_group: Group, shard_rows: int | None) -> dict[str, 
     ``sharding_indexed`` codec, and later columns follow the existing layout
     (:func:`zarr_vectors.core.arrays.object_shard_rows`).
 
-    Each array is streamed block by block into a sibling that then replaces
-    it. A coordinator operation: nothing else may write the object layer
-    meanwhile.
+    Each array is streamed block by block into a staged copy that then
+    replaces it (:mod:`zarr_vectors.sharding.swap`). A coordinator operation:
+    nothing else may write the object layer meanwhile.
 
     Returns:
         ``{"arrays_repacked": [...], "shard_rows": shard_rows}``.
@@ -500,6 +492,7 @@ def shard_object_layer(level_group: Group, shard_rows: int | None) -> dict[str, 
     )
 
     rows = None if shard_rows is None else check_object_shard_rows(shard_rows)
+    finish_interrupted(level_group)
     repacked: list[str] = []
     for path in object_layer_arrays(level_group):
         arr = level_group.zarr_group[path]
@@ -512,9 +505,6 @@ def shard_object_layer(level_group: Group, shard_rows: int | None) -> dict[str, 
     return {"arrays_repacked": repacked, "shard_rows": rows}
 
 
-_REPACK_SUFFIX = "__repacking"
-
-
 def _repack_rows(level_group: Group, path: str, arr: Any, shards: Any) -> None:
     """Rewrite one row-chunked array with ``shards``, streamed."""
     import math
@@ -522,15 +512,11 @@ def _repack_rows(level_group: Group, path: str, arr: Any, shards: Any) -> None:
 
     from zarr.errors import UnstableSpecificationWarning
 
-    parent_path, _, leaf = path.rpartition("/")
-    parent = level_group.zarr_group[parent_path] if parent_path else level_group.zarr_group
-    tmp_leaf = f"{leaf}{_REPACK_SUFFIX}"
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UnstableSpecificationWarning)
-        if tmp_leaf in parent:
-            del parent[tmp_leaf]  # left by an interrupted repack
+    def build(prefix: str) -> None:
+        parent_path, _, leaf = f"{prefix}/{path}".rpartition("/")
+        parent = level_group.zarr_group.require_group(parent_path)
         tmp = parent.create_array(
-            tmp_leaf,
+            leaf,
             shape=arr.shape,
             chunks=arr.chunks,
             shards=shards,
@@ -548,36 +534,10 @@ def _repack_rows(level_group: Group, path: str, arr: Any, shards: Any) -> None:
         for lo in range(0, n, step):
             hi = min(lo + step, n)
             tmp[lo:hi] = arr[lo:hi]
-    _replace_array(level_group, parent, leaf, tmp_leaf)
-    level_group._invalidate_node(path)
 
-
-def _replace_array(level_group: Group, parent: Any, leaf: str, tmp_leaf: str) -> None:
-    """Put ``parent/tmp_leaf`` where ``parent/leaf`` was."""
-    import os
-
-    from zarr.core.buffer import default_buffer_prototype
-    from zarr.core.sync import sync
-    from zarr.storage import LocalStore
-
-    store = level_group.zarr_group.store
-    base = parent.path.strip("/")
-    src = f"{base}/{tmp_leaf}" if base else tmp_leaf
-    dst = f"{base}/{leaf}" if base else leaf
-    del parent[leaf]
-    if isinstance(store, LocalStore):
-        os.replace(Path(store.root) / src, Path(store.root) / dst)
-        return
-
-    async def _copy() -> None:
-        proto = default_buffer_prototype()
-        async for key in store.list_prefix(f"{src}/"):
-            value = await store.get(key, prototype=proto)
-            if value is not None:
-                await store.set(f"{dst}/{key[len(src) + 1:]}", value)
-
-    sync(_copy())
-    del parent[tmp_leaf]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UnstableSpecificationWarning)
+        replace_arrays(level_group, [path], build)
 
 
 def reshard(
@@ -585,6 +545,7 @@ def reshard(
     shard_shape: int | Sequence[int] | None,
     *,
     arrays: list[str] | None = None,
+    compressor: Any = None,
 ) -> dict[str, Any]:
     """Re-layout a ZV store between unsharded and sharded packings.
 
@@ -595,6 +556,8 @@ def reshard(
             tuple → shard with that outer-chunk shape.
         arrays: Optional list of logical array names to limit the
             operation to.
+        compressor: Cell compressor for the repacked arrays, as in
+            :func:`shard_store`; ``None`` keeps each array's own.
 
     Returns:
         Stats dict from the underlying :func:`shard_store` or
@@ -602,12 +565,19 @@ def reshard(
         ran.
     """
     if shard_shape is None:
-        if not is_sharded(store_path):
+        root = open_store(store_path, mode="r+")
+        finish_all(root)
+        # A root shard_shape with no sharded array left (an interrupted
+        # unshard) still has to be cleared.
+        block = root.attrs.to_dict().get("zarr_vectors", {})
+        if not is_sharded(store_path) and block.get("shard_shape") is None:
             return {"action": "noop", "message": "already unsharded"}
-        result = unshard_store(store_path, arrays=arrays)
+        result = unshard_store(store_path, arrays=arrays, compressor=compressor)
         return {"action": "unshard", **result}
 
-    result = shard_store(store_path, shard_shape=shard_shape, arrays=arrays)
+    result = shard_store(
+        store_path, shard_shape=shard_shape, arrays=arrays, compressor=compressor,
+    )
     return {"action": "shard", **result}
 
 
@@ -637,13 +607,16 @@ def set_octree(
     stamps the root's ``octree_sharding`` marker and
     :data:`~zarr_vectors.constants.CAP_OCTREE_SHARDING` and rewrites every
     sharded array with ``zarr_octree_sharding``; ``False`` reverses it.  Only
-    the bytes inside each shard change.  Each array goes through a scratch copy
-    (``<level>/__set_octree``), so a re-run finishes an interrupted one.  A
-    coordinator operation: no concurrent writers.  With ``arrays=`` the marker
+    the bytes inside each shard change.  Each array goes through a staged copy
+    (:mod:`zarr_vectors.sharding.swap`), so a re-run finishes an interrupted
+    one.  A coordinator operation: no concurrent writers.  With ``arrays=`` the marker
     changes only once every sharded array is in the wanted codec.
 
     Returns:
         ``{"octree": config or None, "arrays_repacked", "chunks_repacked"}``.
+
+    Raises:
+        StoreError: Marking an Icechunk store, which is refused.
     """
     import zarr
 
@@ -651,11 +624,19 @@ def set_octree(
     from zarr_vectors.core.store import read_root_metadata
 
     root = open_store(store_path, mode="r+")
+    finish_all(root)
     _refuse_unfinished_conversions(root, "set_octree")
     meta = read_root_metadata(root)
     ndim = len(meta.bounds[0])
     marking = not (octree is False or octree is None)
     stamp_shape = None
+    if marking and type(root.zarr_group.store).__name__ == "IcechunkStore":
+        # zarr-octree reads a shard's index with a fixed-size suffix request,
+        # which Icechunk refuses for a smaller object.
+        raise StoreError(
+            "set_octree: zarr-octree cannot read its shards back from an Icechunk "
+            "store; nothing was changed. Keep sharding_indexed (shard_store)"
+        )
     if marking and meta.shard_shape is None:
         # An unsharded store is refused first, whether or not zarr-octree is installed.
         stamp_shape = _common_shard_shape(root, ndim)
@@ -669,8 +650,7 @@ def set_octree(
 
     repacked = chunks = 0
     for level_idx in list_resolution_levels(root):
-        level = get_resolution_level(root, level_idx)
-        _finish_interrupted_octree(level)
+        level = raw_level(root, level_idx)
         for array_name in _list_array_names(level, arrays):
             if not level.standalone_array_exists(array_name):
                 continue
@@ -686,166 +666,18 @@ def set_octree(
     return {"octree": config, "arrays_repacked": repacked, "chunks_repacked": chunks}
 
 
-_OCTREE_SCRATCH = "__set_octree"
-"""The group, under a level, that :func:`set_octree` builds each converted
-array in before swapping it in: ``<level>/__set_octree/<array path>``.
-Absent except while an array is being converted, or after a run was
-interrupted (the next run finishes or drops it).  No array under it is a
-per-chunk array by :func:`zarr_vectors.core.arrays._is_per_chunk_array`,
-so nothing that walks the level's arrays mistakes the copy for one."""
-
-_OCTREE_SCRATCH_STATE = "set_octree"
-"""The scratch group's attribute: ``{"array": path, "complete": bool,
-"swapped": bool}``, each flag stamped in one write once it holds."""
-
-
 def _convert_sharded_array(
     level: Group, array_name: str, existing: Any, config: dict[str, Any] | None,
 ) -> int:
-    """Rewrite one sharded array in ``config``'s codec via the scratch copy.
-
-    Returns the cell count."""
-    grid_shape = tuple(int(s) for s in existing.shape)
-    shard_shape = tuple(int(s) for s in existing.shards)
-    raw_origin = _zvc.get_field(existing.attrs, "chunk_grid_origin")
-    origin = tuple(int(x) for x in raw_origin) if raw_origin else None
-    inner = list(existing.metadata.codecs[0].codecs[1:])  # after vlen-bytes: the cells' compressors
-    chunk_keys = [k for k in level.list_chunks(array_name) if _parse_chunk_coords(k) is not None]
-    with level.batched_reads([(array_name, list(chunk_keys))]):
-        payloads = {k: level.read_bytes(array_name, k) for k in chunk_keys}
-    preserved_attrs = dict(level.read_array_meta(array_name))
-    preserved_attrs.pop("nonempty_chunks", None)
-    preserved_attrs.pop("chunk_grid_origin", None)
-
-    # The source is untouched until the copy is stamped complete.  Never
-    # created over an existing scratch group: one there now is another run's.
-    state = {"array": array_name, "complete": False, "swapped": False}
-    scratch = level.zarr_group.create_group(
-        _OCTREE_SCRATCH, attributes={_OCTREE_SCRATCH_STATE: state},
+    """Rewrite one sharded array in ``config``'s codec.  Returns the cell count."""
+    chunk_keys = _stored_cells(level, array_name, existing)
+    _repack(
+        level, array_name, existing, chunk_keys,
+        shard_shape=tuple(int(s) for s in existing.shards),
+        compressors=_cell_compressors(existing, None),
+        octree=config,
     )
-    tmp_name = f"{_OCTREE_SCRATCH}/{array_name}"
-    level.create_sharded_chunk_array(
-        tmp_name, grid_shape=grid_shape, shard_shape=shard_shape,
-        origin=origin, compressors=inner, attributes=preserved_attrs, octree=config,
-    )
-    with _repacking(level), level.batched_writes():  # cells unchanged: see shard_store
-        for k in chunk_keys:
-            data = payloads.pop(k)
-            if data:
-                level.write_bytes(tmp_name, k, data)
-    scratch.update_attributes({_OCTREE_SCRATCH_STATE: {**state, "complete": True}})
-    _swap_in_octree_copy(level, scratch, array_name)
     return len(chunk_keys)
-
-
-def _finish_interrupted_octree(level: Group) -> None:
-    """Finish an interrupted :func:`set_octree` under ``level``: swap in a copy
-    stamped complete (whatever state the swap reached), else drop it (the
-    source is intact until that stamp)."""
-    from zarr.errors import GroupNotFoundError
-
-    zg = level.zarr_group
-    try:
-        scratch = _open_scratch(zg)
-    except (KeyError, GroupNotFoundError):
-        # None, or the remains of an interrupted drop: garbage either way.
-        _drop_scratch(level)
-        return
-    state = scratch.attrs.get(_OCTREE_SCRATCH_STATE) or {}
-    name = state.get("array")
-    if name and state.get("complete") and not state.get("swapped"):
-        if _key_exists(zg.store, _join(zg.path, _OCTREE_SCRATCH, name, "zarr.json")):
-            _swap_in_octree_copy(level, scratch, name)
-            return
-        # Only a local swap gets here, after its rename: the copy IS the
-        # array.  If the array is missing too, refuse rather than report success.
-        if not _key_exists(zg.store, _join(zg.path, name, "zarr.json")):
-            from zarr_vectors.exceptions import StoreError
-
-            raise StoreError(
-                f"set_octree: {_join(zg.path, name)!r} and its converted copy under "
-                f"{_join(zg.path, _OCTREE_SCRATCH)!r} are both missing; the store "
-                f"needs restoring from a backup"
-            )
-    _drop_scratch(level)
-
-
-def _open_scratch(zg: Any) -> Any:
-    """The scratch group under the level's zarr group, or KeyError."""
-    import zarr
-
-    node = zg[_OCTREE_SCRATCH]
-    if not isinstance(node, zarr.Group):
-        raise KeyError(_OCTREE_SCRATCH)
-    return node
-
-
-def _swap_in_octree_copy(level: Group, scratch: Any, array_name: str) -> None:
-    """Put the complete copy ``<scratch>/<array_name>`` where the array is.
-
-    Local store: two renames (source aside into the scratch group, copy into
-    place).  Elsewhere: copy the objects over (``zarr.json`` last), stamp
-    ``swapped``, then delete the copy.  A crash anywhere leaves a complete
-    copy to swap in again, or a finished swap.
-    """
-    import os
-
-    from zarr.core.buffer import default_buffer_prototype
-    from zarr.core.sync import sync
-    from zarr.storage import LocalStore
-
-    zg = level.zarr_group
-    store = zg.store
-    src = _join(zg.path, _OCTREE_SCRATCH, array_name)
-    dst = _join(zg.path, array_name)
-    level._invalidate_node(array_name)
-    level._invalidate_node(_OCTREE_SCRATCH)
-    if isinstance(store, LocalStore):
-        target = Path(store.root) / dst
-        if target.exists():
-            aside = Path(store.root) / _join(zg.path, _OCTREE_SCRATCH, _REPLACED, array_name)
-            shutil.rmtree(aside, ignore_errors=True)  # an earlier, interrupted swap's
-            aside.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(target, aside)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(Path(store.root) / src, target)
-    else:
-        sync(store.delete_dir(dst))
-        async def _copy() -> None:
-            proto = default_buffer_prototype()
-            keys = [k async for k in store.list_prefix(f"{src}/")]
-            keys.sort(key=lambda k: k == f"{src}/zarr.json")  # zarr.json last
-            for key in keys:
-                value = await store.get(key, prototype=proto)
-                if value is not None:
-                    await store.set(f"{dst}/{key[len(src) + 1:]}", value)
-
-        sync(_copy())
-        state = dict(scratch.attrs.get(_OCTREE_SCRATCH_STATE) or {})
-        scratch.update_attributes({_OCTREE_SCRATCH_STATE: {**state, "swapped": True}})
-    _drop_scratch(level)
-
-
-# Where a local swap puts the array it replaces, under the scratch group.
-_REPLACED = "__replaced"
-
-
-def _drop_scratch(level: Group) -> None:
-    from zarr.core.sync import sync
-
-    zg = level.zarr_group
-    level._invalidate_node(_OCTREE_SCRATCH)
-    sync(zg.store.delete_dir(_join(zg.path, _OCTREE_SCRATCH)))
-
-
-def _join(*parts: str) -> str:
-    return "/".join(p.strip("/") for p in parts if p and p.strip("/"))
-
-
-def _key_exists(store: Any, key: str) -> bool:
-    from zarr.core.sync import sync
-
-    return bool(sync(store.exists(key)))
 
 
 def _sharded_arrays(root: Group):

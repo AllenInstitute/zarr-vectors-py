@@ -125,22 +125,22 @@ whichever writer first allocates a sharded array. `Group._store_octree` caches
 uncached, since caching `None` would allocate `sharding_indexed` arrays in a
 store marked octree for the rest of the handle's life.
 
-**`set_octree` crash safety** (`sharding.io`). Only shard bytes change: cells,
-keys, grid, inner codecs and attributes are kept. Each array is converted into
-`<level>/__set_octree/<array>`; the scratch group's `set_octree` attribute
-(`array`, `complete`, `swapped`) records progress, and its existence means a
-conversion began. The source is untouched until `complete` is stamped. A re-run
-swaps in a complete copy (whatever state the swap reached), drops an incomplete
-one, then skips arrays already in the wanted codec. On a local store the source
-is renamed aside into `__set_octree/__replaced/` and the copy renamed into
-place, so the array is missing only between two renames. On other stores the
-copy's objects are written over the source with `zarr.json` last (a reader
-finds no array rather than part of one), `swapped` is stamped, and the copy
-deleted; a kill mid-copy leaves that array missing until a re-run. If both the
-array and its complete copy are gone, it raises (restore from backup). The
-marker is written first when marking and removed last when unmarking; with
-`arrays=` it changes only once every sharded array is in the wanted codec. It is
-a coordinator operation: no concurrent writers, no overlapping runs.
+**Array replacement** (`sharding.swap`), used by `shard_store`,
+`unshard_store`, `set_octree`, `shard_object_layer` and `rebin_level`. Each
+new array is built at `<level>/__set_octree/<array>`; the scratch group's
+`set_octree` attribute (`arrays`, `complete`, `swapped`, `after`) records
+progress. The originals are untouched until `complete` is stamped. Then the
+level's `zarr_vectors.swapping` lists the arrays (`get_resolution_level`
+refuses such a level), the copies go into place, any metadata in `after` is
+applied, and the record and scratch group are removed. A re-run finishes a
+complete copy and drops an incomplete one. On a local store each original is
+renamed aside into `__set_octree/__replaced/` and the copy renamed into place.
+On other stores each original is deleted and its copy written back, `zarr.json`
+first (Icechunk takes chunk keys only under an existing array), then `swapped`
+is stamped. If both an array and its complete copy are gone, it raises
+(restore from backup). The octree marker is written first when marking and
+removed last when unmarking; with `arrays=` it changes only once every sharded
+array is in the wanted codec. No concurrent writers, no overlapping runs.
 
 **Skeleton edges** (`types.graphs`). The reader gives the implicit `i - 1`
 parent only to a vertex with no stored record that does not open a fragment,

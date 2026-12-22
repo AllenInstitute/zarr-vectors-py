@@ -27,8 +27,10 @@ from zarr_vectors.constants import (
     GEOM_POINT_CLOUD,
     OBJECT_INDEX,
     VERTEX_ATTRIBUTES,
+    VERTEX_FRAGMENTS,
     VERTICES,
 )
+from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core.arrays import (
     list_chunk_keys,
     read_chunk_attributes,
@@ -37,6 +39,7 @@ from zarr_vectors.core.arrays import (
     write_chunk_attributes,
     write_chunk_vertices,
 )
+from zarr_vectors.core.group import Group
 from zarr_vectors.core.metadata import validate_bin_shape_divides_chunk
 from zarr_vectors.core.multiscale import upsert_level_transform
 from zarr_vectors.core.store import (
@@ -48,6 +51,7 @@ from zarr_vectors.core.store import (
     update_root_metadata,
 )
 from zarr_vectors.exceptions import StoreError
+from zarr_vectors.sharding.swap import finish_all, raw_level, replace_arrays
 from zarr_vectors.spatial.chunking import assign_bins
 from zarr_vectors.typing import BinShape
 
@@ -64,6 +68,10 @@ def rebin_level(
     supervoxel cells, and rewrites the chunk with one fragment per occupied
     bin.  Per-vertex attribute arrays are re-sorted with their vertices,
     and vertices keep the store's dtype.
+
+    The new vertices, fragments and attributes are built beside the old ones
+    and switched in together (:mod:`zarr_vectors.sharding.swap`), so an
+    interrupted run loses nothing and the next run finishes or discards it.
 
     Level 0 updates the root ``base_bin_shape`` and every coarser level's
     ``bin_ratio``; a coarser level updates its own ``bin_shape`` /
@@ -86,6 +94,7 @@ def rebin_level(
     """
     store_path = Path(store_path)
     root = open_store(str(store_path), mode="r+")
+    finish_all(root)
     root_meta = read_root_metadata(root)
 
     # Re-binning preserves the chunk-key grid → we can only safely re-sort
@@ -140,19 +149,26 @@ def rebin_level(
             attr_meta[name] = dict(level_group.read_array_meta(
                 f"{VERTEX_ATTRIBUTES}/{name}") or {})
 
-    for cc in chunk_keys:
+    names = [VERTICES, VERTEX_FRAGMENTS, *(f"{VERTEX_ATTRIBUTES}/{n}" for n in attr_meta)]
+    names = [n for n in names if level_group.standalone_array_exists(n)]
+
+    def rebin_chunk(scratch: Group, cc: tuple[int, ...]) -> None:
+        nonlocal chunks_processed, vertices_processed, bins_created
+        key = ".".join(str(c) for c in cc)
+        # Only a listed cell that is not there is skipped; anything wrong with
+        # one that is there stops the run, with the store unchanged.
+        if not level_group.chunk_exists(VERTICES, key):
+            return
         # Flatten any existing fragment structure: a point cloud's fragments are
         # re-derived from positions, so we don't care about the old
         # grouping.
-        try:
-            groups = read_chunk_vertices(level_group, cc, dtype=vdtype, ndim=ndim)
-        except Exception:
-            continue
-        if not groups:
-            continue
-        positions = np.concatenate(groups, axis=0)
+        groups = read_chunk_vertices(level_group, cc, dtype=vdtype, ndim=ndim)
+        positions = np.concatenate(groups, axis=0) if groups else np.zeros((0, ndim))
         if positions.shape[0] == 0:
-            continue
+            for name in names:   # nothing to re-sort: carry the cells over
+                if level_group.chunk_exists(name, key):
+                    scratch.write_bytes(name, key, level_group.read_bytes(name, key))
+            return
         attrs: dict[str, npt.NDArray] = {}
         for name, meta in attr_meta.items():
             adt = np.dtype(meta.get("dtype", "float32"))
@@ -169,19 +185,73 @@ def rebin_level(
         order = [bin_assignments[k] for k in sorted(bin_assignments.keys())]
         new_groups = [positions[idxs] for idxs in order]
 
-        write_chunk_vertices(level_group, cc, new_groups, dtype=vdtype)
+        write_chunk_vertices(scratch, cc, new_groups, dtype=vdtype)
         for name, data in attrs.items():
-            write_chunk_attributes(level_group, name, cc,
+            write_chunk_attributes(scratch, name, cc,
                                    [data[idxs] for idxs in order],
                                    dtype=data.dtype)
         chunks_processed += 1
         vertices_processed += int(positions.shape[0])
         bins_created += len(new_groups)
 
-    # Level 0's bin is the root base_bin_shape (a level-0 bin_shape is
-    # invalid); coarse vertices are in level-0 coordinates, so no
-    # level has a transform of its own.
+    def build(prefix: str) -> None:
+        for name in names:
+            _create_like(level_group, f"{prefix}/{name}", name)
+        scratch = level_group[prefix]
+        for lo in range(0, len(chunk_keys), _CHUNKS_PER_BATCH):
+            with scratch.batched_writes():
+                for cc in chunk_keys[lo:lo + _CHUNKS_PER_BATCH]:
+                    rebin_chunk(scratch, cc)
+        # The level's claims about how its old fragments lay no longer hold.
+        level_group._clear_fragments_tile()
+        level_group._clear_link_fragments_aligned()
+
     new_bin_shape = tuple(float(b) for b in target_bin_shape)
+    replace_arrays(
+        level_group, names, build, root=root,
+        after={"rebin": {"level": int(level), "bin_shape": list(new_bin_shape)}},
+    )
+
+    return {
+        "chunks_processed": chunks_processed,
+        "vertices_processed": vertices_processed,
+        "bins_created": bins_created,
+        "old_bin_shape": tuple(old_bin_shape) if old_bin_shape else None,
+        "new_bin_shape": new_bin_shape,
+        "level": level,
+    }
+
+
+_CHUNKS_PER_BATCH = 256
+
+
+def _create_like(level_group: Group, path: str, source: str) -> None:
+    """An empty array at ``path`` laid out as ``source``."""
+    from zarr_vectors.encoding.octree_marker import cell_codecs
+
+    arr = level_group.zarr_group[source]
+    origin = _zvc.get_field(arr.attrs, "chunk_grid_origin")
+    attributes = dict(level_group.read_array_meta(source))
+    attributes.pop("nonempty_chunks", None)
+    attributes.pop("chunk_grid_origin", None)
+    level_group.create_sharded_chunk_array(
+        path,
+        grid_shape=tuple(int(s) for s in arr.shape),
+        shard_shape=arr.shards,
+        origin=tuple(int(o) for o in origin) if origin else None,
+        compressors=[c for c in cell_codecs(arr) if c.to_dict().get("name") != "vlen-bytes"],
+        attributes=attributes,
+    )
+
+
+def apply_bin_shape(root: Group, level: int, new_bin_shape: BinShape) -> None:
+    """Record ``level``'s new bin shape on the root and level metadata.
+
+    Level 0's bin is the root ``base_bin_shape`` (a level-0 ``bin_shape`` is
+    invalid); coarse vertices are in level-0 coordinates, so no level has a
+    transform of its own.
+    """
+    ndim = read_root_metadata(root).sid_ndim
     if level == 0:
         # Through ``update_root_metadata``, which read-modify-writes the one
         # field named.
@@ -206,19 +276,10 @@ def rebin_level(
             read_root_metadata(root).effective_bin_shape,
         )
 
-    return {
-        "chunks_processed": chunks_processed,
-        "vertices_processed": vertices_processed,
-        "bins_created": bins_created,
-        "old_bin_shape": tuple(old_bin_shape) if old_bin_shape else None,
-        "new_bin_shape": new_bin_shape,
-        "level": level,
-    }
-
 
 def _set_level_bins(root, level, bin_shape, base_bin) -> None:
     """Set a coarse level's ``bin_shape`` and float ``bin_ratio``."""
-    lg = get_resolution_level(root, level)
+    lg = raw_level(root, level)   # its arrays may still be recorded as swapping
     attrs = lg.attrs.to_dict()
     block = dict(attrs.get("zarr_vectors", {}))
     block.setdefault("kind", "level")
