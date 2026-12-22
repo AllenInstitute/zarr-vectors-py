@@ -17,22 +17,36 @@ cannot be called from each task.
 
 ## Partition the grid
 
-Two tasks that write the same cell lose data, with no error. Enumerate the
-grid and slice it, which gives disjoint partitions:
+Each cell must be written by one task only. On a sharded store that is not
+enough: **the unit of ownership is the shard**. Writing one cell rewrites the
+whole shard object, so two tasks that write different cells of one shard
+overwrite each other and lose data, with no error.
+
+`Grid.partition` gives each task its share. Pass the store's `shard_shape` if
+it has one, so that whole shards are dealt out:
 
 ```python
 import zarr_vectors as zv
 
 grid = zv.Grid.plan(bounds=((0., 0., 0.), (1000., 1000., 1000.)),
-                    cell_size=(250., 250., 250.))
+                    cell_size=(125., 125., 125.))
 task_id, n_tasks = 3, 16                          # e.g. from the scheduler
-cells = sorted(grid, key=lambda c: c.coords)      # every CellRef, ordered
-partition = zv.CellSet(cells[task_id::n_tasks])   # this task's cells
+
+partition = grid.partition(task_id, n_tasks)                  # unsharded
+partition = grid.partition(task_id, n_tasks, shard_shape=2)   # shard_shape=2
 ```
 
-Do not cut partitions with `Grid.cells_in`: it includes cells on the upper
+On a sharded level with presence deferred, a write outside
+[`shard_transaction`](#one-shard-per-task) raises `StoreError`. If your
+partition gives every shard to one task and you write without transactions,
+say so when allocating: `defer_presence(level, whole_shards=True)`. Nothing
+checks that claim.
+
+Do not slice a list of cells (`cells[task_id::n_tasks]`) on a sharded store,
+and do not cut partitions with `Grid.cells_in`: it includes cells on the upper
 boundary of the box, so adjacent slabs share cells. If you split by
-coordinates, give each task a half-open range (`z_lo <= z < z_hi`).
+coordinates, give each task a half-open range (`z_lo <= z < z_hi`) whose edges
+fall on shard boundaries.
 
 ## SLURM job array
 
@@ -223,7 +237,8 @@ print(len(cells), len(mine), q.select(cells=mine).count())
 - Stripe the output directory before writing, for example
   `lfs setstripe -c 8 /scratch/scan.zarrvectors` on Lustre.
 - Declare `shard_shape` on `create_store`. With sharding, many cells share one
-  file, so give each task whole shards.
+  file, so each task must own whole shards ([Partition the
+  grid](#partition-the-grid)).
 - Use few, large write sessions: each `open_write_session` block flushes its
   cells together.
 - A store written by one task can go to node-local storage and be copied to

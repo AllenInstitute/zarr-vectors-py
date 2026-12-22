@@ -37,7 +37,7 @@ def _deferred_level(path, **kw):
         **kw,
     )
     level = get_resolution_level(open_store(str(path), mode="r+"), 0)
-    defer_presence(level)
+    defer_presence(level, whole_shards=True)
     for cell in CELLS:
         pts = np.full((3, 3), 50.0, dtype=np.float32) + np.asarray(cell) * 100.0
         write_chunk_vertices(level, cell, [pts])

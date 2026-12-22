@@ -1795,17 +1795,31 @@ def update_root_metadata(
     return read_root_metadata(root)
 
 
+SWAPPING_KEY = "swapping"
+"""Level ``zarr_vectors`` key naming arrays part way through being replaced
+(:mod:`zarr_vectors.sharding.swap`)."""
+
+
 def get_resolution_level(root: Group, level: int) -> Group:
     """Get an existing resolution level group.
 
     Raises:
-        StoreError: If the level does not exist.
+        StoreError: If the level does not exist, or a rewrite of its arrays
+            was interrupted part way through switching them.
     """
     group_name = f"{RESOLUTION_PREFIX}{level}"
     try:
-        return root[group_name]
+        group = root[group_name]
     except StoreError:
         raise StoreError(f"Resolution level {level} not found in store") from None
+    block = group.attrs.get("zarr_vectors")
+    if isinstance(block, dict) and block.get(SWAPPING_KEY):
+        raise StoreError(
+            f"level {level} was interrupted while replacing {block[SWAPPING_KEY]}; "
+            f"run shard_store, unshard_store, reshard, set_octree or rebin_level "
+            f"on the store again to finish it"
+        )
+    return group
 
 
 def list_resolution_levels(root: Group) -> list[int]:

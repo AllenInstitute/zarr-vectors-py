@@ -29,8 +29,8 @@ Unsharded, each per-chunk array stores one object per non-empty chunk.
 Many small objects are slow to list and copy, and costly on cloud
 storage. Sharding packs a block of cells into one object.
 
-Sharding changes only how bytes are packed: keys, cell contents and
-metadata are unchanged. `sharding_indexed` is a core Zarr v3 codec, so any
+Sharding changes only how bytes are packed: keys, cell contents,
+compression and metadata are unchanged. `sharding_indexed` is a core Zarr v3 codec, so any
 Zarr v3 implementation that supports it (zarr-python 3, zarrs,
 tensorstore) reads a sharded array; zarr-vectors-py creates them through
 zarr-python's `shards=` argument, which needs zarr-python 3.2 or later. `zarr_vectors.sharding` is `internal`;
@@ -67,7 +67,10 @@ separate from sharding and defaults to none.
 The shard is the unit of storage: writing one cell rewrites its shard.
 Parallel workers that write cells of the same shard can lose each other's
 updates, so give each worker whole shards, or write unsharded and run
-`shard_store` once at the end.
+`shard_store` once at the end. On a level with
+[presence deferred](../layout/level_groups.md), writing a cell of a sharded
+array raises `StoreError` unless it is inside `shard_transaction` or the level
+was declared with `defer_presence(level, whole_shards=True)`.
 
 ### On disk
 
@@ -114,9 +117,9 @@ marked octree; `octree_sharding` without `shard_shape` raises
 
 | Function | What it does |
 |----------|--------------|
-| `shard_store(path, *, shard_shape=8, arrays=None, object_shard_rows=None)` | Repacks every per-chunk array of every level (or those in `arrays`) with `sharding_indexed`. Skips arrays already sharded with that shape. Does not write the root `shard_shape` |
-| `unshard_store(path, *, arrays=None)` | Rewrites every sharded array as one object per cell. With `arrays=None`, clears the root `shard_shape`. Removes the octree marker once no octree array is left |
-| `reshard(path, shard_shape, *, arrays=None)` | `shard_store` with the new shape, or `unshard_store` when `shard_shape` is `None` |
+| `shard_store(path, *, shard_shape=8, arrays=None, object_shard_rows=None, compressor=None)` | Repacks every per-chunk array of every level (or those in `arrays`) with `sharding_indexed`. Skips arrays already sharded with that shape. Does not write the root `shard_shape` |
+| `unshard_store(path, *, arrays=None, compressor=None)` | Rewrites every sharded array as one object per cell. With `arrays=None`, clears the root `shard_shape`. Removes the octree marker once no octree array is left |
+| `reshard(path, shard_shape, *, arrays=None, compressor=None)` | `shard_store` with the new shape, or `unshard_store` when `shard_shape` is `None` |
 | `set_octree(path, octree=True, *, arrays=None)` | Marks the store octree and rewrites its sharded arrays with `zarr_octree_sharding`. `octree=False` reverses this. The store must be sharded with one shard shape, which is written to the root `shard_shape` if absent |
 | `is_sharded(path)`, `get_shard_info(path)` | Report how the store's arrays are packed |
 
@@ -137,17 +140,32 @@ shard_store("points.zarrvectors", shard_shape=4)
 # {'arrays_sharded': 2, 'chunks_packed': 250, 'shard_shape': [4, 4, 4]}
 ```
 
-The rewriting functions are coordinator operations: nothing else may
-write the store meanwhile. `set_octree` builds each array in `<level>/__set_octree` and
-swaps it in; rerun after an interruption, it finishes or discards that
-copy.
+Each array keeps its cell compressors (a `zstd` array stays `zstd`).
+`compressor=` names others, as on `create_store`; `"none"` removes them.
 
-`shard_store` finds cells through each array's `nonempty_chunks` list.
-After workers write with `record_presence=False`, run it only once
-`finalize_links` or `rebuild_presence` has rebuilt that list; before
-then it silently packs nothing. On a level declared with
-`defer_presence` it reads the cells from the store instead. See
-[HPC pipelines](../../how_to/hpc_pipelines.md).
+The rewriting functions are coordinator operations: nothing else may
+write the store meanwhile. They find cells both in each array's
+`nonempty_chunks` list and by listing the store, so a list that lags
+behind its writers drops nothing.
+
+### Interrupted runs
+
+`shard_store`, `unshard_store`, `reshard`, `set_octree`,
+`shard_object_layer` and `rebin_level` never hold the only copy of the
+data in memory. Each builds the new arrays in `<level>/__set_octree`
+and then swaps them in. A run stopped during the build leaves the old
+arrays in use. A run stopped during the swap leaves the level recorded
+as `swapping`, and opening it raises `StoreError` until it is finished.
+Either way, running any of these functions on the store again finishes
+or discards the staged copy. The build needs free space for one extra
+copy of the array being replaced.
+
+### Icechunk
+
+`shard_store`, `unshard_store` and `reshard` work on an Icechunk session
+store. `set_octree` refuses to mark one, before changing anything:
+zarr-octree reads a shard's index in a way Icechunk rejects for small
+shards. Commit the session only after a call returns.
 
 ### The object layer
 

@@ -179,13 +179,11 @@ def rechunk(
     present_ids = [int(o) for o, m in zip(ids.tolist(), lv.manifests) if m]
     n_objects = int(ids.max()) + 1 if ids.size else 0
 
-    # Read groupings
+    # Read groupings.  Absent is fine; one that cannot be read is an error.
     groupings: list[list[int]] | None = None
-    try:
+    if src_level.array_exists(GROUPS):
         from zarr_vectors.core.arrays import read_all_groupings
         groupings = read_all_groupings(src_level)
-    except Exception:
-        groupings = None
 
     # Read object attributes (for attribute-based rechunking)
     object_attributes: dict[str, npt.NDArray] | None = None
@@ -193,18 +191,15 @@ def rechunk(
         # Try to read the attribute as per-object data
         attr_name = spec.by.split(":", 1)[1]
         object_attributes = {}
-        try:
-            obj_attr_data = read_object_attributes(src_level, attr_name)
-            object_attributes[attr_name] = obj_attr_data
-        except Exception:
+        if src_level.array_exists(f"{OBJECT_ATTRIBUTES}/{attr_name}"):
+            object_attributes[attr_name] = read_object_attributes(src_level, attr_name)
+        elif attr_name == "length" and n_objects > 0:
             # Attribute might need to be computed (e.g. length for polylines)
-            if attr_name == "length" and n_objects > 0:
-                lengths = _compute_object_lengths(src_level, n_objects, ndim)
-                object_attributes[attr_name] = lengths
-            else:
-                raise ValueError(
-                    f"Cannot read or compute attribute '{attr_name}'"
-                )
+            object_attributes[attr_name] = _compute_object_lengths(
+                src_level, present_ids, n_objects, ndim,
+            )
+        else:
+            raise ValueError(f"Cannot read or compute attribute '{attr_name}'")
 
     # Map objects to rechunk bins
     mapper = DimensionMapper(spec)
@@ -520,25 +515,23 @@ def _split_bridges(lv: Any, maps: tuple) -> tuple[npt.NDArray, npt.NDArray]:
 
 def _compute_object_lengths(
     level_group: FsGroup,
+    object_ids: list[int],
     n_objects: int,
     ndim: int,
 ) -> npt.NDArray[np.float64]:
-    """Compute path length for each object (for polyline-like data)."""
+    """Path length of each of ``object_ids`` (for polyline-like data), in an
+    ``(n_objects,)`` array that is 0 for ids not present."""
     lengths = np.zeros(n_objects, dtype=np.float64)
     vdtype = vertices_dtype(level_group)
-    for oid in range(n_objects):
-        try:
-            verts_list = read_object_vertices(
-                level_group, oid, dtype=vdtype, ndim=ndim,
-            )
-            all_verts = np.concatenate(
-                [v for v in verts_list if len(v) > 0], axis=0,
-            )
-            if len(all_verts) >= 2:
-                diffs = np.diff(all_verts, axis=0)
-                lengths[oid] = float(
-                    np.sum(np.sqrt(np.sum(diffs ** 2, axis=1)))
-                )
-        except Exception:
-            pass
+    for oid in object_ids:
+        verts_list = [
+            v for v in read_object_vertices(level_group, oid, dtype=vdtype, ndim=ndim)
+            if len(v) > 0
+        ]
+        if not verts_list:
+            continue
+        all_verts = np.concatenate(verts_list, axis=0)
+        if len(all_verts) >= 2:
+            diffs = np.diff(all_verts, axis=0)
+            lengths[oid] = float(np.sum(np.sqrt(np.sum(diffs ** 2, axis=1))))
     return lengths

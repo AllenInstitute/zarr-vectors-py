@@ -172,6 +172,8 @@ from zarr_vectors.core.group import (
     _NONEMPTY_CHUNKS_ATTR,
     _PRESENCE_DECL_ATTR,
     _PRESENCE_DEFERRED,
+    _SHARD_WRITERS_ATTR,
+    _WHOLE_SHARDS,
     Group,
     _coord_to_index,
     _coords_in_bounds,
@@ -990,7 +992,7 @@ def build_fragment_owner_index(store_path, *, level: int | None = None) -> int:
     return total
 
 
-def defer_presence(level_group: Group) -> list[str]:
+def defer_presence(level_group: Group, *, whole_shards: bool = False) -> list[str]:
     """Declare this level's presence deferred to one coordinator rebuild.
 
     For many workers writing one level: ``nonempty_chunks`` is one attribute
@@ -1003,6 +1005,12 @@ def defer_presence(level_group: Group) -> list[str]:
     and clears the declaration. Call it before workers open the level: a
     handle opened earlier still allocates arrays with a manifest.
 
+    Writing one cell of a sharded array rewrites its shard, so on a deferred
+    level such writes are refused outside :func:`shard_transaction`.  Pass
+    ``whole_shards=True`` when your partition gives every shard to one worker
+    (:meth:`zarr_vectors.Grid.partition` with ``shard_shape=``); it is
+    recorded on the level and nothing checks it.
+
     Returns:
         Every per-chunk array path in the level.
     """
@@ -1011,6 +1019,10 @@ def defer_presence(level_group: Group) -> list[str]:
     level_block = dict(level_group.attrs.get("zarr_vectors") or {})
     level_block.setdefault("kind", "level")
     level_block[_PRESENCE_DECL_ATTR] = _PRESENCE_DEFERRED
+    if whole_shards:
+        level_block[_SHARD_WRITERS_ATTR] = _WHOLE_SHARDS
+    else:
+        level_block.pop(_SHARD_WRITERS_ATTR, None)
     level_group.attrs.update({"zarr_vectors": level_block})
     names = per_chunk_array_paths(level_group)
     for name in names:
@@ -1086,6 +1098,7 @@ def _clear_deferral(level_group: Group) -> None:
     """Remove the level's deferral declaration; the one place that does."""
     if level_group.presence_deferred():
         level_group._drop_level_claim(_PRESENCE_DECL_ATTR)
+        level_group._drop_level_claim(_SHARD_WRITERS_ATTR)
 
 
 def _array_objects(level_group: Group, arr: Any) -> dict[tuple[int, ...], str]:

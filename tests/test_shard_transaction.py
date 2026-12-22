@@ -32,7 +32,7 @@ def _level(path, *, defer=True, shard_shape=2):
         zb.create_attribute_array(level, "w", dtype="float32")
     zb.create_links_array(level, 2, delta=0, sid_ndim=3)
     if defer:
-        zb.defer_presence(level)
+        zb.defer_presence(level, whole_shards=True)
     return level
 
 

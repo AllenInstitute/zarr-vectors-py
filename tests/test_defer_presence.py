@@ -197,7 +197,7 @@ def test_links_written_in_several_batches_survive(tmp_path):
 
 def test_a_sharded_array_is_derived_from_its_shards(tmp_path):
     level = _store(tmp_path / "s.zv", shard_shape=2)
-    defer_presence(level)
+    defer_presence(level, whole_shards=True)
     for cell in CELLS:
         _write(level, cell)
     assert level._sharded_chunk_array("vertices").shards is not None
@@ -340,7 +340,7 @@ def test_ending_after_every_array_is_supplied(tmp_path):
 
 def test_supplied_presence_on_a_sharded_array(tmp_path):
     level = _store(tmp_path / "s.zv", shard_shape=2)
-    defer_presence(level)
+    defer_presence(level, whole_shards=True)
     for cell in CELLS:
         _write(level, cell)
     set_presence(level, {"vertices": CELLS, "vertex_fragments": CELLS}, end_deferral=True)

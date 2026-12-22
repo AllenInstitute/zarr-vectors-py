@@ -328,3 +328,20 @@ def test_add_attribute_on_a_float64_store_lines_up_with_the_vertices(tmp_path, p
             read_chunk_attributes(lg, "x", cc, dtype="float64", ncols=1),
         ).ravel()
         np.testing.assert_array_equal(got, cells[cc][:, 0])
+
+
+@pytest.mark.parametrize("shard_shape", [2, 4])
+def test_appends_and_attributes_on_a_sharded_store_keep_every_chunk(tmp_path, shard_shape):
+    """Chunks of one shard written concurrently overwrite each other."""
+    rng = np.random.default_rng(11)
+    first, more = (rng.uniform(0, 100, (n, 3)).astype(np.float32) for n in (500, 300))
+    store = str(tmp_path / "s.zv")
+    write_points(store, first, chunk_shape=(25.0,) * 3,
+                 bounds=([0.0] * 3, [100.0] * 3), shard_shape=shard_shape)
+    with open_zv(store)[0].writer() as w:
+        w.append_vertices_sync(more)
+    assert read_points(store)["vertex_count"] == 800
+    with open_zv(store)[0].writer() as w:
+        w.add_attribute_sync("row", np.arange(800, dtype=np.float32))
+    got = read_points(store, attribute_names=["row"])["vertex_attributes"]["row"]
+    np.testing.assert_array_equal(np.sort(np.ravel(got)), np.arange(800))
