@@ -209,7 +209,9 @@ block to `{"converting": ...}`. It then swaps the staged arrays in and
 removes the staging group. If it stops before the commit, the next call
 discards the staging group. After the commit, reads raise `OctreeError`
 until the same conversion is called again, which finishes it and returns
-`"resumed": True`.
+`"resumed": True`. A conversion stopped while only the root capability
+lists or the staging group were left to tidy reads normally, and the same
+call tidies them and returns `"resumed": True`.
 
 ### Validation
 

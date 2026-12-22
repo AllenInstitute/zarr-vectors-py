@@ -11,6 +11,7 @@ Converting safely).
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -572,7 +573,7 @@ def read_octree_link_cells(
 
 def _open_staging(level_group: Any) -> Any:
     """A fresh staging group carrying the level's metadata minus its octree block."""
-    level_group.delete_subtree(STAGING)
+    _remove(level_group, STAGING)
     stage = level_group.require_group(STAGING)
     attrs = dict(level_group.attrs.to_dict())
     level = dict(attrs.get(LEVEL_META_KEY) or {})
@@ -605,6 +606,23 @@ def _summary(rec: dict[str, Any]) -> dict[str, Any]:
             for k, v in (rec.get("summary") or {}).items()}
 
 
+def _remove(group: Any, name: str) -> None:
+    """Delete ``<group>/<name>`` whole, including what a cut-short delete left
+    behind: files under a node that has lost its ``zarr.json``, which is no
+    longer a member but would stop a rename onto it."""
+    from zarr.core.sync import sync
+    from zarr.storage import LocalStore
+
+    group._invalidate_node(name)
+    zg = group.zarr_group
+    store = zg.store
+    path = "/".join(p for p in (zg.path.strip("/"), name) if p)
+    if not isinstance(store, LocalStore):
+        sync(store.delete_dir(path))
+    elif (Path(store.root) / path).exists():
+        shutil.rmtree(Path(store.root) / path)
+
+
 def _move(level_group: Any, stage: Any, name: str) -> None:
     """Put ``<level>/<STAGING>/<name>`` where ``<level>/<name>`` was; idempotent across
     a kill (a rename locally; elsewhere copy, record ``moved``, then delete, so a
@@ -617,7 +635,7 @@ def _move(level_group: Any, stage: Any, name: str) -> None:
     base = level_group.zarr_group.path.strip("/")
     src = "/".join(p for p in (base, STAGING, name) if p)
     dst = "/".join(p for p in (base, name) if p)
-    level_group.delete_subtree(name)
+    _remove(level_group, name)
     stage._invalidate_node(name)
     if isinstance(store, LocalStore):
         os.replace(Path(store.root) / src, Path(store.root) / dst)
@@ -649,16 +667,16 @@ def _swap(root: Any, level_group: Any, stage: Any) -> dict[str, Any]:
                 if name in stage and name not in rec.get("moved", ()):
                     _move(level_group, stage, name)
             else:
-                level_group.delete_subtree(name)
+                _remove(level_group, name)
         level_group.attrs.update({LEVEL_META_KEY: rec["level"]})
-        level_group.delete_subtree(STAGING)
         level_group.__dict__.pop("_octree_leaf_table", None)
         _set_capability(root, _any_octree_level(root))
+        _remove(level_group, STAGING)
     return rec
 
 
 def _resume(root: Any, level_group: Any) -> dict[str, Any] | None:
-    """Finish a swap an interrupted conversion started (returning its record), or
+    """Finish a conversion stopped after its commit (returning its record), or
     discard a staging group whose swap never started (returning ``None``)."""
     block = octree_meta(level_group)
     marked = block is not None and "converting" in block
@@ -668,23 +686,25 @@ def _resume(root: Any, level_group: Any) -> dict[str, Any] | None:
                 f"this level was part way through {block['converting']} but its staged "
                 f"arrays ({STAGING}) are gone, so it cannot be finished"
             )
+        _remove(level_group, STAGING)   # what a cut-short cleanup left
         return None
     stage = level_group[STAGING]
-    if not marked:
-        with converting(level_group):
-            level_group.delete_subtree(STAGING)
-        return None
     rec = stage.attrs.get(_STAGING_KEY)
-    if not (
-        isinstance(rec, dict)
-        and rec.get("complete")
-        and rec.get("direction") == block["converting"]
-    ):
-        raise OctreeError(
-            f"this level was part way through {block['converting']} but its staged arrays "
-            f"are incomplete, so it cannot be finished"
-        )
-    _swap(root, level_group, stage)
+    complete = isinstance(rec, dict) and bool(rec.get("complete"))
+    if marked:
+        if not (complete and rec.get("direction") == block["converting"]):
+            raise OctreeError(
+                f"this level was part way through {block['converting']} but its staged arrays "
+                f"are incomplete, so it cannot be finished"
+            )
+        _swap(root, level_group, stage)
+    elif complete and rec["level"].get(LEVEL_KEY) == block:
+        # Swapped, and stopped before the root update or the cleanup.
+        _set_capability(root, _any_octree_level(root))
+        _remove(level_group, STAGING)
+    else:
+        _remove(level_group, STAGING)
+        return None
     _finalize_write(root, f"{rec['direction']} (resumed)")
     return rec
 

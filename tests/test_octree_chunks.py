@@ -33,6 +33,8 @@ Pinned here:
 
 from __future__ import annotations
 
+import shutil
+
 import numpy as np
 import pytest
 
@@ -1434,3 +1436,65 @@ def test_guard_marks_handles_and_reads_the_level_block(graph_store):
     assert not is_converting(lg)
     to_octree(path, target=300)
     assert is_octree_level(get_resolution_level(open_store(path), 0))
+
+
+# -- kills that leave half-deleted directories ----------------------------------
+
+@pytest.mark.parametrize("direction", ["to_octree", "to_uniform"])
+@pytest.mark.parametrize("name", ["vertices", "vertex_fragments"])
+def test_a_half_deleted_old_array_does_not_stop_the_resume(
+    tmp_path, monkeypatch, direction, name
+):
+    # A kill while the old array is deleted leaves files without its zarr.json:
+    # no longer a member, but in the way of the rename.
+    path = tmp_path / "g.zv"
+    _small_graph(path, lambda n: np.arange(n) // 40, n=600)
+    before = _state(path)
+    convert = lambda: to_octree(path, target=100)  # noqa: E731
+    if direction == "to_uniform":
+        convert()
+        convert = lambda: to_uniform(path)  # noqa: E731
+    _fail_on(monkeypatch, "_move", 1, KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        convert()
+    monkeypatch.undo()
+    (path / "0" / name / "zarr.json").unlink()
+    assert convert()["resumed"] is True
+    if direction == "to_octree":
+        to_uniform(path)
+    assert _state(path) == before
+
+
+@pytest.mark.parametrize("direction", ["to_octree", "to_uniform"])
+def test_a_kill_after_the_swap_is_finished_by_the_next_call(tmp_path, monkeypatch, direction):
+    path = tmp_path / "g.zv"
+    _small_graph(path, lambda n: np.arange(n) // 40, n=600)
+    before = _state(path)
+    convert = lambda: to_octree(path, target=100)  # noqa: E731
+    if direction == "to_uniform":
+        convert()
+        convert = lambda: to_uniform(path)  # noqa: E731
+    _fail_on(monkeypatch, "_any_octree_level", 1, KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        convert()
+    monkeypatch.undo()
+    assert convert()["resumed"] is True
+    assert _no_staging(path)
+    assert _required(path) == ([CAP_OCTREE_CHUNKS] if direction == "to_octree" else None)
+    if direction == "to_octree":
+        to_uniform(path)
+    assert _state(path) == before
+
+
+def test_the_remains_of_a_staging_group_are_not_built_on(tmp_path):
+    # A cut-short removal of the staging group leaves arrays under it; the next
+    # conversion must not adopt them.
+    path = tmp_path / "g.zv"
+    _small_graph(path, lambda n: np.arange(n) // 40, n=600)
+    before = _state(path)
+    shutil.copytree(path / "0" / "vertices", path / "0" / "octree_chunks_staging" / "vertices")
+    to_octree(path, target=100)
+    assert _no_staging(path)
+    assert not (path / "0" / "octree_chunks_staging").exists()
+    to_uniform(path)
+    assert _state(path) == before
