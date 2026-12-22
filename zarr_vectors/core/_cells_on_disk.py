@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._concurrency import gather
 
 # Windows has no os.pread, and os.open there defaults to text mode.
 _O_READ = os.O_RDONLY | getattr(os, "O_BINARY", 0)
@@ -693,8 +694,6 @@ SMALL_CELL_BYTES = 128
 
 def _store_get_many(store: Any, items: list[tuple[str, Any]]) -> list[bytes | None | Exception]:
     """``store.get(key, byte_range=...)`` for each item, gathered."""
-    import asyncio
-
     from zarr.core.buffer import default_buffer_prototype
     from zarr.core.sync import sync
 
@@ -708,7 +707,7 @@ def _store_get_many(store: Any, items: list[tuple[str, Any]]) -> list[bytes | No
         return None if buf is None else buf.to_bytes()
 
     async def run() -> list[Any]:
-        return list(await asyncio.gather(*(one(k, r) for k, r in items)))
+        return await gather(one(k, r) for k, r in items)
 
     return sync(run())
 

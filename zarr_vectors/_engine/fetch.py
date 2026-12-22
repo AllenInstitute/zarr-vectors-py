@@ -53,6 +53,7 @@ from zarr.core.sync import sync
 from zarr_vectors._engine.plan import ReadPlan, RowRequest
 from zarr_vectors._engine.snapshot import Snapshot
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._concurrency import gather
 from zarr_vectors.core.group import _ABSENT, Group
 
 
@@ -136,7 +137,7 @@ async def _fetch_rows(
 
     if not requests:
         return {}
-    pairs = await asyncio.gather(*(one(r) for r in requests))
+    pairs = await gather(one(r) for r in requests)
     return {array: rows for array, rows in pairs if rows}
 
 

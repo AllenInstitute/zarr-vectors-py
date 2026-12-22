@@ -44,6 +44,7 @@ from zarr.core.buffer import default_buffer_prototype
 from zarr.core.sync import sync
 
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._concurrency import gather
 
 # Leaf module (no other zarr_vectors imports), so importing it here does
 # not reintroduce the import cycle this module otherwise avoids.
@@ -208,7 +209,7 @@ async def _gather_plan(
 
     if not tasks:
         return {}
-    results = await asyncio.gather(*tasks, return_exceptions=tolerant)
+    results = await gather(tasks, return_exceptions=tolerant)
 
     cache: dict[tuple[str, str], bytes] = {}
     for (array_name, chunk_key), data in zip(flat, results):
@@ -1158,7 +1159,7 @@ async def _gather_ranges(
             getter = node.store_path / node.metadata.encode_chunk_key(shard)
             index_tasks[key] = codec._load_shard_index_maybe(getter, cps)
     if index_tasks:
-        loaded = await asyncio.gather(*index_tasks.values())
+        loaded = await gather(index_tasks.values())
         shard_ix = dict(zip(index_tasks, loaded))
 
     async def one(req: RangeRequest, node: Any, kind: str, codec: Any) -> bytes | None:
@@ -1186,7 +1187,7 @@ async def _gather_ranges(
         )
         return None if buf is None else buf.to_bytes()
 
-    return list(await asyncio.gather(*(one(*r) for r in requests)))
+    return await gather(one(*r) for r in requests)
 
 
 def fetch_ranges(

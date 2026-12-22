@@ -147,6 +147,19 @@ process or handle writes to the store, call `ds.refresh()`; without that,
 new cells are missed, and a rewritten shard can fail to decode or decode
 wrongly. A `mode="r+"` dataset keeps nothing between reads.
 
+### Requests in flight
+
+A read asks for its cells concurrently, at most `ZARR_VECTORS_CONCURRENCY`
+requests at a time (default 256). Lower it if the store throttles or the
+connection pool is small; raise it for a fast store a long way off. It is
+separate from Zarr's `async.concurrency`, which does not apply to these reads.
+
+```python
+import os
+
+os.environ["ZARR_VECTORS_CONCURRENCY"] = "64"
+```
+
 ## Consolidate the metadata
 
 Opening a store reads one `zarr.json` per group and array. Consolidating

@@ -63,6 +63,7 @@ import zarr
 from zarr_vectors._engine.execute import aexecute
 from zarr_vectors._engine.fetch import AsyncFetcher
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._concurrency import gather
 from zarr_vectors.core.group import _ABSENT, Group
 
 T = TypeVar("T")
@@ -141,7 +142,7 @@ async def _resolve_nodes(
 
     if not paths:
         return {}
-    return dict(await asyncio.gather(*(one(p) for p in sorted(paths))))
+    return dict(await gather(one(p) for p in sorted(paths)))
 
 
 async def _fetch_chunks(
@@ -283,7 +284,7 @@ async def _fetch_arrays(
 
     if not paths:
         return {}
-    pairs = await asyncio.gather(*(one(p) for p in sorted(paths)))
+    pairs = await gather(one(p) for p in sorted(paths))
     return {p: v for p, v in pairs if v is not None}
 
 
@@ -335,7 +336,7 @@ async def _fetch_listings(
 
     if not paths:
         return {}
-    pairs = await asyncio.gather(*(one(p) for p in sorted(paths)))
+    pairs = await gather(one(p) for p in sorted(paths))
     return {p: v for pv in pairs if pv is not None for p, v in [pv]}
 
 

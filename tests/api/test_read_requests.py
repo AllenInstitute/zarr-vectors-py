@@ -129,3 +129,10 @@ def test_link_arrays_are_opened_together(tmp_path, kind):
 def test_reads_without_links_open_no_link_arrays(stores):
     store, _ = _read(stores / "lines", bbox=BOX)
     assert not [k for k, _ in store.log if "/links/" in k]
+
+
+def test_requests_in_flight_are_bounded(stores, monkeypatch):
+    monkeypatch.setenv("ZARR_VECTORS_CONCURRENCY", "4")
+    store, result = _read(stores / "points")
+    assert result.vertex_count == 6400
+    assert 1 < store.stats["peak"] <= 4
