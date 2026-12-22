@@ -73,6 +73,7 @@ from zarr_vectors.core.metadata import (
 )
 from zarr_vectors.core.paths import format_offsets, intra_offsets, links_group_path
 from zarr_vectors.core.store import (
+    clear_incomplete,
     FsGroup,
     _apply_out_of_bounds_policy,
     _create_or_open_store,
@@ -295,7 +296,7 @@ def write_mesh(
         chunk_attribute_name=chunk_by_attribute,
         chunk_attribute_values=attr_bin_values,
     )
-    level_group = create_resolution_level(root, 0, level_meta)
+    level_group = create_resolution_level(root, 0, level_meta, incomplete="write_mesh")
 
     # Assign vertices to chunks.  When attribute-chunked, prefix each
     # spatial chunk key with the per-vertex bin.
@@ -503,6 +504,7 @@ def write_mesh(
     stamp_fragments_tile(level_group, ndim)
     if fragment_starts:
         stamp_link_fragments_aligned(level_group)
+    clear_incomplete(level_group)
     _finalize_write(root, "write_mesh")
     return {
         "vertex_count": n_verts,

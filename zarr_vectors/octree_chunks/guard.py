@@ -114,7 +114,7 @@ def octree_levels(root: Any) -> list[int]:
     from zarr_vectors.core.store import get_resolution_level, list_resolution_levels
 
     return [m for m in list_resolution_levels(root)
-            if is_octree_level(get_resolution_level(root, m))]
+            if is_octree_level(get_resolution_level(root, m, allow_incomplete=True))]
 
 
 def refuse_octree_levels(root: Any, levels: Any = None, what: str = "this write",
@@ -128,7 +128,8 @@ def refuse_octree_levels(root: Any, levels: Any = None, what: str = "this write"
     check = refuse_octree_read if read else refuse_octree_write
     for m in (have if levels is None else levels):
         if m is not None and int(m) in have:
-            check(get_resolution_level(root, int(m)), what)
+            level = get_resolution_level(root, int(m), allow_incomplete=True)
+            check(level, what)
 
 
 __all__ = [

@@ -56,6 +56,7 @@ from zarr_vectors.core.attr_chunking import (
 )
 from zarr_vectors.core.metadata import LevelMetadata
 from zarr_vectors.core.store import (
+    clear_incomplete,
     FsGroup,
     _apply_out_of_bounds_policy,
     _create_or_open_store,
@@ -365,7 +366,7 @@ def write_lines(
         chunk_attribute_name=chunk_by_attribute,
         chunk_attribute_values=attr_bin_values,
     )
-    level_group = create_resolution_level(root, 0, level_meta)
+    level_group = create_resolution_level(root, 0, level_meta, incomplete="write_lines")
 
     idx_ndim = ndim + 1 if line_attr_bins is not None else ndim
     # Collapse all per-array zarr.json PUTs + per-chunk byte writes into
@@ -451,6 +452,7 @@ def write_lines(
     # index.  Verified against what is on disk, and stamped after
     # the chunk writes -- see stamp_fragments_tile.
     stamp_fragments_tile(level_group, ndim)
+    clear_incomplete(level_group)
     _finalize_write(root, "write_lines")
     return {
         "line_count": n_lines,

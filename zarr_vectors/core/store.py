@@ -1221,7 +1221,11 @@ def _create_or_open_store(
     refuse_octree_levels(root, [level], f"writing level {level}")
     name = f"{RESOLUTION_PREFIX}{level}"
     if name in root:
-        refuse_populated(root[name], str(root.url), level)
+        if incomplete_marker(root[name]) is not None:
+            # An interrupted write: discard what it left and start again.
+            root.delete_subtree(name)
+        else:
+            refuse_populated(root[name], str(root.url), level)
     return root
 
 

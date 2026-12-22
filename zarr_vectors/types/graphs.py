@@ -72,6 +72,7 @@ from zarr_vectors.core.metadata import (
 )
 from zarr_vectors.core.paths import links_group_path
 from zarr_vectors.core.store import (
+    clear_incomplete,
     FsGroup,
     _apply_out_of_bounds_policy,
     _create_or_open_store,
@@ -484,7 +485,7 @@ def write_graph(
         chunk_attribute_name=chunk_by_attribute,
         chunk_attribute_values=attr_bin_values,
     )
-    level_group = create_resolution_level(root, 0, level_meta)
+    level_group = create_resolution_level(root, 0, level_meta, incomplete="write_graph")
 
     # Records stay in edge order, which the partitioner preserves within
     # each cell — that is what lets the per-edge attribute rows below be
@@ -653,6 +654,7 @@ def write_graph(
     # index.  Verified against what is on disk, and stamped after
     # the chunk writes -- see stamp_fragments_tile.
     stamp_fragments_tile(level_group, ndim)
+    clear_incomplete(level_group)
     _finalize_write(root, "write_graph" if not is_tree else "write_skeleton")
     return {
         "node_count": n_nodes,

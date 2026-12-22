@@ -70,6 +70,7 @@ from zarr_vectors.core.metadata import (
     get_level_chunk_shape,
 )
 from zarr_vectors.core.store import (
+    clear_incomplete,
     FsGroup,
     _apply_out_of_bounds_policy,
     _create_or_open_store,
@@ -424,7 +425,7 @@ def write_polylines(
         chunk_attribute_name=chunk_by_attribute,
         chunk_attribute_values=attr_bin_values,
     )
-    level_group = create_resolution_level(root, 0, level_meta)
+    level_group = create_resolution_level(root, 0, level_meta, incomplete="write_polylines")
 
     idx_ndim = ndim + 1 if attr_bins is not None else ndim
     # Collapse all per-array zarr.json + per-chunk byte writes into one
@@ -552,6 +553,7 @@ def write_polylines(
     # index.  Verified against what is on disk, and stamped after
     # the chunk writes -- see stamp_fragments_tile.
     stamp_fragments_tile(level_group, ndim)
+    clear_incomplete(level_group)
     _finalize_write(root, "write_polylines")
     return {
         "polyline_count": n_polylines,

@@ -79,6 +79,7 @@ from zarr_vectors.core.metadata import (
     get_level_chunk_shape,
 )
 from zarr_vectors.core.store import (
+    clear_incomplete,
     FsGroup,
     _apply_out_of_bounds_policy,
     _create_or_open_store,
@@ -332,7 +333,7 @@ def write_points(
         chunk_attribute_name=chunk_by_attribute,
         chunk_attribute_values=attr_bin_values,
     )
-    level_group = create_resolution_level(root, 0, level_meta)
+    level_group = create_resolution_level(root, 0, level_meta, incomplete="write_points")
 
     # Dictionary-encode any string-typed attributes.  Non-numeric
     # dtypes (Unicode/bytes/object) are stored on disk as integer
@@ -465,6 +466,7 @@ def write_points(
     # index.  Verified against what is on disk, and stamped after
     # the chunk writes -- see stamp_fragments_tile.
     stamp_fragments_tile(level_group, ndim)
+    clear_incomplete(level_group)
     _finalize_write(root, "write_points")
     return {
         "vertex_count": n_vertices,

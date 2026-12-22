@@ -460,14 +460,17 @@ class Dataset:
 
     def _refuse_overwrite(self) -> None:
         """Raise if level 0 already holds geometry: ``add_*`` cannot append."""
-        from zarr_vectors.core.store import get_resolution_level, refuse_populated
+        from zarr_vectors.core.store import (
+            get_resolution_level,
+            incomplete_marker,
+            refuse_populated,
+        )
 
         if 0 not in self.levels:
             return
-        refuse_populated(
-            get_resolution_level(self._group, 0, allow_incomplete=True),
-            self.url, 0,
-        )
+        level = get_resolution_level(self._group, 0, allow_incomplete=True)
+        if incomplete_marker(level) is None:  # else the write starts it again
+            refuse_populated(level, self.url, 0)
 
     def _position_dtype(self) -> str:
         """The vertex dtype level 0 declares; ``float32`` when it has none."""
@@ -476,7 +479,9 @@ class Dataset:
 
         try:
             return np.dtype(
-                vertices_dtype(get_resolution_level(self._group, 0))
+                vertices_dtype(
+                    get_resolution_level(self._group, 0, allow_incomplete=True)
+                )
             ).name
         except Exception:  # noqa: BLE001 - no level 0 yet: writer default
             return "float32"
