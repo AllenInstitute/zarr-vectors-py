@@ -44,7 +44,7 @@ from zarr_vectors.core.arrays import (
     create_vertices_array,
     link_cells_within,
     link_range_requests,
-    list_link_offsets,
+    link_read_plan,
     read_chunk_vertices,
     read_fragment,
     read_link_arrays,
@@ -932,14 +932,8 @@ def _link_plan(
 ) -> list[tuple[str, list[str]]]:
     """Prefetch-plan entries for the face cells a read will touch --
     ``link_cells`` from :func:`link_cells_within`, or, for ``None``,
-    every cell of every offsets array."""
-    family = links_group_path(0)
-    if link_cells is None:
-        link_cells = {
-            seg: level_group.list_chunks(f"{family}/{seg}")
-            for seg in list_link_offsets(level_group, 0)
-        }
-    return [(f"{family}/{seg}", keys) for seg, keys in link_cells.items()]
+    every cell."""
+    return link_read_plan(level_group, link_cells)
 
 
 def _endpoints_through_row_maps(

@@ -30,7 +30,7 @@ from zarr_vectors.core.arrays import (
     write_link_cells,
     write_links,
 )
-from zarr_vectors.core.paths import links_group_path, links_path
+from zarr_vectors.core.paths import links_group_path
 from zarr_vectors.core.store import create_store, get_resolution_level
 from zarr_vectors.exceptions import ArrayError
 
@@ -362,12 +362,10 @@ class TestAttributeMetadataStamps:
             )
         repeat = [k for k in keys if "link_attributes" in k]
 
-        # The segment is written once, by the create that carries its
-        # metadata -- not created and then restamped.  (The family group
-        # is created with the segment's parent and stamped, once per
-        # family, not per batch.)
-        segment = [k for k in first if k.endswith("/0/+1.0.0/zarr.json")]
-        assert len(segment) == 1, first
+        # The array is created, then gains the segment it was missing: once
+        # per array, not per batch.
+        array = [k for k in first if k.endswith("/weight/0/zarr.json")]
+        assert len(array) == 2, first
         assert repeat == []
 
     def test_a_pre_created_segment_gets_its_row_shape_once(
@@ -479,15 +477,8 @@ class TestFinalizeThenShard:
         after = _as_set(read_links(lg2, delta=0))
         assert after == before
 
-        # Each offsets array is a rank-D grid, so shard_store must
-        # actually have migrated it.  Without this the test would pass
-        # even if sharding skipped the links family entirely — which is
-        # exactly what made the pre-merge version of it vacuous.
+        # Without this the test would pass even if shard_store skipped the
+        # links entirely.
         segments = list_link_offsets(lg2, 0)
         assert segments == ["+1.0.0", "0.0.0"]
-        for seg in segments:
-            node = lg2.zarr_group[f"{links_group_path(0)}/{seg}"]
-            assert _is_native_sharded(node), (
-                f"{links_path(0, ((0, 0, 0),)).rsplit('/', 1)[0]}/{seg} "
-                f"was not sharded by shard_store"
-            )
+        assert _is_native_sharded(lg2.zarr_group[links_group_path(0)])

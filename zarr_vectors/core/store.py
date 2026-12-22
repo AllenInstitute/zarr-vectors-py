@@ -2028,7 +2028,7 @@ def remove_resolution_level(root: Group, level_index: int) -> None:
         for fam in families:
             if not lg.array_exists(fam):
                 continue
-            for name in list(lg[fam]):
+            for name in lg[fam].child_names():
                 if not name.startswith("+"):
                     continue
                 try:
@@ -2037,7 +2037,7 @@ def remove_resolution_level(root: Group, level_index: int) -> None:
                     continue
                 if lower + delta >= level_index:
                     lg.delete_subtree(f"{fam}/{format_delta(delta)}")
-            if not list(lg[fam]):
+            if not lg[fam].child_names():
                 lg.delete_subtree(fam)
                 emptied.append(fam)
         if lg.array_exists(LINK_ATTRIBUTES) and not list(lg[LINK_ATTRIBUTES]):

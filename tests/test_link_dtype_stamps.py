@@ -83,7 +83,7 @@ def test_a_link_attribute_keeps_its_dtype_across_appends(tmp_path):
     _seam(lg, 0.25, np.float32)
     _seam(lg, 0.5, np.float64)  # a wider batch joins, it does not re-type
     finalize_links(lg, delta=0)
-    seg = "link_attributes/w/0/" + lg["link_attributes"]["w"]["0"].children()[0]
+    seg = "link_attributes/w/0/" + lg.link_segments("link_attributes/w/0").popitem()[0]
     assert lg.read_array_meta(seg)["dtype"] == "float32"
     np.testing.assert_array_equal(read_link_attributes(lg, "w"), [0.25, 0.5])
 

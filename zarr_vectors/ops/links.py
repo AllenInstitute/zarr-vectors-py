@@ -1317,20 +1317,20 @@ def reorder_vertices_implicit(
         )
     else:
         # write_links short-circuits on empty input, so drop the stale
-        # cross-offset arrays ourselves.  Delete per segment rather than
-        # the whole links/<0> group: that group now also holds the intra
-        # links Phase E just rewrote, and a family-wide wipe would
-        # silently destroy them.
+        # cross-chunk segments ourselves: only those, since the array also
+        # holds the intra links Phase E just rewrote.
         from zarr_vectors.core.paths import is_intra, parse_offsets
 
+        cross = []
         for seg in list_link_offsets(level_group, 0):
             try:
                 offs = parse_offsets(seg, sid_ndim=sid_ndim, link_width=2)
             except ValueError:
                 continue
-            if is_intra(offs):
-                continue
-            level_group.delete_subtree(f"{links_group_path(0)}/{seg}")
+            if not is_intra(offs):
+                cross.append(seg)
+        if cross:
+            level_group.drop_link_segments(links_group_path(0), cross)
 
     for fname in ccl_attr_names:
         rows = new_ccl_attr_rows[fname]

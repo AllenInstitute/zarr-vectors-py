@@ -44,6 +44,13 @@ from zarr_vectors.core import convention as _zvc
 # LocalStore, so annotating these functions with it was already wrong for
 # every cloud-backed store. Annotation-only change; nothing moves.
 from zarr_vectors.core.group import _LEVEL_META_KEY, Group
+from zarr_vectors.core.link_cells import (
+    LINK_CELL_ENCODING,
+    is_intra_segment,
+    pack_link_cell,
+    split_segment,
+    unpack_link_cell,
+)
 from zarr_vectors.core.paths import (
     format_delta,
     format_offsets,
@@ -323,6 +330,31 @@ def _device_result(fn=None, *, on_device: bool = False):
     ))
     wrapper.__signature__ = sig.replace(parameters=params)  # type: ignore[attr-defined]
     return wrapper
+
+
+@contextmanager
+def _batched_reads_if(level_group: Group, plan: list[tuple[str, list[str]]]):
+    """:func:`_maybe_batched_reads` for the entries of ``plan`` that name cells
+    of an array that exists; nothing when there are none."""
+    plan = [(n, keys) for n, keys in plan if keys and level_group.array_exists(n)]
+    if not plan:
+        yield
+        return
+    with _maybe_batched_reads(level_group, plan):
+        yield
+
+
+def _refuse_unpacked_links(level_group: Group, array_name: str) -> None:
+    """Refuse writing links to a format 0.10 level (one array per offset)."""
+    if level_group.array_exists(array_name) and not (
+        level_group.standalone_array_exists(array_name)
+    ):
+        raise ArrayError(
+            f"{array_name!r} in {level_group._zarr.path or '<root>'} has the "
+            f"format 0.10 layout, one array per neighbour offset, which this "
+            f"package reads but does not write. Migrate the store with "
+            f"zarr_vectors.building.migrate_0_11(path)."
+        )
 
 
 @contextmanager
@@ -628,17 +660,16 @@ def _ensure_array_dir(
     """Ensure an array node exists within a level group.
 
     For per-spatial-chunk arrays (vertices, fragments,
-    ``links/<delta>/<offsets>``, attribute arrays) this allocates a single
+    ``links/<delta>``, attribute arrays) this allocates a single
     multidim vlen-bytes Zarr array (one cell per spatial chunk) — the
     default single-array layout.  The grid comes from the active
     :func:`open_write_session` when one is open, else it is derived from
     the store's metadata (so coarsen / rechunk / edit paths get
     single-array too).
 
-    Non-per-chunk names (``object_index``, the ``links/<delta>`` family
-    group, attribute *namespace* groups) become plain Zarr groups.  Which
-    is which is decided by :func:`_is_per_chunk_array`, and it is
-    depth-aware: ``links/0`` is a group, ``links/0/0.0.+1`` an array.
+    Non-per-chunk names (``object_index``, attribute *namespace* groups)
+    become plain Zarr groups; :func:`_is_per_chunk_array` decides which is
+    which.  A link segment (``links/0/0.0.+1``) is declared on its array.
     Under an
     active :meth:`Group.batched_writes`, the sync ``require_group``
     round-trip is skipped — the metadata flush PUTs the parent
@@ -654,6 +685,10 @@ def _ensure_array_dir(
     with a normal write — same end state either way.
     """
     _refuse_octree_allocation(level_group, array_name)
+    segment = split_segment(array_name)
+    if segment is not None:
+        _ensure_link_array(level_group, segment[0], {}, {segment[1]: attributes or {}})
+        return
     explicit_cfg = level_group._native_sharded_config
     cfg = explicit_cfg
     if cfg is None and _is_per_chunk_array(array_name):
@@ -728,7 +763,10 @@ def _ensure_chunk_arrays(
     to_create: list[tuple[str, dict[str, Any] | None]] = []
     replace: set[str] = set()
     for array_name, attributes in arrays:
-        if cfg is None or not _is_per_chunk_array(array_name):
+        if (
+            cfg is None or not _is_per_chunk_array(array_name)
+            or split_segment(array_name) is not None
+        ):
             _ensure_array_dir(level_group, array_name, attributes=attributes)
             continue
         if level_group.standalone_array_exists(array_name):
@@ -976,17 +1014,16 @@ def _is_per_chunk_array(name: str) -> bool:
     ``object_attributes/...``, ``groups``, ``group_attributes/...``) are
     plain single arrays that do **not** use this grid layout.
 
-    The test is **depth-aware**, not a prefix match, because the link
-    families nest a group above their arrays: ``links/<delta>`` is a
-    *group* whose children are one array per relative-offset segment
-    (``links/<delta>/<offsets>``).  A prefix test would match both and
-    :func:`_ensure_array_dir` would clobber the group with an array.
+    The link families are ``links/<delta>`` and
+    ``link_attributes/<name>/<delta>``, one array each.  Format 0.10 kept
+    one array per neighbour offset below those paths; both are recognised,
+    and which of them a store has is for the caller to look up.
 
         vertices                                    array
-        links/0                                     GROUP
-        links/0/0.0.+1                              array
-        link_attributes/weight/0                    GROUP
-        link_attributes/weight/0/0.0.+1             array
+        links/0                                     array (0.10: group)
+        links/0/0.0.+1                              0.10: array
+        link_attributes/weight/0                    array (0.10: group)
+        link_attributes/weight                      group
 
     Note this predicate does double duty: :mod:`zarr_vectors.sharding.io`
     imports it to decide what ``shard_store`` may migrate.  Both link
@@ -1004,11 +1041,11 @@ def _is_per_chunk_array(name: str) -> bool:
         return True
     if len(parts) == 2 and parts[0] in (VERTEX_ATTRIBUTES, FRAGMENT_ATTRIBUTES):
         return True
-    # links/<delta>/<offsets>
-    if len(parts) == 3 and parts[0] == LINKS:
+    # links/<delta>, and links/<delta>/<offsets> in a 0.10 store
+    if len(parts) in (2, 3) and parts[0] == LINKS:
         return True
-    # link_attributes/<name>/<delta>/<offsets>
-    if len(parts) == 4 and parts[0] == LINK_ATTRIBUTES:
+    # link_attributes/<name>/<delta>, and .../<offsets> in a 0.10 store
+    if len(parts) in (3, 4) and parts[0] == LINK_ATTRIBUTES:
         return True
     return False
 
@@ -1093,6 +1130,96 @@ def links_has_perm(
     return not directed
 
 
+#: Metadata of a links or link-attributes array that a segment does not
+#: take over from it.
+_LINK_ARRAY_ONLY = frozenset({
+    "segments", "encoding", "nonempty_chunks", "chunk_grid_origin",
+    "num_links", "num_physical_records",
+})
+#: Segment metadata that follows from the array and the segment's name.
+_LINK_SEGMENT_DERIVED = frozenset({
+    "zv_array", "name", "offsets", "has_perm", "depth_deltas", "octree_chunks",
+    "link_width", "level_delta",
+    "sid_ndim", "directed", "store",
+})
+
+
+def link_segment_meta(
+    array_meta: Mapping[str, Any], segment: str, own: Mapping[str, Any],
+) -> dict[str, Any]:
+    """One segment's metadata: the array's, the segment's own differences,
+    and what follows from its name (``offsets``, ``has_perm``)."""
+    from zarr_vectors.core.link_cells import _segment_offsets, segment_depth
+
+    offsets = _segment_offsets(segment)
+    meta = {k: v for k, v in array_meta.items() if k not in _LINK_ARRAY_ONLY}
+    meta.update(own)
+    meta["offsets"] = [list(o) for o in offsets]
+    if array_meta.get("octree_chunks"):
+        meta["depth_deltas"] = [segment_depth(segment)]
+        meta["has_perm"] = False
+    elif meta.get("zv_array") == "links":
+        meta["has_perm"] = links_has_perm(
+            offsets, delta=int(meta.get("level_delta", 0)),
+            directed=bool(meta.get("directed", False)),
+            store=str(meta.get("store", "canonical")),
+        )
+    return meta
+
+
+def link_segment_fields(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """The part of a segment's metadata that has to be stored: ``dtype``,
+    ``row_shape`` and anything a caller added."""
+    skip = _LINK_ARRAY_ONLY | _LINK_SEGMENT_DERIVED
+    return {k: v for k, v in meta.items() if k not in skip}
+
+
+def _ensure_link_array(
+    level_group: Group,
+    array_name: str,
+    meta: Mapping[str, Any],
+    segments: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Create the packed array ``links/<delta>`` or
+    ``link_attributes/<name>/<delta>`` if it is absent, and declare
+    ``segments`` (``{name: metadata}``) on it.
+
+    An array that exists keeps its metadata, except that ``meta`` is applied
+    where it differs.
+    """
+    family = array_name.split("/")
+    fields = {
+        "zv_array": "links" if family[0] == LINKS else "link_attribute",
+        "level_delta": parse_delta(family[-1]),
+        **({} if family[0] == LINKS else {"name": "/".join(family[1:-1])}),
+        **meta,
+    }
+    if level_group.array_exists(array_name):
+        _refuse_unpacked_links(level_group, array_name)
+        cfg = level_group._native_sharded_config
+        full = level_group._full_path(array_name)
+        if (
+            cfg is not None
+            and full not in (level_group._new_link_arrays or ())
+            and not _array_matches_layout(level_group, array_name, cfg)
+        ):
+            # Empty, and not as this session lays arrays out: made again.
+            kept = level_group.read_array_meta(array_name)
+            kept.pop("nonempty_chunks", None)
+            kept.pop("chunk_grid_origin", None)
+            _ensure_array_dir(level_group, array_name, attributes={**kept, **fields})
+        else:
+            _write_array_meta_if_changed(level_group, array_name, fields)
+    else:
+        _ensure_array_dir(level_group, array_name, attributes={
+            **fields, "encoding": LINK_CELL_ENCODING, "segments": {},
+        })
+    if segments:
+        level_group.declare_link_segments(
+            array_name, {name: dict(m) for name, m in segments.items()},
+        )
+
+
 def create_links_family(
     level_group: Group,
     *,
@@ -1102,55 +1229,67 @@ def create_links_family(
     directed: bool = False,
     store: str = "canonical",
 ) -> None:
-    """Stamp the ``links/<delta>/`` family group's policy, nothing else.
+    """Create ``links/<delta>`` with its policy and no segments.
 
-    ``directed`` / ``store`` / ``link_width`` / ``sid_ndim`` are
-    family-wide: every offsets array under the delta decodes against them,
-    which is why they live on the group and why
-    :func:`write_links` refuses to flip them under surviving siblings.
+    ``directed`` / ``store`` / ``link_width`` / ``sid_ndim`` hold for the
+    whole array: every segment decodes against them, which is why
+    :func:`write_links` refuses to flip them under surviving segments.
 
-    Use this when the policy must exist before any offsets array does —
+    Use this when the policy must exist before any segment does:
     principally the decentralized flow, where a coordinator fixes the
-    policy up front and workers then create only the offsets arrays their
-    own records land in.  :func:`create_links_array` would otherwise force
-    a family to materialise an arbitrary (usually intra) array purely to
-    carry the group stamp, which a cross-only family does not want.
+    policy up front.
 
-    Idempotent, and merges rather than overwrites: an existing group keeps
+    Idempotent, and merges rather than overwrites: an existing array keeps
     any counts :func:`finalize_links` left on it.
 
     Raises:
         ArrayError: If ``store`` is not ``"canonical"`` or ``"duplicate"``,
-            or if the family already exists with a conflicting policy —
-            silently re-stamping would strand every array already written
-            under the old one.
+            or if the array already exists with a conflicting policy:
+            re-stamping would strand every record already written under the
+            old one.
     """
     if store not in ("canonical", "duplicate"):
         raise ArrayError(
             f"store must be 'canonical' or 'duplicate', got {store!r}"
         )
-    family = links_group_path(delta)
-    existing = (
-        level_group.read_array_meta(family) or {}
-        if level_group.array_exists(family) else {}
+    _declare_links(
+        level_group, {}, delta=delta, link_width=link_width, sid_ndim=sid_ndim,
+        directed=directed, store=store, dtype=None, action="re-stamp",
     )
-    if existing:
+
+
+def _declare_links(
+    level_group: Group,
+    segments: Mapping[str, Mapping[str, Any]],
+    *,
+    delta: int,
+    link_width: int,
+    sid_ndim: int | None,
+    directed: bool,
+    store: str,
+    dtype: str | None,
+    action: str = "append to",
+) -> None:
+    """``links/<delta>`` with this policy and these segments, whether or not it
+    exists; an existing array with another policy is refused."""
+    family = links_group_path(delta)
+    existing = level_group.read_array_meta(family) or {}
+    if "link_width" in existing:
         _check_link_family_policy(
             existing, delta=delta, link_width=link_width, sid_ndim=sid_ndim,
-            directed=directed, store=store, action="re-stamp",
+            directed=directed, store=store, action=action,
         )
-    meta = dict(existing)
-    meta.update({
-        "zv_array": "links_family",
+    meta: dict[str, Any] = {
         "level_delta": int(delta),
         "link_width": int(link_width),
         "directed": bool(directed),
         "store": str(store),
-    })
+    }
     if sid_ndim is not None:
         meta["sid_ndim"] = int(sid_ndim)
-    _ensure_array_dir(level_group, family)
-    level_group.write_array_meta(family, meta)
+    if dtype is not None and "dtype" not in existing:
+        meta["dtype"] = dtype
+    _ensure_link_array(level_group, family, meta, segments)
 
 
 def create_links_array(
@@ -1165,23 +1304,16 @@ def create_links_array(
     store: str = "canonical",
     exist_ok: bool = True,
 ) -> None:
-    """Create a ``links/<delta>/<offsets>/`` array and its family group.
+    """Declare the segment ``offsets`` of ``links/<delta>``, creating the
+    array if it is absent.
 
-    To stamp the family policy *without* materialising any offsets array
-    — a cross-only family, or a coordinator fixing policy before workers
-    run — use :func:`create_links_family` instead.
+    To create the array with its policy and *no* segment, use
+    :func:`create_links_family` instead.
 
-    Each ``<delta>`` segment is a group; its children are one rank-D vlen
-    array per distinct relative-offset segment, each cell holding the
-    records whose **source** chunk is that cell.  ``offsets`` all-zero is
-    the intra-chunk array (what was a standalone ``links/<delta>/`` array
-    before the offset layout); non-zero offsets hold records whose other
-    endpoints sit that far away — what used to be ``cross_chunk_links/``.
-
-    Family-wide policy (``directed``, ``store``, ``sid_ndim``,
-    ``link_width``) is stamped on the ``<delta>`` **group**, since several
-    arrays now live under it and must agree.  Per-array meta carries only
-    what is needed to decode that array's own cells.
+    ``links/<delta>`` is one per-chunk array.  A cell holds the records
+    whose **source** chunk it is, packed by *segment*: where the other
+    endpoints lie relative to that chunk.  All-zero ``offsets`` name the
+    links inside the chunk.
 
     Args:
         level_group: The resolution level FsGroup.
@@ -1191,13 +1323,13 @@ def create_links_array(
         delta: Level delta; see :mod:`zarr_vectors.core.paths`.
         sid_ndim: Spatial index dims.  Required when ``offsets`` is None
             so the intra segment can be derived.
-        offsets: The ``link_width - 1`` relative offsets naming this
-            array.  Defaults to the all-zero (intra-chunk) offsets.
+        offsets: The ``link_width - 1`` relative offsets naming the
+            segment.  Defaults to the all-zero (intra-chunk) offsets.
         directed: Endpoint order is data; see
             :func:`zarr_vectors.spatial.boundary._cell_placements`.
         store: ``"canonical"`` or ``"duplicate"``.
-        exist_ok: When True (default), no-op if the array already exists.
-            When False, raise :class:`ArrayError` on conflict.
+        exist_ok: When True (default), no-op if the segment is declared
+            already.  When False, raise :class:`ArrayError` on conflict.
     """
     if store not in ("canonical", "duplicate"):
         raise ArrayError(
@@ -1213,68 +1345,22 @@ def create_links_array(
     if sid_ndim is None and offsets:
         sid_ndim = len(offsets[0])
 
-    family = links_group_path(delta)
-    full_name = links_path(delta, offsets)
-    if _short_circuit_existing(level_group, full_name, exist_ok):
+    if _link_segment_exists(level_group, links_path(delta, offsets), exist_ok):
         return
-    # Capture whether the family group's policy meta already exists BEFORE
-    # allocating the offsets array (which creates the group as a side effect).
-    # Re-stamping the family group's zarr.json on every offsets-array creation
-    # makes concurrent decentralized writers (each creating a DIFFERENT offsets
-    # array) collide on the group's atomic-rename — a Windows hard-fail.  A
-    # coordinator (:func:`create_links_family`) or the first creator establishes
-    # the policy; later creators only add their offsets array under it.
-    existing_family = (
-        level_group.read_array_meta(family) or {}
-        if level_group.array_exists(family) else {}
+    _create_links_arrays(
+        level_group, [offsets], link_width=link_width, dtype=dtype, delta=delta,
+        sid_ndim=sid_ndim, directed=directed, store=store,
     )
-    if existing_family:
-        _check_link_family_policy(
-            existing_family, delta=delta, link_width=link_width,
-            sid_ndim=sid_ndim, directed=directed, store=store,
-            action="append to",
-        )
-    # Hand the array's metadata to the allocation itself: one offsets
-    # array per distinct offset means this runs once per segment, and
-    # writing the meta separately would double the store writes for it.
-    _ensure_array_dir(level_group, full_name, attributes={
-        "zv_array": "links",
-        "dtype": dtype,
-        "offsets": [list(int(c) for c in o) for o in offsets],
-        "has_perm": links_has_perm(
-            offsets, delta=delta, directed=directed, store=store,
-        ),
-        "link_width": link_width,
-        "level_delta": int(delta),
-    })
-    if not existing_family:
-        family_meta: dict[str, Any] = {
-            "zv_array": "links_family",
-            "level_delta": int(delta),
-            "link_width": int(link_width),
-            "directed": bool(directed),
-            "store": str(store),
-        }
-        if sid_ndim is not None:
-            family_meta["sid_ndim"] = int(sid_ndim)
-        level_group.write_array_meta(family, family_meta)
 
-    # Allocate the fragment sidecar next to the intra array, mirroring how
-    # create_vertices_array allocates vertex_fragments next to vertices.  The
-    # intra array at delta 0 is the only one that uses it (see
-    # write_chunk_links), which would otherwise create it lazily on first
-    # write — from inside a worker, where concurrent creators race on its
-    # zarr.json.  Allocating here keeps creation a coordinator concern.
-    if (
-        delta == 0
-        and is_intra(offsets)
-        and not level_group.array_exists(LINK_FRAGMENTS)
-    ):
-        _ensure_array_dir(level_group, LINK_FRAGMENTS)
-        level_group.write_array_meta(LINK_FRAGMENTS, {
-            "zv_array": LINK_FRAGMENTS,
-            "encoding": "fragment_index_v1",
-        })
+
+def _link_segment_exists(level_group: Group, full_name: str, exist_ok: bool) -> bool:
+    """Whether segment ``full_name`` is declared; raises when it is and
+    ``exist_ok`` is False."""
+    if not level_group.array_exists(full_name):
+        return False
+    if exist_ok:
+        return True
+    raise ArrayError(f"{full_name!r} already exists; pass exist_ok=True to ignore")
 
 
 def _create_links_arrays(
@@ -1284,74 +1370,34 @@ def _create_links_arrays(
     link_width: int,
     dtype: str,
     delta: int,
-    sid_ndim: int,
+    sid_ndim: int | None,
     directed: bool,
     store: str,
 ) -> None:
-    """:func:`create_links_array` for every offsets segment of one write.
-
-    Same checks, same metadata, one allocation: the family policy is
-    checked once, every array that does not yet exist is created in a
-    single gather (see :meth:`Group.create_sharded_chunk_arrays`), and
-    the family group and fragment sidecar are stamped once.
-    """
+    """:func:`create_links_array` for every segment of one write: one policy
+    check, at most one allocation and one metadata write."""
     if not offsets_list:
         return
-    family = links_group_path(delta)
-    existing_family = (
-        level_group.read_array_meta(family) or {}
-        if level_group.array_exists(family) else {}
+    # A declared segment keeps its element type: its cells are stored in it.
+    declared = set(list_link_offsets(level_group, delta))
+    _declare_links(
+        level_group,
+        {
+            seg: {"dtype": dtype} for seg in map(format_offsets, offsets_list)
+            if seg not in declared
+        },
+        delta=delta, link_width=link_width, sid_ndim=sid_ndim,
+        directed=directed, store=store, dtype=dtype,
     )
-    if existing_family:
-        _check_link_family_policy(
-            existing_family, delta=delta, link_width=link_width,
-            sid_ndim=sid_ndim, directed=directed, store=store,
-            action="append to",
-        )
-    wanted: list[tuple[str, dict[str, Any]]] = []
-    seen: set[str] = set()
-    for offsets in offsets_list:
-        full_name = links_path(delta, offsets)
-        if full_name in seen:
-            continue
-        seen.add(full_name)
-        # A family that does not exist yet has no arrays under it, so
-        # the two store probes an existence check costs per segment are
-        # skipped for it: on a fresh family of 1,700 segments they were
-        # 2.5 s of the write.
-        if existing_family and _short_circuit_existing(level_group, full_name, True):
-            continue
-        wanted.append((full_name, {
-            "zv_array": "links",
-            "dtype": dtype,
-            "offsets": [list(int(c) for c in o) for o in offsets],
-            "has_perm": links_has_perm(
-                offsets, delta=delta, directed=directed, store=store,
-            ),
-            "link_width": link_width,
-            "level_delta": int(delta),
-        }))
-    if not wanted:
-        return
-    _ensure_chunk_arrays(level_group, wanted)
-    if not existing_family:
-        family_meta: dict[str, Any] = {
-            "zv_array": "links_family",
-            "level_delta": int(delta),
-            "link_width": int(link_width),
-            "directed": bool(directed),
-            "store": str(store),
-        }
-        if sid_ndim is not None:
-            family_meta["sid_ndim"] = int(sid_ndim)
-        level_group.write_array_meta(family, family_meta)
+    # The fragment index of the links inside each chunk at delta 0, created
+    # here so that creation stays a coordinator concern (see
+    # write_chunk_links, which would otherwise do it from a worker).
     if (
         delta == 0
         and any(is_intra(o) for o in offsets_list)
         and not level_group.array_exists(LINK_FRAGMENTS)
     ):
-        _ensure_array_dir(level_group, LINK_FRAGMENTS)
-        level_group.write_array_meta(LINK_FRAGMENTS, {
+        _ensure_array_dir(level_group, LINK_FRAGMENTS, attributes={
             "zv_array": LINK_FRAGMENTS,
             "encoding": "fragment_index_v1",
         })
@@ -1645,12 +1691,12 @@ def create_link_attributes_array(
     exist_ok: bool = True,
     row_shape: Sequence[int] | None = None,
 ) -> None:
-    """Create a ``link_attributes/<name>/<delta>/<offsets>/`` array.
+    """Declare the segment ``offsets`` of ``link_attributes/<name>/<delta>``,
+    creating the array if it is absent.
 
-    Mirrors the matching ``links/<delta>/<offsets>/`` array exactly —
-    same delta, same offsets segment, same cells, same per-cell row
-    order — so attribute rows align 1:1 with link records without
-    storing a row id.  There is no separate cross-chunk attribute
+    Mirrors ``links/<delta>`` exactly — same delta, same segments, same
+    cells, same row order in a segment — so attribute rows align 1:1 with
+    link records without storing a row id.  There is no separate cross-chunk attribute
     family: an intra-chunk link's attributes live under the all-zero
     offsets segment, just like the links themselves.
 
@@ -1659,9 +1705,7 @@ def create_link_attributes_array(
 
     ``row_shape`` is the tail shape of one row (``[]`` for a scalar
     column, ``[k]`` for ``k`` channels).  Readers need it to reshape a
-    bare cell, and the cell writers stamp it if it is missing; passing
-    it here settles the array's metadata in the one write that creates
-    it, so later writes have nothing to restamp.
+    bare cell, and the cell writers stamp it if it is missing.
     """
     if offsets is None:
         if sid_ndim is None:
@@ -1670,28 +1714,16 @@ def create_link_attributes_array(
                 "offsets is None (needed to derive the intra segment)"
             )
         offsets = intra_offsets(sid_ndim, link_width)
-    full_name = link_attributes_path(name, delta, offsets)
-    if _short_circuit_existing(level_group, full_name, exist_ok):
+    if _link_segment_exists(
+        level_group, link_attributes_path(name, delta, offsets), exist_ok,
+    ):
         return
-    meta: dict[str, Any] = {
-        "zv_array": "link_attribute",
-        "name": name,
-        "dtype": dtype,
-        "offsets": [list(int(c) for c in o) for o in offsets],
-        "level_delta": int(delta),
-    }
+    fields: dict[str, Any] = {"dtype": dtype}
     if row_shape is not None:
-        meta["row_shape"] = [int(d) for d in row_shape]
-    # The metadata rides on the create rather than following it: a
-    # second write of the same ``zarr.json`` per segment was half of
-    # what allocating a segment cost.
-    _ensure_array_dir(level_group, full_name, attributes=meta)
-    _write_array_meta_if_changed(
-        level_group, link_attributes_group_path(name, delta), {
-            "zv_array": "link_attribute_family",
-            "name": name,
-            "level_delta": int(delta),
-        },
+        fields["row_shape"] = [int(d) for d in row_shape]
+    _ensure_link_array(
+        level_group, link_attributes_group_path(name, delta), {},
+        {format_offsets(offsets): fields},
     )
 
 
@@ -1720,16 +1752,16 @@ def create_link_segments(
 ) -> list[str]:
     """Allocate every segment a delta-0, two-endpoint link family writes.
 
-    Run by a coordinator before workers start, since concurrent array creation
-    races on ``zarr.json``. Idempotently creates the family policy, one
-    ``links/0/<offsets>`` array per neighbour offset (positive half for an
-    undirected canonical family), the intra segment and its fragment sidecar
-    with ``include_intra``, and the parallel ``link_attributes`` arrays for
+    Run by a coordinator before workers start, since concurrent creation
+    races on ``zarr.json``. Idempotently creates ``links/0`` with its policy
+    and one segment per neighbour offset (positive half for an undirected
+    canonical family), the intra segment and its fragment sidecar with
+    ``include_intra``, and the parallel ``link_attributes`` arrays for
     ``attributes`` / ``intra_attributes`` (``{name: dtype}`` or
     ``{name: (dtype, row_shape)}``).
 
     Returns:
-        Every array path ensured: links first, then attributes.
+        Every segment path ensured: links first, then attributes.
     """
     if store not in ("canonical", "duplicate"):
         raise ArrayError(f"store must be 'canonical' or 'duplicate'; got {store!r}")
@@ -1749,36 +1781,20 @@ def create_link_segments(
         )
     created = [links_path(0, o) for o in cross + intra]
 
-    wanted: list[tuple[str, dict[str, Any]]] = []
-    families: set[str] = set()
+    wanted: dict[str, dict[str, dict[str, Any]]] = {}
     for segments, specs in ((cross, attributes), (intra, intra_attributes)):
         for name, spec in (specs or {}).items():
             attr_dtype, row_shape = spec if isinstance(spec, tuple) else (spec, None)
-            families.add(name)
+            fields: dict[str, Any] = {"dtype": str(np.dtype(attr_dtype))}
+            if row_shape is not None:
+                fields["row_shape"] = [int(d) for d in row_shape]
             for offsets in segments:
                 full_name = link_attributes_path(name, 0, offsets)
                 created.append(full_name)
-                if _short_circuit_existing(level_group, full_name, True):
-                    continue
-                meta: dict[str, Any] = {
-                    "zv_array": "link_attribute",
-                    "name": name,
-                    "dtype": str(np.dtype(attr_dtype)),
-                    "offsets": [list(int(c) for c in o) for o in offsets],
-                    "level_delta": 0,
-                }
-                if row_shape is not None:
-                    meta["row_shape"] = [int(d) for d in row_shape]
-                wanted.append((full_name, meta))
-    _ensure_chunk_arrays(level_group, wanted)
-    for name in sorted(families):
-        _write_array_meta_if_changed(
-            level_group, link_attributes_group_path(name, 0), {
-                "zv_array": "link_attribute_family",
-                "name": name,
-                "level_delta": 0,
-            },
-        )
+                if not level_group.array_exists(full_name):
+                    wanted.setdefault(name, {})[format_offsets(offsets)] = dict(fields)
+    for name, segs in sorted(wanted.items()):
+        _ensure_link_array(level_group, link_attributes_group_path(name, 0), {}, segs)
     return created
 
 
@@ -1909,12 +1925,12 @@ def write_chunk_links(
     link_width: int | None = None,
     record_presence: bool = True,
 ) -> npt.NDArray[np.int64]:
-    """Write link rows to one cell of ``links/<delta>/<offsets>/``.
+    """Write link rows to one segment of one cell of ``links/<delta>``.
 
     ``chunk_coords`` is the **source** chunk — the cell — and ``offsets``
-    names which array under ``links/<delta>/`` receives them.  Defaults to
-    the all-zero (intra-chunk) offsets, which is the array that holds
-    records whose endpoints all share the source chunk.
+    names the segment that receives them.  Defaults to the all-zero
+    (intra-chunk) offsets, the segment of records whose endpoints all share
+    the source chunk.  The cell's other segments are kept.
 
     This is the low-level per-cell writer: ``link_groups`` rows are
     written as given.  Choosing the source chunk, computing the offsets
@@ -1931,17 +1947,14 @@ def write_chunk_links(
       records at any delta, and every cross-level record.  These carry no
       fragment sidecar.
 
-    That condition reproduces both pre-merge layouts exactly: the intra
-    array is byte-identical to the old ``links/<delta>/``, and every other
-    offset array matches the old ``cross_chunk_links/<delta>/`` cells.
-
     Args:
         level_group: Resolution level group.
         chunk_coords: **Source** chunk coordinates (the array cell).
         link_groups: List of arrays, each ``(M_k, L)``.
-        dtype: Integer dtype.
+        dtype: Integer dtype.  The segment's declared one is what is
+            stored; rows are converted, and refused if they do not fit it.
         delta: Level delta; see :mod:`zarr_vectors.core.paths`.
-        offsets: Relative offsets naming the target array.  ``None``
+        offsets: Relative offsets naming the target segment.  ``None``
             (default) means the all-zero intra-chunk offsets.
         link_width: Only used to derive the intra offsets segment when
             ``offsets`` is None and ``link_groups`` is empty.
@@ -1963,6 +1976,11 @@ def write_chunk_links(
             link_width = _infer_link_width(link_groups)
         offsets = intra_offsets(len(chunk_coords), link_width)
     full_name = links_path(delta, offsets)
+    # Readers decode a cell in the segment's declared element type.
+    declared = _stamped_link_dtype(level_group, full_name, dtype)
+    if declared != dtype:
+        link_groups = [_cast_checked(np.asarray(g), declared, full_name) for g in link_groups]
+        dtype = declared
 
     # NOTE: link groups are no longer required to be 1:1 with the chunk's
     # vertex fragments. A downstream graph pipeline stores streamlines as vertex-fragments and the
@@ -4079,6 +4097,7 @@ def write_links(
                 delta=delta, directed=directed, store=store,
             )
     family = links_group_path(delta)
+    _refuse_unpacked_links(level_group, family)
     fam_meta = level_group.read_array_meta(family) or {}
 
     # Intra-chunk cells regrouped one link fragment per vertex fragment;
@@ -4120,10 +4139,10 @@ def write_links(
         first_new = 0
         existing_total = 0
         existing_physical = 0
-        for seg in targeted:
-            path = f"{family}/{seg}"
-            if level_group.array_exists(path):
-                level_group.delete_subtree(path)
+        if surviving:
+            level_group.drop_link_segments(family, targeted)
+        elif level_group.array_exists(family):
+            level_group.delete_subtree(family)
     else:
         # Existing counts come from family meta in O(1); a family written
         # only by the decentralized per-cell writers has none until
@@ -4156,68 +4175,78 @@ def write_links(
         seg: parse_offsets(seg, sid_ndim=sid_ndim, link_width=link_width)
         for seg in targeted
     }
-    # Every targeted array in one allocation.  A mesh with random
-    # geometry fans out to hundreds of offsets segments, a graph to well
-    # over a thousand, and creating each through its own ``sync()`` cost
-    # tens of milliseconds a segment -- a third of a mesh write.
+    append_plan: list[tuple[str, list[str]]] = []
+    if mode == "append":
+        append_plan = [
+            (family, sorted({_chunk_key(src) for _seg, src in buckets})),
+            (LINK_FRAGMENTS, sorted({
+                _chunk_key(src) for seg, src in buckets
+                if delta == 0 and is_intra_segment(seg)
+            })),
+        ]
     _create_links_arrays(
         level_group, list(segment_offsets.values()),
         link_width=link_width, dtype=str(dtype), delta=delta,
         sid_ndim=sid_ndim, directed=directed, store=store,
     )
-    for seg in targeted:
-        offsets = segment_offsets[seg]
-        has_perm = links_has_perm(
-            offsets, delta=delta, directed=directed, store=store,
-        )
-        if mode == "replace" and not (delta == 0 and is_intra(offsets)):
-            # A fresh cross-offset array: every cell is one inline ragged
-            # blob of the rows it was handed, so the whole segment goes
-            # to the store as one batch of cells.  The per-cell writer
-            # below is the definition of that encoding
-            # (``encode_ragged_blob``, no sidecar) and stays the path for
-            # appends, which have to merge with what a cell already holds.
-            cells: list[tuple[str, bytes]] = []
+    # Every segment of a cell is written with the cell, once.
+    with (
+        _batched_reads_if(level_group, append_plan),
+        level_group.segment_writes(),
+    ):
+        for seg in targeted:
+            offsets = segment_offsets[seg]
+            has_perm = links_has_perm(
+                offsets, delta=delta, directed=directed, store=store,
+            )
+            if mode == "replace" and not (delta == 0 and is_intra(offsets)):
+                # A fresh cross-offset segment: every payload is one inline
+                # ragged blob of the rows it was handed, so the whole segment
+                # is queued as one batch.  The per-cell writer
+                # below is the definition of that encoding
+                # (``encode_ragged_blob``, no sidecar) and stays the path for
+                # appends, which have to merge with what a cell already holds.
+                cells: list[tuple[str, bytes]] = []
+                for src_chunk, entries in by_segment[seg]:
+                    rows = _pack_link_rows(
+                        entries, has_perm=has_perm, link_width=link_width, dtype=dtype,
+                    )
+                    new_physical += rows.shape[0]
+                    cells.append((_chunk_key(src_chunk), encode_ragged_blob([rows], dtype)))
+                level_group.write_cells(links_path(delta, offsets), cells)
+                continue
+            # Appending: the segment's stamped element type wins (see
+            # write_link_cells). A replace owns the segment and keeps ``dtype``.
+            seg_dtype = (
+                _stamped_link_dtype(level_group, links_path(delta, offsets), dtype)
+                if mode == "append" else np.dtype(dtype)
+            )
             for src_chunk, entries in by_segment[seg]:
-                rows = _pack_link_rows(
-                    entries, has_perm=has_perm, link_width=link_width, dtype=dtype,
+                rows = _cast_checked(
+                    _pack_link_rows(
+                        entries, has_perm=has_perm, link_width=link_width, dtype=np.int64,
+                    ),
+                    seg_dtype, links_path(delta, offsets),
                 )
                 new_physical += rows.shape[0]
-                cells.append((_chunk_key(src_chunk), encode_ragged_blob([rows], dtype)))
-            level_group.write_cells(links_path(delta, offsets), cells)
-            continue
-        # Appending: the segment's stamped element type wins (see
-        # write_link_cells). A replace owns the segment and keeps ``dtype``.
-        seg_dtype = (
-            _stamped_link_dtype(level_group, links_path(delta, offsets), dtype)
-            if mode == "append" else np.dtype(dtype)
-        )
-        for src_chunk, entries in by_segment[seg]:
-            rows = _cast_checked(
-                _pack_link_rows(
-                    entries, has_perm=has_perm, link_width=link_width, dtype=np.int64,
-                ),
-                seg_dtype, links_path(delta, offsets),
-            )
-            new_physical += rows.shape[0]
-            groups: list[npt.NDArray] = []
-            if mode == "append":
-                groups = list(_decode_link_cell(
-                    level_group, src_chunk, delta=delta, offsets=offsets,
-                    dtype=seg_dtype, width=rows.shape[1], default=[],
-                    trust_presence=False,
-                ))
-            sizes = intra_split.get((seg, src_chunk))
-            if sizes is not None:
-                groups.extend(np.split(rows, np.cumsum(sizes)[:-1]))
-            else:
-                groups.append(rows)
-            # Route through the per-cell writer so the flat+sidecar vs
-            # inline-blob choice has exactly one definition.
-            write_chunk_links(
-                level_group, src_chunk, groups, seg_dtype,
-                delta=delta, offsets=offsets, link_width=link_width,
-            )
+                groups: list[npt.NDArray] = []
+                if mode == "append":
+                    groups = list(_decode_link_cell(
+                        level_group, src_chunk, delta=delta, offsets=offsets,
+                        dtype=seg_dtype, width=rows.shape[1], default=[],
+                        trust_presence=False,
+                    ))
+                sizes = intra_split.get((seg, src_chunk))
+                if sizes is not None:
+                    groups.extend(np.split(rows, np.cumsum(sizes)[:-1]))
+                else:
+                    groups.append(rows)
+                # Route through the per-cell writer so the flat+sidecar vs
+                # inline-blob choice has exactly one definition.
+                write_chunk_links(
+                    level_group, src_chunk, groups, seg_dtype,
+                    delta=delta, offsets=offsets, link_width=link_width,
+                )
 
     if surviving:
         # This call did not own the whole family, so the totals it can
@@ -4310,16 +4339,12 @@ def _stamp_link_family_meta(
     num_links: int | None = None,
     num_physical_records: int | None = None,
 ) -> None:
-    """Write the ``links/<delta>/`` group's family-wide attributes.
+    """Write the ``links/<delta>`` array's policy and record counts.
 
-    Policy (``link_width`` / ``sid_ndim`` / ``directed`` / ``store``)
-    lives here rather than on the arrays because every offsets array
-    under the delta must agree on it.  The counts are family-wide totals
-    across all of them; the decentralized per-cell writers leave them
-    absent for :func:`finalize_links` to fill in.
+    The counts cover every segment; the decentralized per-cell writers
+    leave them absent for :func:`finalize_links` to fill in.
     """
     meta: dict[str, Any] = {
-        "zv_array": "links_family",
         "level_delta": int(delta),
         "link_width": int(link_width),
         "sid_ndim": int(sid_ndim),
@@ -4330,8 +4355,7 @@ def _stamp_link_family_meta(
         meta["num_links"] = int(num_links)
     if num_physical_records is not None:
         meta["num_physical_records"] = int(num_physical_records)
-    _ensure_array_dir(level_group, links_group_path(delta))
-    level_group.write_array_meta(links_group_path(delta), meta)
+    _ensure_link_array(level_group, links_group_path(delta), meta, {})
 
 
 def write_link_attributes(
@@ -4418,6 +4442,8 @@ def write_link_attributes(
 
     link_width = int(fam_meta.get("link_width", 2))
     targeted = sorted({seg for seg, _chunk in partition.cell_indices})
+    array_path = link_attributes_group_path(attr_name, delta)
+    _refuse_unpacked_links(level_group, array_path)
 
     if mode == "replace":
         if arr.shape[0] != num_links:
@@ -4433,10 +4459,10 @@ def write_link_attributes(
             )
         # Scoped exactly like write_links: only the offset arrays this
         # partition targets, never the whole family.
-        for seg in targeted:
-            path = f"{link_attributes_group_path(attr_name, delta)}/{seg}"
-            if level_group.array_exists(path):
-                level_group.delete_subtree(path)
+        if set(list_link_attribute_offsets(level_group, attr_name, delta)) - set(targeted):
+            level_group.drop_link_segments(array_path, targeted)
+        elif level_group.array_exists(array_path):
+            level_group.delete_subtree(array_path)
     else:
         # Append mode.  The post-append total record count must equal
         # num_links; arr.shape[0] is the new-row count.
@@ -4455,61 +4481,53 @@ def write_link_attributes(
             )
 
     sid_ndim = int(fam_meta.get("sid_ndim", 0)) or None
-    for seg in targeted:
-        offsets = _parse_offsets_for_family(
-            seg, sid_ndim=sid_ndim, link_width=link_width, partition=partition,
-        )
-        create_link_attributes_array(
-            level_group, attr_name, dtype=str(arr.dtype), delta=delta,
-            sid_ndim=sid_ndim, link_width=link_width, offsets=offsets,
-            exist_ok=True, row_shape=arr.shape[1:],
-        )
-        full_name = link_attributes_path(attr_name, delta, offsets)
-        cells = [
-            (_chunk_key(src_chunk), input_idxs)
-            for (bucket_seg, src_chunk), input_idxs in partition.cell_indices.items()
-            if bucket_seg == seg
-        ]
-        if mode == "append":
-            target, blobs = _link_attr_target_dtype(
-                level_group, full_name, [k for k, _ in cells], arr.dtype,
-            )
-        else:
-            target, blobs = arr.dtype, {}
-        for key, input_idxs in cells:
-            new_rows = _cast_checked(
-                arr[np.asarray(input_idxs, dtype=np.int64)], target, full_name,
-            )
-            blob = blobs.get(key)
-            if blob:
-                existing = _read_attr_cell(level_group, full_name, key, new_rows, blob=blob)
-                combined = np.concatenate([existing, new_rows], axis=0)
-            else:
-                combined = new_rows
-            level_group.write_bytes(
-                full_name, key, np.ascontiguousarray(combined).tobytes(),
-            )
-        # ``row_shape`` (the tail dims per row, ``()`` for 1-D) lets the
-        # reader reconstruct shape from a bare byte blob.  Stamped only
-        # when it differs: the values settle on the first batch, and a
-        # pre-created segment may lack ``row_shape`` or carry a dtype the
-        # data does not have.
-        _write_array_meta_if_changed(level_group, full_name, {
-            "zv_array": "link_attribute",
-            "name": attr_name,
-            "dtype": str(target),
-            "row_shape": list(arr.shape[1:]),
-            "offsets": [list(int(c) for c in o) for o in offsets],
-            "level_delta": int(delta),
-        })
-
-    _ensure_array_dir(level_group, link_attributes_group_path(attr_name, delta))
-    level_group.write_array_meta(link_attributes_group_path(attr_name, delta), {
-        "zv_array": "link_attribute_family",
-        "name": attr_name,
-        "level_delta": int(delta),
-        "num_links": int(num_links),
+    row_shape = [int(d) for d in arr.shape[1:]]
+    known = set(list_link_attribute_offsets(level_group, attr_name, delta))
+    _ensure_link_array(level_group, array_path, {}, {
+        seg: {"dtype": str(arr.dtype), "row_shape": row_shape}
+        for seg in targeted if seg not in known
     })
+    append_plan = [
+        (array_path, sorted({_chunk_key(src) for _seg, src in partition.cell_indices})),
+    ] if mode == "append" else []
+    stamps: dict[str, dict[str, Any]] = {}
+    with _batched_reads_if(level_group, append_plan), level_group.segment_writes():
+        for seg in targeted:
+            offsets = _parse_offsets_for_family(
+                seg, sid_ndim=sid_ndim, link_width=link_width, partition=partition,
+            )
+            full_name = link_attributes_path(attr_name, delta, offsets)
+            cells = [
+                (_chunk_key(src_chunk), input_idxs)
+                for (bucket_seg, src_chunk), input_idxs in partition.cell_indices.items()
+                if bucket_seg == seg
+            ]
+            if mode == "append":
+                target, blobs = _link_attr_target_dtype(
+                    level_group, full_name, [k for k, _ in cells], arr.dtype,
+                )
+            else:
+                target, blobs = arr.dtype, {}
+            for key, input_idxs in cells:
+                new_rows = _cast_checked(
+                    arr[np.asarray(input_idxs, dtype=np.int64)], target, full_name,
+                )
+                blob = blobs.get(key)
+                if blob:
+                    existing = _read_attr_cell(
+                        level_group, full_name, key, new_rows, blob=blob,
+                    )
+                    combined = np.concatenate([existing, new_rows], axis=0)
+                else:
+                    combined = new_rows
+                level_group.write_bytes(
+                    full_name, key, np.ascontiguousarray(combined).tobytes(),
+                )
+            # A segment created ahead of the data may lack ``row_shape`` or
+            # carry a dtype the data does not have.
+            stamps[seg] = {"dtype": str(target), "row_shape": row_shape}
+    level_group.declare_link_segments(array_path, stamps)
+    _write_array_meta_if_changed(level_group, array_path, {"num_links": int(num_links)})
 
 
 def _read_attr_cell(
@@ -4566,42 +4584,119 @@ def _parse_offsets_for_family(
 
 
 def list_link_offsets(level_group: Group, delta: int = 0) -> list[str]:
-    """Sorted offsets segments present under ``links/<delta>/``.
+    """Sorted offsets segments of ``links/<delta>``, the all-zero
+    (intra-chunk) one included.
 
-    ``links/<delta>`` is a group whose children are one array per
-    distinct relative-offset segment, so this enumerates the whole
-    family — the all-zero (intra-chunk) array included, since it is not
-    a separate family any more.
-
-    Uses :meth:`FsGroup.child_names`, not iteration: ``__iter__`` yields
-    sub-*groups* only and these children are arrays -- and not
-    :meth:`FsGroup.children`, which reads every segment array's metadata
-    to return names a store listing already has.
+    The array declares them.  A format 0.10 store has one array per segment
+    below a group at that path, which is listed with
+    :meth:`FsGroup.child_names`: names only, no metadata read.
     """
-    group_path = links_group_path(delta)
-    if not level_group.array_exists(group_path):
+    return _list_segments(level_group, links_group_path(delta))
+
+
+def _list_segments(level_group: Group, path: str) -> list[str]:
+    if level_group.standalone_array_exists(path):
+        return sorted(level_group.link_segments(path))
+    if not level_group.array_exists(path):
         return []
-    try:
-        return sorted(level_group[group_path].child_names())
-    except Exception:
-        return []
+    return sorted(level_group[path].child_names())
 
 
 def list_link_attribute_offsets(
     level_group: Group, name: str, delta: int = 0,
 ) -> list[str]:
-    """Sorted offsets segments under ``link_attributes/<name>/<delta>/``.
+    """Sorted offsets segments of ``link_attributes/<name>/<delta>``.
 
-    Mirrors :func:`list_link_offsets`; the attribute family is required
-    to carry the same segments as the link family it parallels.
+    Mirrors :func:`list_link_offsets`; the attribute array is required to
+    carry the same segments as the links it parallels.
     """
-    group_path = link_attributes_group_path(name, delta)
-    if not level_group.array_exists(group_path):
-        return []
-    try:
-        return sorted(level_group[group_path].child_names())
-    except Exception:
-        return []
+    return _list_segments(level_group, link_attributes_group_path(name, delta))
+
+
+def _link_segment_cells(
+    level_group: Group,
+    path: str,
+    *,
+    cells: Mapping[str, Sequence[str]] | None = None,
+    include_intra: bool = True,
+    ranged: Iterable[str] = (),
+) -> list[tuple[str, dict[str, Any], list[tuple[str, bytes | None]]]]:
+    """``[(segment, metadata, [(cell_key, payload), ...]), ...]`` of
+    ``links/<delta>`` or ``link_attributes/<name>/<delta>``.
+
+    Segments sorted, cells sorted within each, cells without the segment
+    left out: the one enumeration every link reader shares, which is what
+    aligns attribute rows to records.  Everything is fetched in one
+    prefetch.
+
+    ``cells`` (``{segment: [cell_key, ...]}``) restricts the read.  An
+    intra-chunk payload in a cell named by ``ranged`` comes back as
+    ``None``, for a caller that reads only part of it, and its cell is not
+    fetched for that segment's sake.
+    """
+    ranged = set(ranged)
+    packed = level_group.standalone_array_exists(path)
+    out: list[tuple[str, dict[str, Any], list[tuple[str, bytes | None]]]] = []
+    if not packed:
+        listed: list[tuple[str, list[str]]] = []
+        for seg in _list_segments(level_group, path) if cells is None else sorted(cells):
+            if include_intra or not is_intra_segment(seg):
+                keys = level_group.list_chunks(f"{path}/{seg}") if cells is None else cells[seg]
+                listed.append((seg, sorted(keys)))
+        plan = [
+            (f"{path}/{seg}", [k for k in keys if k not in ranged or not is_intra_segment(seg)])
+            for seg, keys in listed
+        ]
+        with _batched_reads_if(level_group, plan):
+            for seg, keys in listed:
+                name = f"{path}/{seg}"
+                skip = ranged if is_intra_segment(seg) else ()
+                rows = [
+                    (k, None if k in skip else level_group.read_bytes(name, k)) for k in keys
+                ]
+                out.append((
+                    seg, level_group.read_array_meta(name) or {},
+                    [(k, b) for k, b in rows if b is None or b],
+                ))
+        return out
+
+    wanted: dict[str, set[str]] | None = None
+    if cells is None:
+        keys = level_group.list_chunks(path)
+    else:
+        wanted = {}
+        for seg, seg_keys in cells.items():
+            for key in seg_keys:
+                wanted.setdefault(key, set()).add(seg)
+        keys = sorted(wanted)
+    found: dict[str, list[tuple[str, bytes | None]]] = {}
+    fetch: list[str] = []
+    for key in keys:
+        if key in ranged and wanted is not None and all(map(is_intra_segment, wanted[key])):
+            for seg in wanted[key] if include_intra else ():
+                found.setdefault(seg, []).append((key, None))
+        else:
+            fetch.append(key)
+    with _batched_reads_if(level_group, [(path, fetch)]):
+        for key in fetch:
+            for seg, payload in unpack_link_cell(level_group.read_bytes(path, key)).items():
+                if wanted is not None and seg not in wanted[key]:
+                    continue
+                if is_intra_segment(seg):
+                    if not include_intra:
+                        continue
+                    if key in ranged:
+                        found.setdefault(seg, []).append((key, None))
+                        continue
+                found.setdefault(seg, []).append((key, payload))
+    array_meta = level_group.read_array_meta(path)
+    own = array_meta.get("segments") or {}
+    for seg in sorted(found):
+        out.append((
+            seg, link_segment_meta(array_meta, seg, own.get(seg) or {}),
+            sorted(found[seg], key=lambda item: item[0]),
+        ))
+    return out
 
 
 def _cast_checked(values: npt.NDArray, dtype: Any, what: str) -> npt.NDArray:
@@ -4688,13 +4783,17 @@ def _decode_link_cell(
     replaced the first batch with the second.  A reader keeps the default:
     for it the manifest saves a request per absent cell.
     """
-    dtype = np.dtype(dtype)
     full_name = links_path(delta, offsets)
+    # The declared element type is what the cell was written in.
+    dtype = _stamped_link_dtype(level_group, full_name, dtype)
     key = _chunk_key(chunk_coords)
     try:
-        if trust_presence and not level_group.chunk_exists(full_name, key):
+        packed = level_group._split_segment(full_name) is not None
+        if trust_presence and not packed and not level_group.chunk_exists(full_name, key):
             raise ArrayError(f"{full_name}: no cell {key}")
         raw = level_group.read_bytes(full_name, key)
+        if trust_presence and packed and not raw:
+            raise ArrayError(f"{full_name}: no cell {key}")
     except (ArrayError, StoreError):
         if default is _UNSET:
             raise
@@ -4702,7 +4801,18 @@ def _decode_link_cell(
     if not raw and not trust_presence:
         return []
 
-    if delta == 0 and is_intra(offsets):
+    return _decode_link_payload(
+        level_group, raw, chunk_coords, flat=delta == 0 and is_intra(offsets),
+        dtype=dtype, width=width,
+    )
+
+
+def _decode_link_payload(
+    level_group: Group, raw: bytes, chunk_coords: ChunkCoords, *,
+    flat: bool, dtype: np.dtype, width: int,
+) -> list[npt.NDArray[np.integer]]:
+    """The row groups of one segment payload; see :func:`_decode_link_cell`."""
+    if flat:
         # Flat blob + link_fragments/<chunk> sidecar.  An empty cell is
         # the vlen fill value under the single-array layout, which is not
         # the same as "no sidecar" — short-circuit before reading it.
@@ -4758,19 +4868,14 @@ def iter_link_cells(
     decoded **physical** row blocks — still carrying any ``perm_idx``
     column, since callers differ on whether they want it.
 
-    Offsets come from each array's own ``offsets`` meta when present,
-    falling back to parsing the path segment; the two agree, but the
-    meta needs no ``sid_ndim`` to decode.  ``has_perm`` likewise comes
-    from the array's stamp, with :func:`links_has_perm` as the fallback.
+    ``offsets`` and ``has_perm`` come from each segment's metadata when
+    present, else from its name and :func:`links_has_perm`.
     """
     policy = link_family_policy(level_group, delta)
     if policy is None:
         return
     link_width, sid_ndim, directed, store = policy
-    family = links_group_path(delta)
-    for seg in list_link_offsets(level_group, delta):
-        full_name = f"{family}/{seg}"
-        meta = level_group.read_array_meta(full_name) or {}
+    for seg, meta, rows in _link_segment_cells(level_group, links_group_path(delta)):
         raw_offsets = meta.get("offsets")
         if raw_offsets is not None:
             offsets = tuple(tuple(int(c) for c in o) for o in raw_offsets)
@@ -4788,18 +4893,22 @@ def iter_link_cells(
             ),
         ))
         width = link_width + (1 if has_perm else 0)
-        for key in sorted(level_group.list_chunks(full_name)):
-            try:
-                chunk = _parse_chunk_key(key)
-            except ValueError:
-                continue  # skip non-chunk entries
-            groups = _decode_link_cell(
-                level_group, chunk, delta=delta, offsets=offsets,
-                dtype=dtype, width=width, default=[],
-            )
-            if not groups:
-                continue
-            yield seg, offsets, chunk, groups
+        flat = delta == 0 and is_intra(offsets)
+        plan = [(LINK_FRAGMENTS, [key for key, _ in rows])] if flat else []
+        decoded = []
+        with _batched_reads_if(level_group, plan):
+            for key, raw in rows:
+                try:
+                    chunk = _parse_chunk_key(key)
+                except ValueError:
+                    continue  # skip non-chunk entries
+                decoded.append((chunk, _decode_link_payload(
+                    level_group, raw or b"", chunk, flat=flat, dtype=dtype, width=width,
+                )))
+        # Outside the prefetch block, which a consumer may want to open itself.
+        for chunk, groups in decoded:
+            if groups:
+                yield seg, offsets, chunk, groups
 
 
 def _derive_partition_from_links(
@@ -4957,67 +5066,87 @@ def write_link_cells(
         delta=delta, directed=directed, store=store,
     )
 
+    _ensure_batch_segments(
+        level_group, {seg for seg, _ in buckets}, delta=delta, link_width=link_width,
+        sid_ndim=sid_ndim, dtype=dtype, directed=directed, store=store,
+        allocate=allocate,
+    )
+    plan = [
+        (links_group_path(delta), sorted({_chunk_key(src) for _seg, src in buckets})),
+        (LINK_FRAGMENTS, sorted({
+            _chunk_key(src) for seg, src in buckets if delta == 0 and is_intra_segment(seg)
+        })),
+    ]
     physical = 0
-    for (seg, src_chunk), entries in buckets.items():
-        offsets = parse_offsets(seg, sid_ndim=sid_ndim, link_width=link_width)
-        if allocate:
-            create_links_array(
-                level_group, link_width, dtype=str(dtype), delta=delta,
-                sid_ndim=sid_ndim, offsets=offsets, directed=directed,
-                store=store, exist_ok=True,
+    with _batched_reads_if(level_group, plan), level_group.segment_writes():
+        for (seg, src_chunk), entries in buckets.items():
+            offsets = parse_offsets(seg, sid_ndim=sid_ndim, link_width=link_width)
+            has_perm = links_has_perm(
+                offsets, delta=delta, directed=directed, store=store,
             )
-        elif not level_group.array_exists(links_path(delta, offsets)):
-            raise ArrayError(
-                f"write_link_cells(allocate=False) requires "
-                f"{links_path(delta, offsets)!r} to exist already; a "
-                f"coordinator must pre-create every offsets segment its "
-                f"workers will touch (create_links_family / "
-                f"create_links_array)."
+            # The segment's declared element type wins over this call's.
+            cell_dtype = _stamped_link_dtype(level_group, links_path(delta, offsets), dtype)
+            rows = _cast_checked(
+                _pack_link_rows(
+                    entries, has_perm=has_perm, link_width=link_width, dtype=np.int64,
+                ),
+                cell_dtype, links_path(delta, offsets),
             )
-        has_perm = links_has_perm(
-            offsets, delta=delta, directed=directed, store=store,
-        )
-        # The segment's stamped element type wins over this call's: an
-        # int32 segment appended with the default int64 used to decode its
-        # old rows at the wrong width and write the new ones in another.
-        cell_dtype = _stamped_link_dtype(level_group, links_path(delta, offsets), dtype)
-        rows = _cast_checked(
-            _pack_link_rows(
-                entries, has_perm=has_perm, link_width=link_width, dtype=np.int64,
-            ),
-            cell_dtype, links_path(delta, offsets),
-        )
-        physical += rows.shape[0]
-        # RMW: this batch is a new group appended after whatever the cell
-        # already holds, so a worker may call this repeatedly.
-        groups = list(_decode_link_cell(
-            level_group, src_chunk, delta=delta, offsets=offsets,
-            dtype=cell_dtype, width=rows.shape[1], default=[],
-            trust_presence=False,
-        ))
-        groups.append(rows)
-        # Route through the per-cell writer so the flat+sidecar vs
-        # inline-blob choice has exactly one definition.
-        #
-        # record_presence=False: this is the worker half of the
-        # decentralized protocol.  Workers own disjoint source chunks, so
-        # their *cells* never collide — but ``nonempty_chunks`` is
-        # array-wide, and stamping it is a read-modify-write that two
-        # workers writing disjoint cells still race on, silently dropping
-        # the loser's key while its payload sits on disk.  The manifest is
-        # rebuilt from the store listing by :func:`finalize_links`, which
-        # the coordinator must run before any ``shard_store``.
-        write_chunk_links(
-            level_group, src_chunk, groups, cell_dtype,
-            delta=delta, offsets=offsets, link_width=link_width,
-            record_presence=record_presence,
-        )
+            physical += rows.shape[0]
+            # RMW: this batch is a new group appended after whatever the cell
+            # already holds, so a worker may call this repeatedly.
+            groups = list(_decode_link_cell(
+                level_group, src_chunk, delta=delta, offsets=offsets,
+                dtype=cell_dtype, width=rows.shape[1], default=[],
+                trust_presence=False,
+            ))
+            groups.append(rows)
+            # Route through the per-cell writer so the flat+sidecar vs
+            # inline-blob choice has exactly one definition.
+            #
+            # record_presence=False: workers own disjoint source chunks, so
+            # their *cells* never collide, but ``nonempty_chunks`` is
+            # array-wide and stamping it is a read-modify-write that two
+            # workers writing disjoint cells still race on.  It is rebuilt
+            # from the store by :func:`finalize_links`, which the coordinator
+            # must run before any ``shard_store``.
+            write_chunk_links(
+                level_group, src_chunk, groups, cell_dtype,
+                delta=delta, offsets=offsets, link_width=link_width,
+                record_presence=record_presence,
+            )
 
     return LinkPartition(
         cell_indices={k: [idx for _, _, idx in v] for k, v in buckets.items()},
         num_links=len(normalised),
         num_physical_records=physical,
         first_new=0,
+    )
+
+
+def _ensure_batch_segments(
+    level_group: Group, segments: Iterable[str], *, delta: int, link_width: int,
+    sid_ndim: int, dtype: Any, directed: bool, store: str, allocate: bool,
+) -> None:
+    """Declare the segments one batch of records lands in; with ``allocate``
+    False, require that a coordinator already did."""
+    family = links_group_path(delta)
+    _refuse_unpacked_links(level_group, family)
+    missing = sorted(set(segments) - set(list_link_offsets(level_group, delta)))
+    if not missing:
+        return
+    if not allocate:
+        raise ArrayError(
+            f"write_link_cells(allocate=False) requires segment "
+            f"{family}/{missing[0]} to exist already; a coordinator must "
+            f"declare every segment its workers will touch "
+            f"(create_link_segments / create_links_array)."
+        )
+    _create_links_arrays(
+        level_group,
+        [parse_offsets(s, sid_ndim=sid_ndim, link_width=link_width) for s in missing],
+        link_width=link_width, dtype=str(np.dtype(dtype)), delta=delta,
+        sid_ndim=sid_ndim, directed=directed, store=store,
     )
 
 
@@ -5104,96 +5233,82 @@ def _write_link_cells_arrays(
     for (seg, src), (rows, idx) in sorted(buckets.items()):
         by_seg.setdefault(seg, []).append((src, rows, idx))
 
-    seg_info: dict[str, tuple[Any, np.dtype, bool]] = {}
-    for seg in by_seg:
-        offsets = parse_offsets(seg, sid_ndim=sid_ndim, link_width=link_width)
-        name = links_path(delta, offsets)
-        if allocate:
-            create_links_array(
-                level_group, link_width, dtype=str(np.dtype(dtype)), delta=delta,
-                sid_ndim=sid_ndim, offsets=offsets, directed=directed,
-                store=store, exist_ok=True,
-            )
-        elif not level_group.array_exists(name):
+    _ensure_batch_segments(
+        level_group, by_seg, delta=delta, link_width=link_width, sid_ndim=sid_ndim,
+        dtype=dtype, directed=directed, store=store, allocate=allocate,
+    )
+    for attr_name, a in attrs.items():
+        attr_array = link_attributes_group_path(attr_name, delta)
+        _refuse_unpacked_links(level_group, attr_array)
+        known = set(list_link_attribute_offsets(level_group, attr_name, delta))
+        missing = sorted(set(by_seg) - known)
+        if missing and not allocate:
             raise ArrayError(
-                f"write_link_cells(allocate=False) requires {name!r} to exist "
-                f"already; a coordinator must pre-create every offsets segment "
-                f"its workers will touch (create_links_family / create_links_array)."
+                f"write_link_cells(allocate=False) requires segment "
+                f"{attr_array}/{missing[0]} to exist already "
+                f"(create_link_segments / create_link_attributes_array)."
             )
-        for attr_name, a in attrs.items():
-            attr_path = link_attributes_path(attr_name, delta, offsets)
-            if allocate:
-                create_link_attributes_array(
-                    level_group, attr_name, dtype=str(a.dtype), delta=delta,
-                    sid_ndim=sid_ndim, link_width=link_width, offsets=offsets,
-                    exist_ok=True, row_shape=a.shape[1:],
-                )
-            elif not level_group.array_exists(attr_path):
-                raise ArrayError(
-                    f"write_link_cells(allocate=False) requires {attr_path!r} "
-                    f"to exist already (create_link_attributes_array)."
-                )
-        seg_info[seg] = (
-            offsets,
-            _stamped_link_dtype(level_group, name, dtype),
-            delta == 0 and is_intra(offsets),
-        )
+        if missing:
+            fields = {"dtype": str(a.dtype), "row_shape": [int(d) for d in a.shape[1:]]}
+            _ensure_link_array(
+                level_group, attr_array, {}, {seg: dict(fields) for seg in missing},
+            )
 
     # One prefetch of every cell this batch touches -- except those an open
     # shard transaction answers itself (staged, or prefetched with its shard).
     txn = level_group._shard_txn
-    plan: list[tuple[str, list[str]]] = []
-    intra_keys: list[str] = []
-
-    def unserved(name: str, keys: list[str]) -> tuple[str, list[str]]:
-        if txn is None:
-            return name, keys
-        return name, [k for k in keys if not txn.serves(name, k)]
-
-    for seg, cells in by_seg.items():
-        offsets, _, flat = seg_info[seg]
-        keys = [_chunk_key(src) for src, _, _ in cells]
-        plan.append(unserved(links_path(delta, offsets), keys))
-        plan += [unserved(link_attributes_path(n, delta, offsets), keys) for n in attrs]
-        if flat:
-            intra_keys += keys
-    if intra_keys:
-        plan.append(unserved(LINK_FRAGMENTS, sorted(set(intra_keys))))
-    plan = [(name, keys) for name, keys in plan if keys]
+    links_array = links_group_path(delta)
+    keys = sorted({_chunk_key(src) for cells in by_seg.values() for src, _, _ in cells})
+    intra_keys = sorted({
+        _chunk_key(src) for seg, cells in by_seg.items()
+        if delta == 0 and is_intra_segment(seg) for src, _, _ in cells
+    })
+    plan: list[tuple[str, list[str]]] = [(links_array, keys)]
+    plan += [(link_attributes_group_path(n, delta), keys) for n in attrs]
+    plan.append((LINK_FRAGMENTS, intra_keys))
+    if txn is not None:
+        plan = [(n, [k for k in ks if not txn.serves(n, k)]) for n, ks in plan]
+    plan = [(n, ks) for n, ks in plan if ks]
     cache = flush_prefetch(level_group._zarr, plan) if plan else {}
-    # Cells staged in a shard transaction win over the store prefetch.
 
     def raw(name: str, key: str) -> bytes:
+        # Cells staged in a shard transaction win over the store prefetch.
         if txn is not None:
             staged = txn.lookup(name, key)
             if staged is not None:
                 return staged
         return cache.get((name, key)) or b""
 
+    # Whole cells, by array and key: each is taken apart once, gains this
+    # batch's rows in every segment they fall in, and is written once.
+    opened: dict[str, dict[str, dict[str, bytes]]] = {
+        name: {key: unpack_link_cell(raw(name, key)) for key in keys}
+        for name in (links_array, *(link_attributes_group_path(n, delta) for n in attrs))
+    }
+    sidecars: list[tuple[str, bytes]] = []
+    stamps: dict[str, dict[str, dict[str, Any]]] = {}
     physical = 0
-    writes: dict[str, list[tuple[str, bytes]]] = {}
-    attr_stamps: list[tuple[str, str, npt.NDArray, np.dtype, Any]] = []
     for seg, cells in by_seg.items():
-        offsets, cell_dtype, flat = seg_info[seg]
-        name = links_path(delta, offsets)
+        name = f"{links_array}/{seg}"
+        cell_dtype = _stamped_link_dtype(level_group, name, dtype)
+        flat = delta == 0 and is_intra_segment(seg)
         for src, rows, _idx in cells:
             key = _chunk_key(src)
             new = _cast_checked(rows, cell_dtype, name)
             physical += new.shape[0]
-            old = raw(name, key)
+            cell = opened[links_array][key]
+            old = cell.get(seg, b"")
             if flat:
-                data, sidecar = _append_flat_link_cell(
+                cell[seg], sidecar = _append_flat_link_cell(
                     old, raw(LINK_FRAGMENTS, key), new, cell_dtype,
                 )
-                writes.setdefault(name, []).append((key, data))
-                writes.setdefault(LINK_FRAGMENTS, []).append((key, sidecar))
+                sidecars.append((key, sidecar))
             else:
                 groups = decode_ragged_blob(old, cell_dtype, ncols=new.shape[1]) if old else []
-                writes.setdefault(name, []).append(
-                    (key, encode_ragged_blob([*groups, new], cell_dtype)),
-                )
+                cell[seg] = encode_ragged_blob([*groups, new], cell_dtype)
         for attr_name, a in attrs.items():
-            attr_path = link_attributes_path(attr_name, delta, offsets)
+            attr_array = link_attributes_group_path(attr_name, delta)
+            attr_path = f"{attr_array}/{seg}"
             meta = level_group.read_array_meta(attr_path) or {}
             tail = tuple(meta.get("row_shape", a.shape[1:]))
             if tail != a.shape[1:]:
@@ -5201,33 +5316,40 @@ def _write_link_cells_arrays(
                     f"{attr_path}: append shape mismatch — existing row shape "
                     f"{tail} vs new {a.shape[1:]}"
                 )
-            olds = {_chunk_key(src): raw(attr_path, _chunk_key(src)) for src, _, _ in cells}
             stamped = meta.get("dtype")
             holds = bool(stamped) and (
                 _stamp_is(stamped, a.dtype)
-                or any(olds.values())
+                or any(seg in opened[attr_array][_chunk_key(src)] for src, _, _ in cells)
                 or bool(level_group.list_chunks(attr_path))
             )
             target = np.dtype(stamped) if holds else a.dtype
             for src, _rows, idx in cells:
-                key = _chunk_key(src)
+                cell = opened[attr_array][_chunk_key(src)]
                 new_rows = _cast_checked(a[idx], target, attr_path)
-                writes.setdefault(attr_path, []).append(
-                    (key, olds[key] + np.ascontiguousarray(new_rows).tobytes()),
-                )
-            attr_stamps.append((attr_name, attr_path, a, target, offsets))
+                cell[seg] = cell.get(seg, b"") + np.ascontiguousarray(new_rows).tobytes()
+            stamps.setdefault(attr_array, {})[seg] = {
+                "dtype": str(target), "row_shape": [int(d) for d in a.shape[1:]],
+            }
 
-    for name, cells in writes.items():
-        level_group.write_cells(name, cells, record_presence=record_presence)
-    for attr_name, attr_path, a, target, offsets in attr_stamps:
-        _write_array_meta_if_changed(level_group, attr_path, {
-            "zv_array": "link_attribute",
-            "name": attr_name,
-            "dtype": str(target),
-            "row_shape": list(a.shape[1:]),
-            "offsets": [list(int(c) for c in o) for o in offsets],
-            "level_delta": int(delta),
-        })
+    if sidecars:
+        level_group.write_cells(LINK_FRAGMENTS, sidecars, record_presence=record_presence)
+    if level_group._pending_writes is not None or level_group._pending_segments is not None:
+        # An open write block may hold other segments of these cells.
+        for name, by_key in opened.items():
+            for seg, cells in by_seg.items():
+                level_group.write_cells(
+                    f"{name}/{seg}",
+                    [(k, by_key[k][seg]) for k in (_chunk_key(src) for src, _, _ in cells)],
+                    record_presence=record_presence,
+                )
+    else:
+        for name, by_key in opened.items():
+            level_group.write_cells(
+                name, [(key, pack_link_cell(segs)) for key, segs in by_key.items()],
+                record_presence=record_presence,
+            )
+    for name, segs in stamps.items():
+        level_group.declare_link_segments(name, segs)
 
     return LinkPartition(
         cell_indices={
@@ -5311,60 +5433,63 @@ def write_link_attribute_cells(
     link_width = int(fam_meta.get("link_width", 2))
     sid_ndim = int(fam_meta.get("sid_ndim", 0)) or None
 
-    for seg in sorted({seg for seg, _chunk in partition.cell_indices}):
-        offsets = _parse_offsets_for_family(
-            seg, sid_ndim=sid_ndim, link_width=link_width, partition=partition,
+    targeted = sorted({seg for seg, _chunk in partition.cell_indices})
+    if not targeted:
+        return
+    array_path = link_attributes_group_path(attr_name, delta)
+    _refuse_unpacked_links(level_group, array_path)
+    row_shape = [int(d) for d in arr.shape[1:]]
+    known = set(list_link_attribute_offsets(level_group, attr_name, delta))
+    missing = [seg for seg in targeted if seg not in known]
+    if missing and not allocate:
+        raise ArrayError(
+            f"write_link_attribute_cells(allocate=False) requires segment "
+            f"{array_path}/{missing[0]} to exist already; a coordinator must "
+            f"declare every link-attribute segment its workers will touch "
+            f"(create_link_segments / create_link_attributes_array). "
+            f"Declaring those of links/ alone does not cover link_attributes/."
         )
-        full_name = link_attributes_path(attr_name, delta, offsets)
-        if allocate:
-            create_link_attributes_array(
-                level_group, attr_name, dtype=str(arr.dtype), delta=delta,
-                sid_ndim=sid_ndim, link_width=link_width, offsets=offsets,
-                exist_ok=True, row_shape=arr.shape[1:],
-            )
-        elif not level_group.array_exists(full_name):
-            raise ArrayError(
-                f"write_link_attribute_cells(allocate=False) requires "
-                f"{full_name!r} to exist already; a coordinator must "
-                f"pre-create every link-attribute segment its workers will "
-                f"touch (create_link_attributes_array). Pre-creating the "
-                f"links/ family alone does not cover link_attributes/."
-            )
-        cells = [
-            (_chunk_key(src_chunk), input_idxs)
-            for (bucket_seg, src_chunk), input_idxs in partition.cell_indices.items()
-            if bucket_seg == seg
-        ]
-        target, blobs = _link_attr_target_dtype(
-            level_group, full_name, [k for k, _ in cells], arr.dtype,
-        )
-        for key, input_idxs in cells:
-            new_rows = _cast_checked(
-                arr[np.asarray(input_idxs, dtype=np.int64)], target, full_name,
-            )
-            blob = blobs[key]
-            if blob:
-                existing = _read_attr_cell(level_group, full_name, key, new_rows, blob=blob)
-                combined = np.concatenate([existing, new_rows], axis=0)
-            else:
-                combined = new_rows
-            level_group.write_bytes(
-                full_name, key, np.ascontiguousarray(combined).tobytes(),
-                record_presence=record_presence,
-            )
-        # ``row_shape`` (the tail dims per row, ``()`` for 1-D) lets the
-        # reader reconstruct shape from a bare byte blob.  Stamped only
-        # when it differs.  ``dtype`` is the data's only while the segment
-        # holds none -- a pre-created segment may carry a placeholder --
-        # and the stored one after that, which the rows were cast to.
-        _write_array_meta_if_changed(level_group, full_name, {
-            "zv_array": "link_attribute",
-            "name": attr_name,
-            "dtype": str(target),
-            "row_shape": list(arr.shape[1:]),
-            "offsets": [list(int(c) for c in o) for o in offsets],
-            "level_delta": int(delta),
+    if missing:
+        _ensure_link_array(level_group, array_path, {}, {
+            seg: {"dtype": str(arr.dtype), "row_shape": row_shape} for seg in missing
         })
+    plan = [(array_path, sorted({_chunk_key(src) for _seg, src in partition.cell_indices}))]
+    stamps: dict[str, dict[str, Any]] = {}
+    with _batched_reads_if(level_group, plan), level_group.segment_writes():
+        for seg in targeted:
+            offsets = _parse_offsets_for_family(
+                seg, sid_ndim=sid_ndim, link_width=link_width, partition=partition,
+            )
+            full_name = link_attributes_path(attr_name, delta, offsets)
+            cells = [
+                (_chunk_key(src_chunk), input_idxs)
+                for (bucket_seg, src_chunk), input_idxs in partition.cell_indices.items()
+                if bucket_seg == seg
+            ]
+            target, blobs = _link_attr_target_dtype(
+                level_group, full_name, [k for k, _ in cells], arr.dtype,
+            )
+            for key, input_idxs in cells:
+                new_rows = _cast_checked(
+                    arr[np.asarray(input_idxs, dtype=np.int64)], target, full_name,
+                )
+                blob = blobs[key]
+                if blob:
+                    existing = _read_attr_cell(
+                        level_group, full_name, key, new_rows, blob=blob,
+                    )
+                    combined = np.concatenate([existing, new_rows], axis=0)
+                else:
+                    combined = new_rows
+                level_group.write_bytes(
+                    full_name, key, np.ascontiguousarray(combined).tobytes(),
+                    record_presence=record_presence,
+                )
+            # ``dtype`` is the data's only while the segment holds none -- one
+            # declared ahead of it may carry a placeholder -- and the stored
+            # one after that, which the rows were cast to.
+            stamps[seg] = {"dtype": str(target), "row_shape": row_shape}
+    level_group.declare_link_segments(array_path, stamps)
 
 
 def finalize_links(
@@ -5403,40 +5528,30 @@ def finalize_links(
         )
     store = policy[3]  # (link_width, sid_ndim, directed, store)
 
-    # Rebuild each offset array's ``nonempty_chunks`` manifest from the
-    # store listing BEFORE enumerating.  This is the coordinator half of
-    # the decentralized-write protocol: workers pass
-    # ``record_presence=False`` to skip the manifest, because stamping it
-    # is a read-modify-write of state shared by every cell in the array —
-    # two workers writing *disjoint* cells still race on it, and the
-    # loser's key vanishes even though its payload landed.  Without this
-    # rebuild, ``iter_link_cells`` (→ ``list_chunks`` → the manifest)
-    # would enumerate nothing and this pass would count 0.
-    #
-    # ``list_link_offsets`` discovers segments via ``children()`` — a
-    # store listing — so segment discovery is already race-free.
-    #
-    # Valid sharded or not: ``derive_nonempty_chunks`` reads a sharded
-    # array's cells out of its shard objects.  This used to pass
-    # ``on_sharded="skip"`` on the premise that sharding ran after
-    # finalize by contract, so a sharded segment's manifest was already
-    # correct.  A store can now be born sharded, which makes that premise
-    # false and "skip" a silent no-op over exactly the cells this rebuild
-    # exists to recover.
-    family_group = links_group_path(delta)
-    rebuild = [f"{family_group}/{seg}" for seg in list_link_offsets(level_group, delta)]
+    # Rebuild ``nonempty_chunks`` from the store BEFORE enumerating.  This is
+    # the coordinator half of the decentralized-write protocol: workers pass
+    # ``record_presence=False``, because stamping it is a read-modify-write
+    # of state shared by every cell in the array, so two workers writing
+    # *disjoint* cells still race on it.  Without this rebuild the pass below
+    # would enumerate nothing and count 0.
+    links_array = links_group_path(delta)
+    rebuild = [links_array]
+    if level_group.array_exists(links_array) and not (
+        level_group.standalone_array_exists(links_array)
+    ):
+        raise ArrayError(
+            f"{links_array!r} has the format 0.10 layout; migrate the store with "
+            f"zarr_vectors.building.migrate_0_11(path) before writing to it"
+        )
     if attributes:
         # The same holds for what rides alongside the links: every link
-        # attribute segment of this delta, and at delta 0 the intra cells'
-        # fragment sidecar. Workers skip their stamps too, and a reader of
-        # those arrays asks the same manifest.
-        attr_root = LINK_ATTRIBUTES
-        if level_group.array_exists(attr_root):
-            for name in level_group[attr_root].children():
-                rebuild += [
-                    f"{link_attributes_group_path(name, delta)}/{seg}"
-                    for seg in list_link_attribute_offsets(level_group, name, delta)
-                ]
+        # attribute of this delta, and at delta 0 the intra cells' fragment
+        # sidecar.
+        if level_group.array_exists(LINK_ATTRIBUTES):
+            rebuild += [
+                link_attributes_group_path(name, delta)
+                for name in level_group[LINK_ATTRIBUTES].children()
+            ]
         if delta == 0:
             rebuild.append(LINK_FRAGMENTS)
     if level_group.presence_deferred():
@@ -5449,13 +5564,7 @@ def finalize_links(
         rebuild = []
     for name in rebuild:
         if level_group._sharded_chunk_array(name) is None:
-            # Not a chunk array: an already-stamped segment from the
-            # whole-family writer path needs no rebuild.  This is exactly
-            # what ``derive_nonempty_chunks`` raises StoreError on, tested
-            # up front rather than caught, so a genuine failure inside the
-            # rebuild surfaces instead of being swallowed into a count of
-            # zero.
-            continue
+            continue  # an attribute without links at this delta
         level_group.derive_nonempty_chunks(name)
 
     physical = 0
@@ -5474,15 +5583,15 @@ def finalize_links(
     else:
         logical = physical
 
-    # Merge into the existing family meta rather than restamping policy:
-    # this pass counts rows, it has no opinion on directed/store, and a
-    # family group written without ``sid_ndim`` must not gain a made-up one.
-    family = links_group_path(delta)
-    meta = level_group.read_array_meta(family) or {}
-    meta["num_links"] = int(logical)
-    meta["num_physical_records"] = int(physical)
-    _ensure_array_dir(level_group, family)
-    level_group.write_array_meta(family, meta)
+    # The cells say which segments exist; workers that declared theirs
+    # concurrently may have lost each other's.
+    undeclared = {seg for seg, _ in cell_indices} - set(list_link_offsets(level_group, delta))
+    if undeclared:
+        level_group.declare_link_segments(links_array, {seg: {} for seg in sorted(undeclared)})
+    # Counts only: this pass has no opinion on the policy.
+    level_group.write_array_meta(links_array, {
+        "num_links": int(logical), "num_physical_records": int(physical),
+    })
 
     return LinkPartition(
         cell_indices=cell_indices,
@@ -5873,7 +5982,8 @@ def stamp_link_fragments_aligned(level_group: Group) -> bool:
     intra_path = links_path(0, intra_offsets(sid_ndim, link_width))
     if not level_group.array_exists(intra_path):
         return False
-    keys = level_group.list_chunks(intra_path)
+    # The link fragment index has a cell exactly where the intra segment does.
+    keys = level_group.list_chunks(LINK_FRAGMENTS)
     if not keys:
         return False
     with _maybe_batched_reads(level_group, [
@@ -7778,62 +7888,18 @@ def read_links(
     # with a differently-ranked scale would silently anchor elsewhere.
     scale_src, scale_trg = _link_scales(level_group, delta, sid_ndim)
 
-    # Two passes, as read_link_arrays does: every segment's layout and
-    # cells first, then one batched prefetch of all of them rather than a
-    # read per cell -- on an object store, one round trip instead of one
-    # per cell.
-    segments: list[tuple[Any, ...]] = []
-    for seg in list_link_offsets(level_group, delta):
-        arr_name = f"{family}/{seg}"
-        try:
-            offsets = parse_offsets(
-                seg, sid_ndim=sid_ndim, link_width=link_width,
-            )
-        except ValueError as e:
-            raise ArrayError(
-                f"{arr_name}: offsets segment {seg!r} does not match the "
-                f"family's sid_ndim={sid_ndim} link_width={link_width}: {e}"
-            ) from e
-        if not include_intra and is_intra(offsets):
-            # Skipped before the rows are counted, so ``select`` numbers the
-            # returned population and not the one on disk.
-            continue
-        arr_meta = level_group.read_array_meta(arr_name) or {}
-        # Trust the stored width; fall back to recomputing it from the
-        # family policy for an array written before it was stamped.
-        # Guessing here would silently mis-parse every row in the cell.
-        has_perm = bool(arr_meta.get(
-            "has_perm",
-            links_has_perm(
-                offsets, delta=delta, directed=directed, store=store,
-            ),
-        ))
-        ncols = (1 + link_width) if has_perm else link_width
-        flat = delta == 0 and is_intra(offsets)
-        # Per-ARRAY, not per-family: each offsets segment carries its own
-        # element width (a downstream pipeline's intra node graph is int32 while its seam
-        # segments are int64), so this must be read inside the segment loop.
-        cell_dtype = np.dtype(arr_meta.get("dtype", "int64"))
-        segments.append((
-            arr_name, offsets, has_perm, ncols, flat, cell_dtype,
-            sorted(level_group.list_chunks(arr_name)),
-        ))
-
-    with _maybe_batched_reads(level_group, [
-        (seg_info[0], seg_info[6]) for seg_info in segments if seg_info[6]
-    ]):
-        segment_blobs = [
-            [level_group.read_bytes(seg_info[0], k) for k in seg_info[6]]
-            for seg_info in segments
-        ]
+    # ``include_intra=False`` drops the segment before its rows are counted,
+    # so ``select`` numbers the returned population and not the one on disk.
+    segments = _link_segment_layouts(
+        level_group, family, link_width=link_width, sid_ndim=sid_ndim, delta=delta,
+        directed=directed, store=store, include_intra=include_intra,
+    )
 
     out: list[tuple[tuple[ChunkCoords, int], ...]] = []
     base = 0  # index of the next row this call returns, for ``select``
-    for (arr_name, offsets, has_perm, ncols, flat, cell_dtype, cell_keys), blobs in zip(
-        segments, segment_blobs,
-    ):
+    for (_name, offsets, has_perm, ncols, flat, cell_dtype), blobs in segments:
         chunks_cache: dict[ChunkCoords, tuple[ChunkCoords, ...]] = {}
-        for cell_key, blob in zip(cell_keys, blobs):
+        for cell_key, blob in blobs:
             if not blob:
                 continue
             src = _parse_chunk_key(cell_key)
@@ -7888,6 +7954,49 @@ def read_links(
     return out
 
 
+def _link_segment_layouts(
+    level_group: Group,
+    family: str,
+    *,
+    link_width: int,
+    sid_ndim: int,
+    delta: int,
+    directed: bool,
+    store: str,
+    include_intra: bool = True,
+    cells: Mapping[str, Sequence[str]] | None = None,
+    ranged: Iterable[str] = (),
+) -> list[tuple[
+    tuple[str, tuple[ChunkCoords, ...], bool, int, bool, np.dtype],
+    list[tuple[str, bytes | None]],
+]]:
+    """:func:`_link_segment_cells` of a links array, with what decoding each
+    segment takes: ``(path, offsets, has_perm, row width, flat, dtype)``."""
+    out = []
+    for seg, meta, blobs in _link_segment_cells(
+        level_group, family, cells=cells, include_intra=include_intra, ranged=ranged,
+    ):
+        name = f"{family}/{seg}"
+        try:
+            offsets = parse_offsets(seg, sid_ndim=sid_ndim, link_width=link_width)
+        except ValueError as e:
+            raise ArrayError(
+                f"{name}: offsets segment {seg!r} does not match the "
+                f"array's sid_ndim={sid_ndim} link_width={link_width}: {e}"
+            ) from e
+        has_perm = bool(meta.get("has_perm", links_has_perm(
+            offsets, delta=delta, directed=directed, store=store,
+        )))
+        out.append((
+            (
+                name, offsets, has_perm, (1 + link_width) if has_perm else link_width,
+                delta == 0 and is_intra(offsets), np.dtype(meta.get("dtype", "int64")),
+            ),
+            blobs,
+        ))
+    return out
+
+
 def link_cells_within(
     level_group: Group,
     within: Iterable[ChunkCoords],
@@ -7929,7 +8038,8 @@ def link_cells_within(
 
     Returns:
         ``{offsets_segment: [cell_key, ...]}`` naming only cells that are
-        present, cell keys sorted as :func:`read_link_arrays` visits
+        present (though a present cell need not have rows in that
+        segment), cell keys sorted as :func:`read_link_arrays` visits
         them.  Pass it to ``read_link_arrays(cells=...)`` and use it to
         build the prefetch plan, so the two agree on what is read.
     """
@@ -7965,7 +8075,11 @@ def link_cells_within(
     src_set = set(src_rows)
 
     out: dict[str, list[str]] = {}
-    for seg in list_link_offsets(level_group, delta):
+    shared: tuple[list[str], set[str]] = ([], set())
+    for seg, seg_keys in link_segment_keys(level_group, family).items():
+        if seg_keys is not shared[0]:
+            shared = (seg_keys, set(seg_keys))
+        present = shared[1]
         try:
             offsets = parse_offsets(seg, sid_ndim=sid_ndim, link_width=link_width)
         except ValueError as e:
@@ -7983,8 +8097,6 @@ def link_cells_within(
                          for off in offsets if any(off)],
                 axis=0,
             ), axis=0)
-            seg_path = f"{family}/{seg}"
-            present = set(level_group.list_chunks(seg_path))
             keys = sorted(
                 k for k in (_chunk_key(tuple(c)) for c in cand.tolist())
                 if k in present
@@ -8017,8 +8129,6 @@ def link_cells_within(
                     break
         if not ok.any():
             continue
-        seg_path = f"{family}/{seg}"
-        present = set(level_group.list_chunks(seg_path))
         keys = sorted(
             k for k in (_chunk_key(tuple(c)) for c in src[ok].tolist())
             if k in present
@@ -8026,6 +8136,36 @@ def link_cells_within(
         if keys:
             out[seg] = keys
     return out
+
+
+def link_segment_keys(level_group: Group, family: str) -> dict[str, list[str]]:
+    """``{segment: [cell_key, ...]}`` of a links or link-attributes array, from
+    metadata alone.
+
+    A packed cell holds every segment, so all of them share one list, which
+    names the cells that *may* have the segment; readers skip the ones that
+    turn out not to.  A format 0.10 store lists each segment's own cells.
+    """
+    if level_group.standalone_array_exists(family):
+        keys = level_group.list_chunks(family)
+        return {seg: keys for seg in _list_segments(level_group, family)}
+    return {
+        seg: level_group.list_chunks(f"{family}/{seg}")
+        for seg in _list_segments(level_group, family)
+    }
+
+
+def link_read_plan(
+    level_group: Group, cells: Mapping[str, Sequence[str]] | None = None,
+) -> list[tuple[str, list[str]]]:
+    """The :meth:`Group.batched_reads` entries for the ``links/0`` cells a read
+    will touch: those of ``cells`` (from :func:`link_cells_within`), or all."""
+    family = links_group_path(0)
+    if cells is not None:
+        return level_group._plan_on_arrays(
+            (f"{family}/{seg}", keys) for seg, keys in cells.items()
+        )
+    return link_read_plan(level_group, link_segment_keys(level_group, family))
 
 
 #: Most chunks :func:`link_cells_within` tests as Python tuples rather
@@ -8078,65 +8218,14 @@ def _link_segment_blobs(
     else:
         scale_src, scale_trg = _link_scales(level_group, delta, sid_ndim)
 
-    # Two passes: work out every segment's layout and cells first, so all
-    # of them are fetched in one batched prefetch rather than one read
-    # per cell -- on an object store, one round trip instead of one per
-    # cell.  ``cells`` scopes both passes; a cell ``link_fragments``
-    # narrows is range-read on its own instead, so it stays out of the
-    # prefetch, which would fetch it whole.
-    segments: list[tuple[Any, ...]] = []
-    for seg in (
-        list_link_offsets(level_group, delta) if cells is None else sorted(cells)
-    ):
-        arr_name = f"{family}/{seg}"
-        try:
-            offsets = parse_offsets(
-                seg, sid_ndim=sid_ndim, link_width=link_width,
-            )
-        except ValueError as e:
-            raise ArrayError(
-                f"{arr_name}: offsets segment {seg!r} does not match the "
-                f"family's sid_ndim={sid_ndim} link_width={link_width}: {e}"
-            ) from e
-        if not include_intra and is_intra(offsets):
-            continue
-        arr_meta = level_group.read_array_meta(arr_name) or {}
-        has_perm = bool(arr_meta.get(
-            "has_perm",
-            links_has_perm(
-                offsets, delta=delta, directed=directed, store=store,
-            ),
-        ))
-        ncols = (1 + link_width) if has_perm else link_width
-        flat = delta == 0 and is_intra(offsets)
-        cell_dtype = np.dtype(arr_meta.get("dtype", "int64"))
-
-        cell_keys = sorted(
-            level_group.list_chunks(arr_name) if cells is None else cells[seg]
-        )
-        ranged = (
-            {k for k in cell_keys if k in link_fragments}
-            if flat and link_fragments is not None else set()
-        )
-        segments.append((
-            arr_name, offsets, has_perm, ncols, flat, cell_dtype,
-            cell_keys, ranged,
-        ))
-
-    with _maybe_batched_reads(level_group, [
-        (seg_info[0], [k for k in seg_info[6] if k not in seg_info[7]])
-        for seg_info in segments
-        if any(k not in seg_info[7] for k in seg_info[6])
-    ]):
-        segment_rows = [
-            (seg_info, [
-                (cell_key, None if cell_key in seg_info[7]
-                 else level_group.read_bytes(seg_info[0], cell_key))
-                for cell_key in seg_info[6]
-            ])
-            for seg_info in segments
-        ]
-    return link_width, sid_ndim, scale_src, scale_trg, segment_rows
+    # A cell ``link_fragments`` narrows is range-read on its own instead of
+    # being fetched whole.
+    segments = _link_segment_layouts(
+        level_group, family, link_width=link_width, sid_ndim=sid_ndim, delta=delta,
+        directed=directed, store=store, include_intra=include_intra, cells=cells,
+        ranged=link_fragments if link_fragments is not None and delta == 0 else (),
+    )
+    return link_width, sid_ndim, scale_src, scale_trg, segments
 
 
 @_device_result
@@ -8199,13 +8288,12 @@ def read_link_arrays(
         ncols,
         flat,
         cell_dtype,
-        _keys,
-        ranged,
     ), blobs in segment_rows:
         cell_rows: list[npt.NDArray[np.int64]] = []
         cell_chunks: list[tuple[ChunkCoords, ...]] = []
         for cell_key, blob in blobs:
-            if cell_key in ranged:
+            if blob is None:
+                assert link_fragments is not None
                 rows_arr = _link_fragment_rows(
                     level_group, arr_name, cell_key, link_fragments[cell_key],
                     ncols=ncols, dtype=cell_dtype,
@@ -8289,8 +8377,6 @@ def read_link_rows(
         ncols,
         flat,
         cell_dtype,
-        _keys,
-        _ranged,
     ), blobs in segment_rows:
         for cell_key, blob in blobs:
             if not blob:
@@ -8570,6 +8656,13 @@ def _link_tuple_cell(
     return offsets, src, chunks, (link_width, sid_ndim, directed, store)
 
 
+def _links_array_of(level_group: Group, segment_path: str) -> str:
+    """The array whose cells hold a segment: its links array, or in a format
+    0.10 store the segment's own."""
+    split = level_group._split_segment(segment_path)
+    return segment_path if split is None else split[0]
+
+
 def read_links_for_tuple(
     level_group: Group,
     chunk_tuple: Sequence[ChunkCoords],
@@ -8599,7 +8692,7 @@ def read_links_for_tuple(
 
     full_name = links_path(delta, offsets)
     key = _chunk_key(src)
-    if not level_group.chunk_exists(full_name, key):
+    if not level_group.chunk_exists(_links_array_of(level_group, full_name), key):
         return []
     blob = level_group.read_bytes(full_name, key)
     if not blob:
@@ -8674,19 +8767,8 @@ def read_link_attributes(
     blocks: list[npt.NDArray] = []
     row_shape: tuple[int, ...] = ()
     out_dtype = np.dtype(dtype) if dtype is not None else np.dtype(np.float32)
-    segments = [
-        (f"{group_path}/{seg}", sorted(level_group.list_chunks(f"{group_path}/{seg}")))
-        for seg in list_link_attribute_offsets(level_group, attr_name, delta)
-    ]
-    # One batched prefetch for every cell of every segment, then decode.
-    with _maybe_batched_reads(level_group, [(n, k) for n, k in segments if k]):
-        fetched = [
-            (full_name, [(k, level_group.read_bytes(full_name, k)) for k in keys])
-            for full_name, keys in segments
-        ]
-    for full_name, blobs in fetched:
-        meta = level_group.read_array_meta(full_name) or {}
-        # ``dtype`` / ``row_shape`` come from each array's own meta — a
+    for _seg, meta, blobs in _link_segment_cells(level_group, group_path):
+        # ``dtype`` / ``row_shape`` come from the segment's metadata — a
         # bare byte blob is undecodable without them.
         out_dtype = (
             np.dtype(dtype) if dtype is not None else np.dtype(meta["dtype"])
@@ -8744,7 +8826,7 @@ def read_link_attributes_for_tuple(
     row_bytes = dtype.itemsize * row_size
 
     key = _chunk_key(src)
-    if not level_group.chunk_exists(full_name, key):
+    if not level_group.chunk_exists(_links_array_of(level_group, full_name), key):
         return (
             np.empty((0, *row_shape), dtype=dtype) if row_shape
             else np.empty((0,), dtype=dtype)
@@ -8796,7 +8878,7 @@ def _list_deltas_under(level_group: Group, group_path: str) -> list[int]:
     except Exception:
         return []
     deltas: list[int] = []
-    for name in sub:
+    for name in sub.child_names():
         try:
             deltas.append(parse_delta(name))
         except ValueError:

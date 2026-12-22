@@ -34,12 +34,14 @@ from zarr_vectors.constants import (
 from zarr_vectors.core import convention as _zvc
 from zarr_vectors.core.arrays import (
     _chunk_key,
-    _ensure_chunk_arrays,
+    _ensure_link_array,
+    _link_segment_cells,
     _parse_chunk_key,
     create_links_array,
     create_object_index_array,
     create_vertices_array,
     level_grid_layout,
+    link_segment_keys,
     list_link_offsets,
     object_shard_rows,
     open_write_session,
@@ -485,40 +487,29 @@ def _write_octree_links(level_group: Any, table: LeafTable, plan: _LinkPlan) -> 
     """File every link under its source leaf, in the array its ``(offset, Δ)`` names."""
     src = plan.src
     family = f"{LINKS}/0"
-    level_group.write_array_meta(family, {
-        "zv_array": "links_family", "level_delta": 0, "link_width": 2,
-        "directed": False, "store": "canonical", "sid_ndim": 3,
-        "num_links": int(len(src)), "num_physical_records": int(len(src)),
-        "octree_chunks": True,
-    })
-    if not len(src):
-        return 0
     groups = np.column_stack([plan.off, plan.dlt])
     seg_rows, seg_of = np.unique(groups, axis=0, return_inverse=True)
     seg_of = seg_of.reshape(-1)
-    wanted = []
-    for g in seg_rows.tolist():
-        seg = format_link_segment(g[:3], g[3])
-        wanted.append((f"{family}/{seg}", {
-            "zv_array": "links", "dtype": "int64", "offsets": [g[:3]],
-            "depth_deltas": [int(g[3])], "has_perm": False, "link_width": 2, "level_delta": 0,
-        }))
-    _ensure_chunk_arrays(level_group, wanted)
+    segments = [format_link_segment(g[:3], g[3]) for g in seg_rows.tolist()]
+    _ensure_link_array(level_group, family, {
+        "link_width": 2, "directed": False, "store": "canonical", "sid_ndim": 3,
+        "num_links": int(len(src)), "num_physical_records": int(len(src)),
+        "octree_chunks": True, "dtype": "int64",
+    }, {seg: {} for seg in segments})
     anchors = table.anchors()
-    for s, (path, _meta) in enumerate(wanted):
-        m = np.flatnonzero(seg_of == s)
-        order = m[np.argsort(src[m], kind="stable")]
-        leaves, starts = np.unique(src[order], return_index=True)
-        cells = []
-        for leaf, rows_idx in zip(leaves.tolist(), np.split(order, starts[1:])):
-            rows = np.column_stack([plan.r_src[rows_idx], plan.r_oth[rows_idx]]).astype(np.int64)
-            cells.append(
-                (
+    with level_group.segment_writes():
+        for s, seg in enumerate(segments):
+            m = np.flatnonzero(seg_of == s)
+            order = m[np.argsort(src[m], kind="stable")]
+            leaves, starts = np.unique(src[order], return_index=True)
+            cells = []
+            for leaf, rows_idx in zip(leaves.tolist(), np.split(order, starts[1:])):
+                rows = np.column_stack([plan.r_src[rows_idx], plan.r_oth[rows_idx]])
+                cells.append((
                     _chunk_key(tuple(anchors[leaf].tolist())),
-                    encode_ragged_blob([rows], np.dtype(np.int64)),
-                )
-            )
-        level_group.write_cells(path, cells)
+                    encode_ragged_blob([rows.astype(np.int64)], np.dtype(np.int64)),
+                ))
+            level_group.write_cells(f"{family}/{seg}", cells)
     return int(len(src))
 
 
@@ -530,38 +521,28 @@ def read_octree_link_cells(
     """Links filed under ``leaves`` (all when ``None``) as ``(src_leaf, src_row,
     other_leaf, other_row)``; ``other_leaf`` is ``-1`` where it is not stored."""
     family = f"{LINKS}/0"
-    segments = list_link_offsets(level_group, 0)
-    # Every segment's node in one gather.
-    level_group.prime_nodes([f"{family}/{seg}" for seg in segments])
     anchors = table.anchors()
     want = None if leaves is None else set(np.asarray(leaves, dtype=np.int64).tolist())
     anchor_leaf = {tuple(a): n for n, a in enumerate(anchors.tolist())}
-    plan, per_seg = [], []
-    for seg in segments:
-        path = f"{family}/{seg}"
-        present = level_group.list_chunks(path)
-        keys = [k for k in present if want is None or anchor_leaf.get(_parse_chunk_key(k)) in want]
-        if keys:
-            plan.append((path, keys))
-            per_seg.append((seg, path, keys))
+    cells = None if want is None else {
+        seg: [k for k in keys if anchor_leaf.get(_parse_chunk_key(k)) in want]
+        for seg, keys in link_segment_keys(level_group, family).items()
+    }
     out = ([], [], [], [])
-    with level_group.batched_reads(plan):
-        for seg, path, keys in per_seg:
-            off, dlt = parse_link_segment(seg)
-            intra = off == (0, 0, 0) and dlt == 0
-            for key in keys:
-                src = anchor_leaf[_parse_chunk_key(key)]
-                blocks = decode_ragged_blob(
-                    level_group.read_bytes(path, key), np.dtype(np.int64), ncols=2
-                )
-                if not blocks:
-                    continue
-                rows = np.concatenate([np.asarray(b).reshape(-1, 2) for b in blocks])
-                oth = src if intra else table.resolve(src, off, dlt)
-                out[0].append(np.full(len(rows), src, dtype=np.int64))
-                out[1].append(rows[:, 0])
-                out[2].append(np.full(len(rows), oth, dtype=np.int64))
-                out[3].append(rows[:, 1])
+    for seg, _meta, blobs in _link_segment_cells(level_group, family, cells=cells):
+        off, dlt = parse_link_segment(seg)
+        intra = off == (0, 0, 0) and dlt == 0
+        for key, blob in blobs:
+            src = anchor_leaf[_parse_chunk_key(key)]
+            blocks = decode_ragged_blob(blob, np.dtype(np.int64), ncols=2)
+            if not blocks:
+                continue
+            rows = np.concatenate([np.asarray(b).reshape(-1, 2) for b in blocks])
+            oth = src if intra else table.resolve(src, off, dlt)
+            out[0].append(np.full(len(rows), src, dtype=np.int64))
+            out[1].append(rows[:, 0])
+            out[2].append(np.full(len(rows), oth, dtype=np.int64))
+            out[3].append(rows[:, 1])
     if not out[0]:
         z = np.zeros(0, dtype=np.int64)
         return z, z, z, z

@@ -174,6 +174,8 @@ def _nest(flat: Mapping[str, Any]) -> dict[str, Any]:
         if k == CONVENTIONS_KEY or k == ZV_KEY or _is_foreign_key(k)
     }
     passthrough.pop(ZV_KEY, None)
+    if _PRESENCE in flat:
+        flat[_PRESENCE] = _encoded(_PRESENCE, flat[_PRESENCE])
     block = {"kind": tag_to_kind(str(tag)), **flat}
     return with_registration({**passthrough, ZV_KEY: block})
 
@@ -217,11 +219,37 @@ def _block(attrs: Mapping[str, Any]) -> Mapping[str, Any] | None:
 
 def get_field(attrs: Mapping[str, Any], key: str, default: Any = None) -> Any:
     """Read ``key`` from a node's Zarr Vectors block (or, for a node that
-    has none, from its top-level attributes)."""
+    has none, from its top-level attributes).
+
+    ``nonempty_chunks`` comes back as its list of chunk keys whichever way
+    it is stored (:mod:`zarr_vectors.core.presence`)."""
+    value = stored_field(attrs, key, default)
+    if key == _PRESENCE and isinstance(value, dict):
+        from zarr_vectors.core.presence import decode_presence
+
+        return decode_presence(value)
+    return value
+
+
+def stored_field(attrs: Mapping[str, Any], key: str, default: Any = None) -> Any:
+    """:func:`get_field` without decoding: the object the node holds."""
     block = _block(attrs)
     if block is not None:
         return block.get(key, default)
     return attrs.get(key, default)
+
+
+#: The field stored in a compressed form when long.
+_PRESENCE = "nonempty_chunks"
+
+
+def _encoded(key: str, value: Any) -> Any:
+    """``value`` as it is stored in field ``key``."""
+    if key != _PRESENCE or not isinstance(value, list):
+        return value
+    from zarr_vectors.core.presence import LIST_MAX, encode_presence
+
+    return encode_presence(value) if len(value) > LIST_MAX else value
 
 
 def has_field(attrs: Mapping[str, Any], key: str) -> bool:
@@ -233,6 +261,7 @@ def field_update(attrs: Mapping[str, Any], key: str, value: Any) -> dict[str, An
     """The top-level attribute update that sets one field: for a Zarr
     Vectors node, the whole rewritten block; otherwise ``{key: value}``.
     For callers that apply updates themselves (``update_attributes``)."""
+    value = _encoded(key, value)
     block = _block(attrs)
     if block is None:
         return {key: value}
@@ -243,6 +272,7 @@ def set_field(attrs: MutableMapping[str, Any], key: str, value: Any) -> None:
     """Set one field without disturbing the rest of the block.  ``attrs``
     is a zarr ``Attributes`` object or a dict; the whole block is written
     back in one assignment."""
+    value = _encoded(key, value)
     block = _block(attrs)
     if block is None:
         attrs[key] = value

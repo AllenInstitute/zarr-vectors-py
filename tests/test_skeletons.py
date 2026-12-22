@@ -112,7 +112,7 @@ class TestDirectedCrossChunk:
         links = [(((1, 0, 0), 0), ((0, 0, 0), 0))]
         write_skeleton_cross_chunk_links(lg, links, ndim=3)
 
-        # directed/store is family-wide, so it lives on the <delta> group.
+        # directed/store holds for every segment, so the array states it.
         meta = lg.read_array_meta(links_group_path(0))
         assert meta["directed"] is True
         out = read_cross_links(lg, delta=0)
@@ -123,7 +123,7 @@ class TestDirectedCrossChunk:
         # parent, filing the record at cell 0.0.0 under offsets "+1.0.0" —
         # the negative offset is the direction surviving on disk.
         # (``0.0.0``, the intra array, is pre-created empty by init.)
-        segments = lg[links_group_path(0)].children()
+        segments = lg.link_segments(links_group_path(0))
         assert "-1.0.0" in segments
         assert "+1.0.0" not in segments
         assert lg.chunk_exists(links_path(0, ((-1, 0, 0),)), "1.0.0")

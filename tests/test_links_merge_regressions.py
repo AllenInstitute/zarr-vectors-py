@@ -416,16 +416,17 @@ class TestLinesCrossChunkEndpointIndices:
             assert abs(pa[2] - pb[2]) < 1e-6, (pa, pb)
 
 
-def test_links_group_is_a_group_not_an_array() -> None:
-    # links/<delta> carries the family policy and holds one array per
-    # offsets segment.  _is_per_chunk_array must stay depth-aware, or
-    # _ensure_array_dir clobbers the group with an array.
+def test_link_families_are_per_chunk_arrays() -> None:
+    # links/<delta> is one array; a segment path names part of its cells.
+    # The namespace groups above it must not be taken for arrays.
     from zarr_vectors.core.arrays import _is_per_chunk_array
 
-    assert _is_per_chunk_array(links_group_path(0)) is False
+    assert _is_per_chunk_array(links_group_path(0)) is True
+    assert _is_per_chunk_array("links") is False
+    assert _is_per_chunk_array("link_attributes/w") is False
     assert _is_per_chunk_array(f"{links_group_path(0)}/0.0.0") is True
     assert _is_per_chunk_array(f"{links_group_path(-1)}/0.0.+1") is True
-    assert _is_per_chunk_array("link_attributes/w/0") is False
+    assert _is_per_chunk_array("link_attributes/w/0") is True
     assert _is_per_chunk_array("link_attributes/w/0/0.0.+1") is True
 
 

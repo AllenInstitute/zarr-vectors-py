@@ -49,7 +49,7 @@ from zarr_vectors.core.arrays import (
     create_object_index_array,
     create_vertices_array,
     link_cells_within,
-    list_link_offsets,
+    link_read_plan,
     read_chunk_vertices,
     read_link_rows,
     resolve_chunk_keys,
@@ -70,7 +70,6 @@ from zarr_vectors.core.metadata import (
     LevelMetadata,
     get_level_chunk_shape,
 )
-from zarr_vectors.core.paths import links_group_path
 from zarr_vectors.core.store import (
     FsGroup,
     _apply_out_of_bounds_policy,
@@ -826,24 +825,17 @@ def _read_graph(
         link_cells_within(level_group, chunk_keys, touching=is_tree)
         if scoped else None
     )
-    if link_cells is None:
-        link_cells = {
-            seg: level_group.list_chunks(f"{links_group_path(0)}/{seg}")
-            for seg in list_link_offsets(level_group, 0)
-        }
 
     # Prefetch every chunk (vertices, offsets) and the link cells in one
     # async gather.  Subsequent ``read_bytes`` calls below hit the cache
-    # instead of paying one round-trip per chunk.  ``links/0`` is a group
-    # of one array per offsets segment, and each array's cells are keyed
-    # by *source* chunk, which for the non-zero offsets is not the
-    # ``chunk_keys`` set.
+    # instead of paying one round-trip per chunk.  Link cells are keyed by
+    # *source* chunk, which is not the ``chunk_keys`` set.
     _chunk_key_strs = [".".join(str(c) for c in cc) for cc in chunk_keys]
     _prefetch_plan: list[tuple[str, list[str]]] = [
         (VERTICES, _chunk_key_strs),
         (VERTEX_FRAGMENTS, _chunk_key_strs),
         (LINK_FRAGMENTS, _chunk_key_strs),
-        *((f"{links_group_path(0)}/{seg}", keys) for seg, keys in link_cells.items()),
+        *link_read_plan(level_group, link_cells),
     ]
     _batched_reads_cm = level_group.batched_reads(_prefetch_plan)
     _batched_reads_cm.__enter__()

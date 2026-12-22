@@ -51,6 +51,8 @@ def supports(
     """
     if lay is not None and not lay.dtype.isnative:
         return None
+    if level_group._split_segment(name) is not None:
+        return None  # one segment of a packed links cell: taken apart on the host
     node = level_group._sharded_chunk_array(name)
     src = _fetch.cell_source(name, node)
     if src is None or (src.zstd and (not zstd or _codecs.nvcomp() is None)):

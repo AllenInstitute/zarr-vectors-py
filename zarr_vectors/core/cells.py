@@ -338,7 +338,7 @@ def read_cells(
     layouts: dict[str, _Layout] = {}
     for name in dict.fromkeys(arrays):
         kind = _kind_of(name)
-        if level_group._sharded_chunk_array(name) is None:
+        if level_group._cell_array(name) is None:
             if missing_arrays == "skip":
                 continue
             raise ArrayError(f"{name!r} does not exist at this level")
@@ -533,8 +533,9 @@ def _device_payloads(
         if src is None:
             if decode == "device":
                 raise ArrayError(
-                    f"{name!r} cannot be decoded on the device (its codecs or "
-                    f"store are not supported there, or nvCOMP is missing); "
+                    f"{name!r} cannot be decoded on the device (it is a segment "
+                    f"of a packed links array, its codecs or store are not "
+                    f"supported there, or nvCOMP is missing); "
                     f"use decode='auto' to decode it on the host"
                 )
             continue

@@ -96,4 +96,4 @@ def test_intra_chunk_mesh_writes_no_cross_chunk_links(tmp_path):
     # The faces are still stored — under the all-zero (intra) offsets,
     # which is what "no cross_chunk_links" means now.
     assert len(read_links(lvl, delta=0)) == 4
-    assert lvl[links_group_path(0)].children() == ["0.0.0_0.0.0"]
+    assert list(lvl.link_segments(links_group_path(0))) == ["0.0.0_0.0.0"]

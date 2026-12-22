@@ -113,12 +113,13 @@ class TestDeltaZero:
     def test_paths_have_delta_segment(self, tmp_path: Path) -> None:
         lg = _make_level_group(tmp_path)
         create_links_array(lg, link_width=2, delta=0, sid_ndim=3)
-        # <delta> sits between the family prefix and the <offsets> array;
-        # links/<delta> is a GROUP whose children are the offset arrays.
+        # links/<delta> is an array; the offsets below it name segments of
+        # its cells, not nodes.
         assert lg.array_exists(f"{LINKS}/0")
         assert lg.array_exists(links_group_path(0))
         assert lg.array_exists(links_path(0, intra_offsets(3, 2)))
-        assert lg[links_group_path(0)].children() == ["0.0.0"]
+        assert lg.standalone_array_exists(links_group_path(0))
+        assert list(lg.link_segments(links_group_path(0))) == ["0.0.0"]
 
 
 # ===================================================================
@@ -221,14 +222,13 @@ class TestLinkAttributes:
         create_link_attributes_array(
             lg, "weight", dtype="float32", delta=0, sid_ndim=3,
         )
-        # link_attributes/<name>/<delta> is a GROUP mirroring
-        # links/<delta>; its children are one array per offsets segment.
+        # link_attributes/<name>/<delta> is an array mirroring links/<delta>,
+        # with the same segments.
         assert lg.array_exists(link_attributes_group_path("weight", 0))
         assert lg.array_exists(
             link_attributes_path("weight", 0, intra_offsets(3, 2)),
         )
-        assert lg[link_attributes_group_path("weight", 0)].children() == \
-            ["0.0.0"]
+        assert list(lg.link_segments(link_attributes_group_path("weight", 0))) == ["0.0.0"]
 
 
 # ===================================================================
@@ -359,15 +359,11 @@ def _seed_simple_graph(tmp_path: Path) -> Path:
 
 
 def _delta_dirs(root, level: int, prefix: str = LINKS) -> set[str]:
-    """The ``<delta>`` segment names present under ``links/`` at a level.
-
-    ``links/<delta>`` is a group (its children are the offset arrays), so
-    plain iteration — which yields sub-groups only — sees them.
-    """
+    """The ``<delta>`` segment names present under ``links/`` at a level."""
     lg = get_resolution_level(root, level)
     if not lg.array_exists(prefix):
         return set()
-    return {name for name in lg[prefix]}
+    return set(lg[prefix].child_names())
 
 
 def _assert_deltas_match_listing(root, level: int) -> set[str]:

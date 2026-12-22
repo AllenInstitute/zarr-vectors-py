@@ -179,7 +179,7 @@ def test_cross_chunk_and_vertex_writes_keep_the_claim(store):
     root = open_store(str(path), mode="a")
     lg = get_resolution_level(root, 0)
     cross = next(
-        seg for seg in lg["links/0"].child_names()
+        seg for seg in lg.link_segments("links/0")
         if seg != format_offsets(intra_offsets(3, 3))
     )
     name = f"links/0/{cross}"

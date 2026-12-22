@@ -131,7 +131,7 @@ def test_to_octree_marks_every_per_chunk_array_and_to_uniform_removes_it(tmp_pat
               if json.loads(p.read_text()).get("node_type") == "array"
               and "octree_chunks" not in p.parts and "object_index" not in p.parts]
     names = {str(a.relative_to(level)) for a in arrays}
-    assert {"vertices", "vertex_fragments", "links/0/0.0.0"} <= names
+    assert {"vertices", "vertex_fragments", "links/0"} <= names
     for a in arrays:
         assert OCTREE_MARKER_CODEC in _cell_codecs(src, a.relative_to(level)), a
     # The reads are the uniform level's (the marker changes no bytes).
@@ -272,7 +272,7 @@ def test_shard_repackers_keep_the_marker(tmp_path, unshard):
     shard_store(src, shard_shape=4)
     if unshard:
         unshard_store(src)
-    for array in ("vertices", "vertex_fragments", "links/0/0.0.0"):
+    for array in ("vertices", "vertex_fragments", "links/0"):
         assert OCTREE_MARKER_CODEC in _cell_codecs(src, array), array
     got = read_graph(src)
     assert got["edge_count"] == want["edge_count"] and got["node_count"] == want["node_count"]

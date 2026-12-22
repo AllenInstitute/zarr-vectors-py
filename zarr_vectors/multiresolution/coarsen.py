@@ -1126,12 +1126,12 @@ def _cross_level_families(level_group) -> list[str]:
     """Paths of the level's ``links/±k`` and ``link_attributes/<n>/±k``."""
     out: list[str] = []
     if level_group.array_exists(LINKS):
-        out += [f"{LINKS}/{n}" for n in level_group[LINKS]
+        out += [f"{LINKS}/{n}" for n in level_group[LINKS].child_names()
                 if n[:1] in "+-"]
     if level_group.array_exists(LINK_ATTRIBUTES):
         for name in level_group[LINK_ATTRIBUTES]:
             fam = f"{LINK_ATTRIBUTES}/{name}"
-            out += [f"{fam}/{n}" for n in level_group[fam] if n[:1] in "+-"]
+            out += [f"{fam}/{n}" for n in level_group[fam].child_names() if n[:1] in "+-"]
     return out
 
 

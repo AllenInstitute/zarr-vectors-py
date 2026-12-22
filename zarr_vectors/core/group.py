@@ -10,12 +10,17 @@ shape is the level's chunk grid; a cell holds that chunk's byte blob:
 
     level/vertices                → vlen-bytes array, shape = chunk grid
     level/vertex_fragments        → likewise
-    level/links/<delta>/<offsets> → likewise (cell = the record's SOURCE chunk)
+    level/links/<delta>           → likewise (cell = the records' SOURCE chunk,
+                                    packed by neighbour offset)
+
+A path ``links/<delta>/<offsets>`` names one segment of a links cell
+(:mod:`zarr_vectors.core.link_cells`), not a node; the per-cell methods
+below accept it and read or replace just that segment.  In a format 0.10
+store it is an array of its own, and the same calls read that.
 
 Per-array metadata (the ``zv_array`` discriminator and friends) lives on
 the array node's own ``attributes`` block.  Group nodes remain for the
-containers above those arrays — ``links/<delta>``, attribute namespaces,
-``object_index`` — and carry family-wide metadata.
+containers above those arrays: attribute namespaces, ``object_index``.
 
 Public surface mirrors the legacy :class:`FsGroup` for back-compat:
 
@@ -62,6 +67,16 @@ from zarr_vectors.core._vlen import (
 from zarr_vectors.core._vlen import (
     region_to_bytes as _vlen_region_to_bytes,
 )
+from zarr_vectors.core.link_cells import (
+    LINK_CELL_ENCODING,
+    is_intra_segment,
+    is_link_array_path,
+    link_cell_spans,
+    merge_link_cell,
+    split_segment,
+    without_segments,
+)
+from zarr_vectors.core.presence import decode_presence, presence_coords
 from zarr_vectors.exceptions import ArrayError, ShardedPresenceError, StoreError
 
 # Where ``LevelMetadata`` lives on a level group's attrs.  Duplicated
@@ -289,7 +304,7 @@ class Group:
     # ``chunk_exists`` membership sets, keyed by array path and tied to
     # the exact manifest list they were built from.  See
     # :meth:`_presence_contains`.
-    _presence_sets: dict[str, tuple[list[str], frozenset[str] | None]] | None = None
+    _presence_sets: dict[str, tuple[Any, frozenset[str] | None]] | None = None
     # Active offline-read snapshot, or None for normal store-backed
     # reads.  When set, reads must not touch the store: a miss records
     # itself and raises rather than falling through to a synchronous GET.
@@ -298,6 +313,18 @@ class Group:
     # failure rather than a silent sync round-trip, which under Pyodide
     # is not merely slow but deadlocks the event loop.
     _offline: _OfflineSession | None = None
+    # ``{links array path: whether its cells are packed}``, so resolving a
+    # segment path costs one node lookup per array and handle.  See
+    # :meth:`_split_segment`.
+    _link_arrays: dict[str, bool] | None = None
+    # Segment writes held by an open :meth:`segment_writes` block:
+    # ``{array: {chunk_key: {segment: (data, record_presence)}}}``.
+    _pending_segments: dict[str, dict[str, dict[str, tuple[bytes, bool]]]] | None = None
+    # Links arrays created inside the open write block, whose cells are
+    # therefore known to be empty.
+    _new_link_arrays: set[str] | None = None
+    # Parsed directory of the last links cell read, with the cell itself.
+    _last_spans: tuple[bytes, dict[str, tuple[int, int]]] | None = None
 
     def __init__(self, zarr_group: zarr.Group) -> None:
         self._zarr = zarr_group
@@ -553,6 +580,10 @@ class Group:
             self._clear_fragments_tile()
         if _breaks_link_alignment(array_name):
             self._clear_link_fragments_aligned()
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            self._write_segment(*segment, [(chunk_key, data)], record_presence)
+            return
         sharded_arr = self._sharded_chunk_array(array_name)
         if sharded_arr is None:
             raise StoreError(
@@ -569,6 +600,8 @@ class Group:
             )
         index = _coord_to_index(coords, _grid_origin(sharded_arr))
         _check_coords_in_bounds(index, sharded_arr.shape, array_name)
+        if self._new_link_arrays and self._pending_writes is None:
+            self._new_link_arrays.discard(self._full_path(array_name))
         if self._shard_txn is not None:
             self._shard_txn.write_cells(array_name, [(chunk_key, bytes(data))])
             return
@@ -611,6 +644,9 @@ class Group:
             self._clear_fragments_tile()
         if _breaks_link_alignment(array_name):
             self._clear_link_fragments_aligned()
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            return self._write_segment(*segment, cells, record_presence)
         sharded_arr = self._sharded_chunk_array(array_name)
         if sharded_arr is None:
             raise StoreError(
@@ -619,6 +655,8 @@ class Group:
                 f"path. Per-chunk arrays must be allocated first (see "
                 f"arrays._ensure_array_dir / create_sharded_chunk_array)."
             )
+        if self._new_link_arrays and self._pending_writes is None:
+            self._new_link_arrays.discard(self._full_path(array_name))
         origin = _grid_origin(sharded_arr)
         shape = sharded_arr.shape
         pending = self._pending_writes
@@ -651,6 +689,347 @@ class Group:
                         sharded_arr, array_name, chunk_key, present=bool(data),
                     )
         return n
+
+    # ---------------- link segments ----------------
+    #
+    # ``links/<delta>/<offsets>`` and ``link_attributes/<name>/<delta>/
+    # <offsets>`` name one segment of every cell of the array above them
+    # (:mod:`zarr_vectors.core.link_cells`).  The per-cell methods of this
+    # class accept such a path and do the packing here, so a caller reads
+    # and writes a segment as if it were an array.
+
+    def _split_segment(self, path: str) -> tuple[str, str] | None:
+        """``(array path, segment)`` when ``path`` names a segment of a packed
+        links array, else ``None`` -- which includes a format 0.10 store,
+        where the path is an array itself."""
+        split = split_segment(path)
+        if split is None:
+            return None
+        known = self._link_arrays
+        if known is None:
+            known = self._link_arrays = {}
+        full = self._full_path(split[0])
+        packed = known.get(full)
+        if packed is None:
+            node = self._lookup_node(split[0])
+            if node is None:
+                return None
+            packed = isinstance(node, zarr.Array) and (
+                _zvc.get_field(node.attrs, "encoding") == LINK_CELL_ENCODING
+            )
+            known[full] = packed
+        return split if packed else None
+
+    def _cell_array(self, path: str) -> zarr.Array | None:
+        """The chunk array that holds ``path``'s cells: ``path`` itself, or for
+        a link segment the links array it is packed in."""
+        split = self._split_segment(path)
+        return self._sharded_chunk_array(path if split is None else split[0])
+
+    def link_segments(self, array_name: str) -> dict[str, dict[str, Any]]:
+        """The segments a packed links array declares, each with the metadata
+        fields in which it differs from the array."""
+        node = self._sharded_chunk_array(array_name)
+        found = None if node is None else _zvc.get_field(node.attrs, "segments")
+        return dict(found or {})
+
+    def _segment_meta(self, array_name: str, segment: str) -> dict[str, Any]:
+        """The metadata of one segment, in the shape format 0.10 stored on the
+        segment's own array.  Empty when the array does not declare it."""
+        own = self.link_segments(array_name).get(segment)
+        if own is None:
+            return {}
+        from zarr_vectors.core.arrays import link_segment_meta
+
+        return link_segment_meta(self.read_array_meta(array_name), segment, own)
+
+    def declare_link_segments(
+        self, array_name: str, segments: dict[str, dict[str, Any]],
+    ) -> None:
+        """Add ``segments`` to those a packed links array declares, in one
+        metadata write, or in none when they are declared already.
+
+        A segment's metadata is kept only where it differs from the array's;
+        a field the array does not have yet is set on the array."""
+        node = self._sharded_chunk_array(array_name)
+        if node is None:
+            raise StoreError(
+                f"{array_name!r} in {self._zarr.path or '<root>'} is not a links array"
+            )
+        from zarr_vectors.core.arrays import link_segment_fields
+
+        meta = self.read_array_meta(array_name)
+        before = {k: dict(v) for k, v in (meta.get("segments") or {}).items()}
+        known = {k: dict(v) for k, v in before.items()}
+        update: dict[str, Any] = {}
+        for name, fields in segments.items():
+            own = known.setdefault(name, {})
+            for key, value in link_segment_fields(fields).items():
+                if key not in meta and key not in update:
+                    update[key] = value
+                if {**meta, **update}[key] == value:
+                    own.pop(key, None)
+                else:
+                    own[key] = value
+        # What every segment says is the array's to say.
+        for key in set().union(*known.values()) if known else ():
+            values = [own.get(key, _ABSENT) for own in known.values()]
+            if values[0] is not _ABSENT and all(v == values[0] for v in values):
+                update[key] = values[0]
+                for own in known.values():
+                    del own[key]
+        if known != before:
+            update["segments"] = known
+        if update:
+            _merge_attributes(node, _json_safe(update))
+
+    def _write_segment(
+        self, array_name: str, segment: str,
+        cells: Iterable[tuple[str, bytes]], record_presence: bool,
+    ) -> int:
+        """Write one segment of the given cells, keeping their other segments.
+        An empty payload removes the segment from its cell."""
+        if segment not in self.link_segments(array_name):
+            raise StoreError(
+                f"Cannot write to {array_name}/{segment} in "
+                f"{self._zarr.path or '<root>'}: the array does not declare that "
+                f"segment. Declare it first (see arrays.create_links_array)."
+            )
+        arr = self._sharded_chunk_array(array_name)
+        assert arr is not None
+        origin, shape = _grid_origin(arr), arr.shape
+        path = f"{array_name}/{segment}"
+        held = self._pending_segments
+        target = held if held is not None else {}
+        n = 0
+        for chunk_key, data in cells:
+            coords = _parse_chunk_coords(chunk_key)
+            if coords is None:
+                raise StoreError(
+                    f"Cannot write to array {array_name!r}: "
+                    f"chunk_key {chunk_key!r} is not a coord tuple"
+                )
+            _check_coords_in_bounds(_coord_to_index(coords, origin), shape, array_name)
+            n += 1
+            if self._pending_writes is not None:
+                self._pending_writes.append((path, chunk_key, bytes(data), record_presence))
+                continue
+            target.setdefault(array_name, {}).setdefault(chunk_key, {})[segment] = (
+                bytes(data), record_presence,
+            )
+        if held is None and target:
+            self._flush_segments(target)
+        return n
+
+    @contextmanager
+    def segment_writes(self) -> Iterator[None]:
+        """Hold segment writes inside the block and write each links cell once
+        on exit.
+
+        A segment written on its own reads its cell, replaces the segment and
+        writes the cell back; a writer that fills a cell segment by segment
+        would do that once per segment.  Inside :meth:`batched_writes`, or a
+        block of this kind, the outer block already does this.  Nothing is
+        written when the block raises.
+        """
+        if self._pending_writes is not None or self._pending_segments is not None:
+            yield
+            return
+        self._pending_segments = {}
+        self._new_link_arrays = set()
+        try:
+            yield
+            held, self._pending_segments = self._pending_segments, None
+            self._flush_segments(held)
+        finally:
+            self._pending_segments = None
+            self._new_link_arrays = None
+
+    def _merged_link_cells(
+        self, array_name: str, cells: dict[str, dict[str, tuple[bytes, bool]]],
+        queued: dict[str, bytes] | None = None,
+    ) -> list[tuple[str, bytes, bool]]:
+        """``(chunk_key, cell, record_presence)`` with the segments in ``cells``
+        merged into the cell as ``queued``, an open shard transaction or the
+        store holds it."""
+        current: dict[str, bytes] = dict(queued or {})
+        if self._full_path(array_name) not in (self._new_link_arrays or ()):
+            txn, ask = self._shard_txn, []
+            for key in cells:
+                if key in current:
+                    continue
+                staged = None if txn is None else txn.lookup(array_name, key)
+                if staged is None:
+                    ask.append(key)
+                else:
+                    current[key] = staged
+            if ask:
+                from zarr_vectors.core._batch_reader import flush_prefetch
+
+                found = flush_prefetch(
+                    self._zarr, [(array_name, ask)],
+                    {array_name: self._sharded_chunk_array(array_name)},
+                )
+                current.update({key: data for (_name, key), data in found.items()})
+        return [
+            (
+                key,
+                merge_link_cell(
+                    current.get(key, b""), {s: data for s, (data, _) in segs.items()},
+                ),
+                any(record for _, record in segs.values()),
+            )
+            for key, segs in cells.items()
+        ]
+
+    def _flush_segments(
+        self, held: dict[str, dict[str, dict[str, tuple[bytes, bool]]]],
+    ) -> None:
+        """Merge held segment writes into their cells and write those."""
+        batch: list[tuple[str, str, bytes, bool]] = []
+        for array_name, cells in held.items():
+            merged = self._merged_link_cells(array_name, cells)
+            if self._shard_txn is not None:
+                self._shard_txn.write_cells(array_name, [(k, d) for k, d, _ in merged])
+                continue
+            for key, data, record in merged:
+                if record and self._pending_presence is not None:
+                    self._pending_presence.append((array_name, key, bool(data)))
+                    record = False
+                batch.append((array_name, key, data, record))
+        if not batch:
+            return
+        from zarr_vectors.core._batch_writer import flush_batch
+
+        flush_batch(self._zarr, batch)
+        for array_name in held:
+            self._drop_cached(array_name)
+
+    def _fold_segments(
+        self, pending: list[tuple[str, str, bytes, bool]],
+    ) -> list[tuple[str, str, bytes, bool]]:
+        """A queue of cell writes with every segment write folded into a write
+        of its whole links cell."""
+        if not any(self._split_segment(name) for name in {item[0] for item in pending}):
+            return pending
+        out: list[tuple[str, str, bytes, bool]] = []
+        held: dict[str, dict[str, dict[str, tuple[bytes, bool]]]] = {}
+        whole: dict[str, dict[str, tuple[bytes, bool]]] = {}
+        for name, key, data, record in pending:
+            split = self._split_segment(name)
+            if split is not None:
+                held.setdefault(split[0], {}).setdefault(key, {})[split[1]] = (data, record)
+            elif is_link_array_path(name):
+                # A whole cell replaces what was queued for it.
+                whole.setdefault(name, {})[key] = (data, record)
+                held.get(name, {}).pop(key, None)
+            else:
+                out.append((name, key, data, record))
+        for name, cells in whole.items():
+            touched = held.get(name, {})
+            out += [(name, k, d, r) for k, (d, r) in cells.items() if k not in touched]
+        for name, cells in held.items():
+            queued = whole.get(name, {})
+            out += [
+                (name, key, data, record or (key in queued and queued[key][1]))
+                for key, data, record in self._merged_link_cells(
+                    name, cells, {k: d for k, (d, _) in queued.items()},
+                )
+            ]
+        return out
+
+    def _drop_cached(self, array_name: str) -> None:
+        """Forget what this handle cached about one array's node and presence."""
+        full = self._full_path(array_name)
+        for cache in (self._node_cache, self._listing_cache):
+            if cache:
+                for key in [k for k in cache if k == full or k.startswith(f"{full}/")]:
+                    del cache[key]
+
+    def _spans(self, cell: bytes) -> dict[str, tuple[int, int]]:
+        """:func:`link_cell_spans`, kept for the last cell: a reader asks one
+        cell for several segments."""
+        last = self._last_spans
+        if last is not None and last[0] is cell:
+            return last[1]
+        spans = link_cell_spans(cell)
+        self._last_spans = (cell, spans)
+        return spans
+
+    def _read_segment(self, array_name: str, segment: str, chunk_key: str) -> bytes:
+        held = self._pending_segments
+        if held:
+            hit = held.get(array_name, {}).get(chunk_key, {}).get(segment)
+            if hit is not None:
+                return hit[0]
+        cell = self.read_bytes(array_name, chunk_key)
+        span = self._spans(cell).get(segment)
+        return b"" if span is None else cell[span[0]:span[1]]
+
+    def _segment_listings(self, array_name: str) -> dict[str, list[str]]:
+        """``{segment: [chunk_key, ...]}``: which cells hold each segment.  Only
+        the cells say so, so this reads every cell of the array."""
+        out: dict[str, list[str]] = {s: [] for s in self.link_segments(array_name)}
+        keys = self.list_chunks(array_name)
+        if self._prefetch_cache is None and self._offline is None and keys:
+            from zarr_vectors.core._batch_reader import flush_prefetch
+
+            found = flush_prefetch(
+                self._zarr, [(array_name, keys)],
+                {array_name: self._sharded_chunk_array(array_name)},
+            )
+            cells = ((k, found.get((array_name, k), b"")) for k in keys)
+        else:
+            cells = ((k, self.read_bytes(array_name, k)) for k in keys)
+        for key, cell in cells:
+            for segment in link_cell_spans(cell):
+                out.setdefault(segment, []).append(key)
+        return out
+
+    def drop_link_segments(self, array_name: str, segments: Iterable[str]) -> None:
+        """Remove ``segments`` from a packed links array: from every cell that
+        holds them, then from the array's metadata."""
+        self._refuse_octree_write("deleting segments of", array_name)
+        declared = self.link_segments(array_name)
+        gone = [s for s in dict.fromkeys(segments) if s in declared]
+        if not gone:
+            return
+        arr = self._sharded_chunk_array(array_name)
+        assert arr is not None
+        from zarr_vectors.core._batch_reader import flush_prefetch
+        from zarr_vectors.core._batch_writer import flush_batch
+
+        # The recorded presence may lag the cells, so ask the store too.
+        keys = set(self.list_chunks(array_name))
+        if getattr(self._zarr.store, "supports_listing", True):
+            keys.update(self._presence_from_store(array_name, arr, verify=False))
+        found = flush_prefetch(self._zarr, [(array_name, sorted(keys))], {array_name: arr})
+        batch = []
+        for (_name, key), cell in found.items():
+            kept = without_segments(cell, gone)
+            if kept is not cell:
+                batch.append((array_name, key, kept, True))
+        if batch:
+            flush_batch(self._zarr, batch)
+            self._drop_cached(array_name)
+        node = self._sharded_chunk_array(array_name)
+        assert node is not None
+        _merge_attributes(node, {
+            "segments": {s: m for s, m in declared.items() if s not in gone},
+        })
+
+    def _plan_on_arrays(
+        self, plan: Iterable[tuple[str, Sequence[str]]],
+    ) -> list[tuple[str, list[str]]]:
+        """A prefetch plan with link segments replaced by the arrays that hold
+        them, each cell named once."""
+        merged: dict[str, dict[str, None]] = {}
+        for name, keys in plan:
+            split = self._split_segment(name)
+            merged.setdefault(name if split is None else split[0], {}).update(
+                dict.fromkeys(keys)
+            )
+        return [(name, list(keys)) for name, keys in merged.items()]
 
     @contextmanager
     def batched_reads(
@@ -698,6 +1077,7 @@ class Group:
         """
         if self._prefetch_cache is not None:
             raise StoreError("batched_reads() does not support nesting")
+        plan = self._plan_on_arrays(plan)
         if self._offline is not None:
             # Under offline_reads (the async prime-and-replay path used by
             # aio.read_async and the engine), the chunks this plan would
@@ -1048,6 +1428,7 @@ class Group:
         # handles are dropped rather than left to go stale.  See
         # :meth:`_lookup_node`.
         self._node_cache = {}
+        self._new_link_arrays = set()
         from zarr_vectors.core._durable import fsyncs
 
         fsyncs(durable)  # reject a bad value before the block runs
@@ -1057,6 +1438,8 @@ class Group:
             pending_metas = self._pending_array_metas
             self._pending_writes = None
             self._pending_array_metas = None
+            if pending_writes:
+                pending_writes = self._fold_segments(pending_writes)
             if pending_writes or pending_metas:
                 # Lazy import to avoid pulling the asyncio/zarr-sync
                 # machinery into the import path of every Group caller.
@@ -1075,6 +1458,7 @@ class Group:
             self._pending_writes = None
             self._pending_array_metas = None
             self._active_codecs = None
+            self._new_link_arrays = None
             # Drop the cached handles with the block that made them: the
             # flush above stamps ``nonempty_chunks`` through its own
             # freshly-resolved nodes, so anything held here is stale the
@@ -1113,6 +1497,9 @@ class Group:
                 "(defer_presence): nonempty_chunks is shared by every cell, so "
                 "stamping it would race with every other task"
             )
+        if arrays is not None:
+            # A link segment is owned with the array it is packed in.
+            arrays = [name for name, _ in self._plan_on_arrays((a, ()) for a in arrays)]
         txn = ShardTransaction(
             self, shard_coords, arrays=arrays, mode=mode, durable=durable,
             io_threads=io_threads, prefetch=prefetch,
@@ -1307,6 +1694,9 @@ class Group:
         if source is not None:
             resolver, s, spatial = source
             return resolver.read_bytes(s, array_name, spatial)
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            return self._read_segment(*segment, chunk_key)
         # Inside a shard transaction its own cells come from it: written
         # ones as written, and under "replace" unwritten ones as empty.
         if self._shard_txn is not None:
@@ -1374,6 +1764,12 @@ class Group:
         start, stop = int(start), int(stop)
         if stop <= start:
             return b""
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            if not is_intra_segment(segment[1]):
+                return self.read_bytes(array_name, chunk_key)[start:stop]
+            # The segment of links inside the chunk starts at byte 0.
+            array_name = segment[0]
         # Another store's cell (chunk_sources) or one staged in a shard
         # transaction is not at this store's byte offsets: read_bytes
         # resolves both, so slice what it returns.
@@ -1424,14 +1820,20 @@ class Group:
             plan: dict[str, list[str]] = {}
             for array_name, chunk_key, _start, _stop in requests:
                 plan.setdefault(array_name, []).append(chunk_key)
-            self._record_planned_misses(list(plan.items()))
+            self._record_planned_misses(self._plan_on_arrays(plan.items()))
             yield
             return
         from zarr_vectors.core._batch_reader import RangeRequest
 
-        self._range_cache = self._fetch_ranges([
-            RangeRequest(a, k, int(s), int(e)) for a, k, s, e in requests
-        ])
+        ranges = []
+        for a, k, s, e in requests:
+            segment = self._split_segment(a)
+            if segment is not None:
+                if not is_intra_segment(segment[1]):
+                    continue  # read_cell_range reads its cell whole
+                a = segment[0]
+            ranges.append(RangeRequest(a, k, int(s), int(e)))
+        self._range_cache = self._fetch_ranges(ranges)
         try:
             yield
         finally:
@@ -1449,6 +1851,11 @@ class Group:
         """
         if self._offline is not None:
             return False
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            if not is_intra_segment(segment[1]):
+                return False
+            array_name = segment[0]
         from zarr_vectors.core._batch_reader import (
             _is_icechunk_store,
             _range_layout,
@@ -1471,6 +1878,11 @@ class Group:
         )
 
     def chunk_exists(self, array_name: str, chunk_key: str) -> bool:
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            return self.chunk_exists(segment[0], chunk_key) and bool(
+                self._read_segment(*segment, chunk_key)
+            )
         if self._shard_txn is not None:
             staged = self._shard_txn.lookup(array_name, chunk_key)
             if staged is not None:
@@ -1478,7 +1890,7 @@ class Group:
         sharded_arr = self._sharded_chunk_array(array_name)
         if sharded_arr is None:
             return False
-        present = _zvc.get_field(sharded_arr.attrs, _NONEMPTY_CHUNKS_ATTR)
+        present = _zvc.stored_field(sharded_arr.attrs, _NONEMPTY_CHUNKS_ATTR)
         if present is not None:
             return self._presence_contains(array_name, present, chunk_key)
         # Fall back to inspecting the cell — slow path used when the
@@ -1511,23 +1923,25 @@ class Group:
         return self._presence_from_store(array_name, arr, verify=False)
 
     def _presence_contains(
-        self, array_name: str, present: list[str], chunk_key: str,
+        self, array_name: str, present: list[str] | dict[str, Any], chunk_key: str,
     ) -> bool:
-        """``chunk_key in present``; builds a set on the second sighting of
-        the same list object (stamps always assign a new list, so identity
-        is an exact staleness test).  Not bisected: foreign writers may
-        not sort."""
+        """Whether the stored presence ``present`` names ``chunk_key``.
+
+        Builds a set on the second sighting of the same list object, and at
+        once for the compressed form (stamps always assign a new object, so
+        identity is an exact staleness test).  Not bisected: foreign writers
+        may not sort."""
         cache = self._presence_sets
         if cache is None:
             cache = self._presence_sets = {}
         key = self._full_path(array_name)
         hit = cache.get(key)
-        if hit is None or hit[0] is not present:
+        if (hit is None or hit[0] is not present) and not isinstance(present, dict):
             cache[key] = (present, None)
             return chunk_key in present
-        members = hit[1]
+        members = hit[1] if hit is not None and hit[0] is present else None
         if members is None:
-            members = frozenset(present)
+            members = frozenset(decode_presence(present))
             cache[key] = (present, members)
         return chunk_key in members
 
@@ -1550,13 +1964,27 @@ class Group:
             hit = cache.get(key)
             if hit is not None:
                 return hit
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            found = {
+                s: _ChunkListing(keys)
+                for s, keys in self._segment_listings(segment[0]).items()
+            }
+            if cache is not None:
+                cache.update({
+                    self._full_path(f"{segment[0]}/{s}"): v for s, v in found.items()
+                })
+            return found.get(segment[1]) or _ChunkListing([])
         arr = self._sharded_chunk_array(array_name)
         present = (
-            _zvc.get_field(arr.attrs, _NONEMPTY_CHUNKS_ATTR) if arr is not None else None
+            _zvc.stored_field(arr.attrs, _NONEMPTY_CHUNKS_ATTR) if arr is not None else None
         )
         if present is None and arr is not None:
             present = self._derived_listing(array_name, arr)
-        listing = _ChunkListing(sorted(present) if present else [])
+        if isinstance(present, dict):
+            listing = _ChunkListing(coords=presence_coords(present))
+        else:
+            listing = _ChunkListing(sorted(present) if present else [])
         if cache is not None:
             cache[key] = listing
         return listing
@@ -1641,6 +2069,9 @@ class Group:
         """
         from zarr_vectors.core._batch_reader import _direct_spec
 
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            array_name = segment[0]
         cache = self._spec_cache
         if cache is None:
             return _direct_spec(
@@ -1667,7 +2098,7 @@ class Group:
 
         ``None`` when the path holds no chunk array.
         """
-        arr = self._sharded_chunk_array(array_name)
+        arr = self._cell_array(array_name)
         if arr is None:
             return None
         return _grid_origin(arr), tuple(int(s) for s in arr.shape)
@@ -1676,6 +2107,10 @@ class Group:
 
     def write_array_meta(self, array_name: str, meta: dict[str, Any]) -> None:
         self._refuse_octree_write("writing the metadata of", array_name)
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            self.declare_link_segments(segment[0], {segment[1]: _json_safe(meta)})
+            return
         # An existing chunk array takes its metadata directly on its own
         # ``attrs`` (the Zarr-spec location for per-array user metadata).
         # Checked BEFORE the batched queue, so a chunk array never routes
@@ -1684,8 +2119,8 @@ class Group:
         if sharded_arr is not None:
             _merge_attributes(sharded_arr, _json_safe(meta))
             return
-        # Otherwise ``array_name`` is a group — a ``links/<delta>``
-        # family, an attribute namespace, ``object_index``.  Batched-write
+        # Otherwise ``array_name`` is a group: an attribute namespace,
+        # ``object_index``.  Batched-write
         # mode (see :meth:`batched_writes`): queue the full ``zarr.json``
         # content so it flushes in the gather instead of paying a sync
         # ``require_group + attrs.update`` (2-3 round-trips each on
@@ -1701,12 +2136,18 @@ class Group:
         _merge_attributes(arr_group, _json_safe(meta))
 
     def read_array_meta(self, array_name: str) -> dict[str, Any]:
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            return self._segment_meta(*segment)
         node = self._lookup_node(array_name)
         if not isinstance(node, (zarr.Group, zarr.Array)):
             return {}
         return _zvc.unwrap_array_meta(node.attrs)
 
     def array_exists(self, array_name: str) -> bool:
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            return segment[1] in self.link_segments(segment[0])
         return isinstance(
             self._lookup_node(array_name), (zarr.Group, zarr.Array)
         )
@@ -2111,6 +2552,11 @@ class Group:
                 f"rank {ndim} for array {array_name!r}"
             )
 
+        if self._split_segment(array_name) is not None:
+            raise StoreError(
+                f"{array_name!r} is a segment of a links array, not an array; "
+                f"create it with arrays.create_links_array"
+            )
         parent_path, _, leaf = array_name.rpartition("/")
         parent = (
             self._zarr.require_group(parent_path) if parent_path else self._zarr
@@ -2161,6 +2607,8 @@ class Group:
         # the ``zarr.json`` we have in hand.
         if self._node_cache is not None:
             self._node_cache[self._full_path(array_name)] = arr
+        if self._new_link_arrays is not None:
+            self._new_link_arrays.add(self._full_path(array_name))
 
     def _store_octree(self) -> dict[str, Any] | None:
         """The store's octree marker (root ``zarr_vectors.octree_sharding``) or None
@@ -2440,6 +2888,13 @@ class Group:
         """
         full = self._full_path(path)
         prefix = f"{full}/"
+        if self._link_arrays:
+            for key in [k for k in self._link_arrays if k == full or k.startswith(prefix)]:
+                del self._link_arrays[key]
+        if self._new_link_arrays:
+            self._new_link_arrays -= {
+                k for k in self._new_link_arrays if k == full or k.startswith(prefix)
+            }
         # The id table is a node like any other, so a write that
         # replaces it must drop the lookup built from it.
         self._object_id_lookup_cache = None
@@ -2503,6 +2958,9 @@ class Group:
         Returns the sorted keys now recorded; raises :class:`StoreError`
         if ``array_name`` is not a chunk array.
         """
+        segment = self._split_segment(array_name)
+        if segment is not None:
+            array_name = segment[0]
         arr = self._sharded_chunk_array(array_name)
         if arr is None:
             raise StoreError(
@@ -2674,12 +3132,15 @@ class Group:
         return self._require_array_node(path).fill_value
 
     def standalone_array_exists(self, path: str) -> bool:
-        """``True`` when ``path`` points at a Zarr array (not a group).
+        """``True`` when ``path`` points at a Zarr array (not a group), or
+        names a segment a packed links array declares.
 
         Counterpart to :meth:`array_exists`, which reports ``True`` for
-        either node type — so it also answers "does this family group
-        exist" for a path like ``links/<delta>``.
+        either node type.
         """
+        segment = self._split_segment(path)
+        if segment is not None:
+            return segment[1] in self.link_segments(segment[0])
         return isinstance(self._lookup_node(path), zarr.Array)
 
     def _require_array_node(self, path: str) -> zarr.Array:
@@ -2707,6 +3168,10 @@ class Group:
 
     def delete_subtree(self, name: str) -> None:
         self._refuse_octree_write("deleting", name)
+        segment = self._split_segment(name)
+        if segment is not None:
+            self.drop_link_segments(segment[0], [segment[1]])
+            return
         self._invalidate_node(name)
         if name in self._zarr:
             del self._zarr[name]
@@ -2986,14 +3451,27 @@ class _ChunkListing:
     resolves a bounding box never builds the spatial index.
     """
 
-    __slots__ = ("keys", "_coords", "_present", "_by_spatial", "_by_spatial_nd")
+    __slots__ = ("_keys", "_coords", "_present", "_by_spatial", "_by_spatial_nd")
 
-    def __init__(self, keys: list[str]) -> None:
-        self.keys = keys
-        self._coords: list[tuple[int, ...]] | None = None
+    def __init__(
+        self, keys: list[str] | None = None, *, coords: np.ndarray | None = None,
+    ) -> None:
+        """From sorted ``keys``, or from ``coords`` ``(n, D)`` in C order."""
+        self._keys = keys
+        self._coords: list[tuple[int, ...]] | None = (
+            None if coords is None else list(map(tuple, coords.tolist()))
+        )
         self._present: frozenset[tuple[int, ...]] | None = None
         self._by_spatial: dict[tuple[int, ...], list[tuple[int, ...]]] | None = None
         self._by_spatial_nd: int | None = None
+
+    @property
+    def keys(self) -> list[str]:
+        """The dotted chunk keys, sorted as strings."""
+        if self._keys is None:
+            assert self._coords is not None
+            self._keys = sorted(map(_format_chunk_key, self._coords))
+        return self._keys
 
     def coords(self) -> list[tuple[int, ...]]:
         """The keys parsed to coordinate tuples, in numeric order.
