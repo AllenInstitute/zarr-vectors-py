@@ -42,7 +42,6 @@ from typing import Any, Literal, NamedTuple
 import numpy as np
 import zarr
 from zarr.codecs import VLenBytesCodec
-from zarr.errors import UnstableSpecificationWarning
 from zarr.storage import LocalStore
 
 from zarr_vectors.constants import (
@@ -61,6 +60,11 @@ from zarr_vectors.core._vlen import (
 )
 from zarr_vectors.core._vlen import (
     region_to_bytes as _vlen_region_to_bytes,
+)
+from zarr_vectors.core._zarr_compat import (
+    UnstableSpecificationWarning,
+    async_group,
+    quiet_unstable_dtype,
 )
 from zarr_vectors.exceptions import ArrayError, ShardedPresenceError, StoreError
 
@@ -476,7 +480,7 @@ class Group:
             except (FileNotFoundError, NotADirectoryError):
                 return []
             return sorted(n for n in names if n != "zarr.json")
-        from zarr.core.sync import sync
+        from zarr_vectors.core._zarr_compat import sync
 
         prefix = f"{store_path.path}/" if store_path.path else ""
 
@@ -874,12 +878,11 @@ class Group:
             pass
         except Exception:
             return
-        from zarr.core.sync import sync
-
+        from zarr_vectors.core._zarr_compat import sync
         from zarr_vectors.core.aio import _resolve_nodes
 
         try:
-            resolved = sync(_resolve_nodes(self._zarr._async_group, missing))
+            resolved = sync(_resolve_nodes(async_group(self._zarr), missing))
         except Exception:
             # Priming is an optimisation; a failure here must not fail
             # the read.  Every path falls back to its own lookup.
@@ -2205,7 +2208,7 @@ class Group:
         """
         import asyncio
 
-        from zarr.core.sync import sync
+        from zarr_vectors.core._zarr_compat import sync
 
         if not arrays:
             return
@@ -2254,8 +2257,7 @@ class Group:
         # family of 1,700 arrays was twelve seconds.
         import dataclasses
 
-        from zarr.core.array import AsyncArray
-        from zarr.core.buffer import default_buffer_prototype
+        from zarr_vectors.core._zarr_compat import AsyncArray, default_buffer_prototype
 
         first_name, first_attributes = arrays[0]
         with warnings.catch_warnings():
@@ -2279,7 +2281,8 @@ class Group:
                 )
                 store_path = self._zarr.store_path / array_name
                 key = f"{store_path.path}/zarr.json" if store_path.path else "zarr.json"
-                puts.append((key, meta.to_buffer_dict(prototype)["zarr.json"]))
+                with quiet_unstable_dtype():
+                    puts.append((key, meta.to_buffer_dict(prototype)["zarr.json"]))
                 handles.append((
                     array_name,
                     zarr.Array(AsyncArray(metadata=meta, store_path=store_path)),
@@ -2576,7 +2579,7 @@ class Group:
         """Whether ``array_name`` has any chunk object on disk, asked of the
         store because ``nonempty_chunks`` may under-report.  Stops at the
         first key."""
-        from zarr.core.sync import sync
+        from zarr_vectors.core._zarr_compat import sync
 
         base = self._zarr.path.strip("/")
         prefix = f"{base}/{array_name}/c/" if base else f"{array_name}/c/"
@@ -2954,7 +2957,7 @@ async def _collect_store_prefix(store: Any, prefix: str) -> list[str]:
 
 def _list_store_prefix(store: Any, prefix: str) -> list[str]:
     """List every stored key under the cell prefix ``<array>/c/``."""
-    from zarr.core.sync import sync
+    from zarr_vectors.core._zarr_compat import sync
 
     return sync(_collect_store_prefix(store, prefix))
 
@@ -3170,7 +3173,9 @@ def _merge_attributes(node: zarr.Array | zarr.Group, attrs: dict[str, Any]) -> N
         return
     current = dict(node.attrs)
     if "zv_array" in attrs or _zvc.is_array_block(current.get(_zvc.ZV_KEY)):
-        node.attrs.put(_zvc.wrap_array_meta(attrs, existing=current))
+        # Rewriting a cell array's zarr.json re-serialises its data type.
+        with quiet_unstable_dtype():
+            node.attrs.put(_zvc.wrap_array_meta(attrs, existing=current))
         return
     node.update_attributes(attrs)
 

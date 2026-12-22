@@ -48,11 +48,11 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 import zarr
-from zarr.core.sync import sync
 
 from zarr_vectors._engine.plan import ReadPlan, RowRequest
 from zarr_vectors._engine.snapshot import Snapshot
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._zarr_compat import async_group, sync
 from zarr_vectors.core.group import _ABSENT, Group
 
 
@@ -249,7 +249,7 @@ class GroupFetcher:
                 f"base and silently fetch nothing."
             )
         self._root = root
-        self._async_root = root._zarr._async_group
+        self._async_root = async_group(root._zarr)
         self.capabilities = (
             capabilities if capabilities is not None
             else _detect_capabilities(root._zarr.store)
@@ -359,7 +359,7 @@ class AsyncFetcher:
         self, root: Group, *, capabilities: Capabilities | None = None,
     ) -> None:
         self._root = root
-        self._async_root = root._zarr._async_group
+        self._async_root = async_group(root._zarr)
         self.capabilities = (
             capabilities if capabilities is not None
             else _detect_capabilities(root._zarr.store)

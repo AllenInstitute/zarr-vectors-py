@@ -520,7 +520,7 @@ def _repack_rows(level_group: Group, path: str, arr: Any, shards: Any) -> None:
     import math
     import warnings
 
-    from zarr.errors import UnstableSpecificationWarning
+    from zarr_vectors.core._zarr_compat import UnstableSpecificationWarning
 
     parent_path, _, leaf = path.rpartition("/")
     parent = level_group.zarr_group[parent_path] if parent_path else level_group.zarr_group
@@ -556,9 +556,9 @@ def _replace_array(level_group: Group, parent: Any, leaf: str, tmp_leaf: str) ->
     """Put ``parent/tmp_leaf`` where ``parent/leaf`` was."""
     import os
 
-    from zarr.core.buffer import default_buffer_prototype
-    from zarr.core.sync import sync
     from zarr.storage import LocalStore
+
+    from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 
     store = level_group.zarr_group.store
     base = parent.path.strip("/")
@@ -790,9 +790,9 @@ def _swap_in_octree_copy(level: Group, scratch: Any, array_name: str) -> None:
     """
     import os
 
-    from zarr.core.buffer import default_buffer_prototype
-    from zarr.core.sync import sync
     from zarr.storage import LocalStore
+
+    from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 
     zg = level.zarr_group
     store = zg.store
@@ -831,7 +831,7 @@ _REPLACED = "__replaced"
 
 
 def _drop_scratch(level: Group) -> None:
-    from zarr.core.sync import sync
+    from zarr_vectors.core._zarr_compat import sync
 
     zg = level.zarr_group
     level._invalidate_node(_OCTREE_SCRATCH)
@@ -843,7 +843,7 @@ def _join(*parts: str) -> str:
 
 
 def _key_exists(store: Any, key: str) -> bool:
-    from zarr.core.sync import sync
+    from zarr_vectors.core._zarr_compat import sync
 
     return bool(sync(store.exists(key)))
 

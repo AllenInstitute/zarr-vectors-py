@@ -12,14 +12,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from zarr.abc.codec import BytesBytesCodec
-from zarr.core.common import parse_named_configuration
 from zarr.registry import register_codec
 
 from zarr_vectors.constants import OCTREE_CODEC_NAMES
+from zarr_vectors.core._zarr_compat import parse_named_configuration
 
 if TYPE_CHECKING:
-    from zarr.core.array_spec import ArraySpec
-    from zarr.core.buffer import Buffer
+    from zarr_vectors.core._zarr_compat import ArraySpec, Buffer
 
 #: The codec's name in ``zarr.json``.
 OCTREE_MARKER_CODEC = "zarr_vectors_octree_chunks"

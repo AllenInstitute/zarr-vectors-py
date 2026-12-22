@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._zarr_compat import async_array
 
 # Windows has no os.pread, and os.open there defaults to text mode.
 _O_READ = os.O_RDONLY | getattr(os, "O_BINARY", 0)
@@ -668,8 +669,7 @@ def _store_get_many(store: Any, items: list[tuple[str, Any]]) -> list[bytes | No
     """``store.get(key, byte_range=...)`` for each item, gathered."""
     import asyncio
 
-    from zarr.core.buffer import default_buffer_prototype
-    from zarr.core.sync import sync
+    from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 
     prototype = default_buffer_prototype()
 
@@ -828,9 +828,8 @@ def shard_cells(
 def _inner_decoder(node: Any) -> Any:
     """What :func:`~zarr_vectors.core._batch_reader._decode_direct` needs
     to decode one inner cell of ``node``."""
-    from zarr.core.array_spec import ArraySpec
-
     from zarr_vectors.core._batch_reader import _BUFFER_PROTOTYPE, _ShardedSpec
+    from zarr_vectors.core._zarr_compat import ArraySpec
 
     meta = node.metadata
     return _ShardedSpec(
@@ -840,7 +839,7 @@ def _inner_decoder(node: Any) -> Any:
             shape=(1,) * len(meta.shape),
             dtype=meta.data_type,
             fill_value=meta.fill_value,
-            config=node._async_array.config,
+            config=async_array(node).config,
             prototype=_BUFFER_PROTOTYPE,
         ),
     )

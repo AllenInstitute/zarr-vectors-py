@@ -29,9 +29,9 @@ from collections.abc import Sequence
 
 import numpy as np
 from zarr.codecs import VLenBytesCodec
-from zarr.errors import UnstableSpecificationWarning
 
 from zarr_vectors.constants import OBJECT_INDEX
+from zarr_vectors.core._zarr_compat import UnstableSpecificationWarning, quiet_unstable_dtype
 from zarr_vectors.core.arrays import (
     OBJECT_INDEX_LAYOUT_V1,
     OBJECT_INDEX_MANIFEST_BUCKET,
@@ -137,7 +137,8 @@ class ObjectIndexAppender:
         oi_group = self._level_group.zarr_group.require_group(OBJECT_INDEX)
         if "manifests" in oi_group:
             arr = oi_group["manifests"]
-            arr.resize((self._base_oid,))
+            with quiet_unstable_dtype():
+                arr.resize((self._base_oid,))
             return arr
 
         # vlen-bytes lacks a finalised V3 spec — silence as
@@ -220,7 +221,8 @@ class ObjectIndexAppender:
             if k <= 0:
                 return  # buffer hasn't reached the next bucket boundary yet
 
-        self._arr.resize((start + k,))
+        with quiet_unstable_dtype():
+            self._arr.resize((start + k,))
         obj = np.empty(k, dtype=object)
         obj[:] = self._blob_buf[:k]
         self._arr[start:start + k] = obj

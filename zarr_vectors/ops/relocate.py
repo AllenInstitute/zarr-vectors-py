@@ -209,7 +209,7 @@ def _list_attr_names_from_store_sync(
 
     # Preferred path: zarr-native sync wrapper around the store.
     try:
-        from zarr.core.sync import sync
+        from zarr_vectors.core._zarr_compat import sync
     except Exception:
         sync = None  # type: ignore[assignment]
 

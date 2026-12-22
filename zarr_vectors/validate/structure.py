@@ -197,7 +197,7 @@ def _check_level(
 def _unreadable_nodes(level: Group) -> list[tuple[str, str]]:
     """``(path, error)`` for every node under ``level`` that fails to open
     (directories that are no node at all are skipped)."""
-    from zarr.core.sync import sync
+    from zarr_vectors.core._zarr_compat import sync
 
     zg = level.zarr_group
     store_path = zg.store_path

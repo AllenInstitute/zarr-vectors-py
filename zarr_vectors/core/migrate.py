@@ -20,6 +20,7 @@ import zarr
 
 from zarr_vectors.constants import FORMAT_VERSION
 from zarr_vectors.core import convention as zvc
+from zarr_vectors.core._zarr_compat import quiet_unstable_dtype
 
 __all__ = ["migrate_metadata_0_10"]
 
@@ -68,7 +69,8 @@ def migrate_metadata_0_10(
             continue
         counts[role] += 1
         if not dry_run:
-            node.attrs.put(new)
+            with quiet_unstable_dtype():
+                node.attrs.put(new)
 
     new_root = _migrate_root(root_attrs)
     counts["root"] = 1

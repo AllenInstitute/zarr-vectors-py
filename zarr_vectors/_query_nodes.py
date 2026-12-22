@@ -23,6 +23,7 @@ from zarr_vectors.constants import (
     VERTEX_FRAGMENTS,
     VERTICES,
 )
+from zarr_vectors.core._zarr_compat import async_group
 
 _lock = threading.Lock()
 # (id(store), root-relative path) -> node, or _ABSENT for a path that is not there.
@@ -72,8 +73,7 @@ def primed(root: Any, level: int) -> Iterator[None]:
     """
     import asyncio
 
-    from zarr.core.sync import sync
-
+    from zarr_vectors.core._zarr_compat import sync
     from zarr_vectors.core.aio import _fetch_listings, _resolve_nodes
 
     store = root._zarr.store
@@ -85,7 +85,7 @@ def primed(root: Any, level: int) -> Iterator[None]:
         if not outer:
             paths = {f"{level}/{p}".rstrip("/") for p in _LEVEL_PATHS}
             groups = {f"{level}/{p}" for p in _LEVEL_LISTINGS}
-            aroot = root._zarr._async_group
+            aroot = async_group(root._zarr)
 
             async def both() -> tuple[dict[str, Any], dict[str, list[str]]]:
                 return await asyncio.gather(

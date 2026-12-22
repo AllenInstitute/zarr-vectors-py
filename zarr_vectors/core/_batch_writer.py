@@ -45,12 +45,16 @@ from typing import Any, NamedTuple
 
 import numpy as np
 import zarr
-from zarr.core.buffer import default_buffer_prototype
-from zarr.core.sync import sync
-from zarr.errors import UnstableSpecificationWarning
 from zarr.storage import LocalStore
 
 from zarr_vectors.core import convention as _zvc
+from zarr_vectors.core._zarr_compat import (
+    UnstableSpecificationWarning,
+    async_array,
+    async_group,
+    default_buffer_prototype,
+    sync,
+)
 from zarr_vectors.exceptions import StoreError
 
 # Upper bound on concurrent per-array flushes.  The work is I/O-bound
@@ -82,13 +86,14 @@ def _is_icechunk_store(store: Any) -> bool:
 def _array_on(arr: zarr.Array, store: Any) -> zarr.Array:
     """``arr`` read and written through ``store``, built from the metadata it
     holds: ``zarr.open_array`` would re-read it, up to three round trips."""
-    from zarr.core.array import AsyncArray
     from zarr.storage import StorePath
+
+    from zarr_vectors.core._zarr_compat import AsyncArray
 
     return zarr.Array(AsyncArray(
         metadata=arr.metadata,
         store_path=StorePath(store, arr.path),
-        config=arr._async_array.config,
+        config=async_array(arr).config,
     ))
 
 
@@ -299,7 +304,7 @@ def _direct_write_spec(
     if not all(hasattr(c, "_encode_sync") for c in spec.codecs):
         return None
     try:
-        write_empty = bool(arr._async_array.config.write_empty_chunks)
+        write_empty = bool(async_array(arr).config.write_empty_chunks)
     except Exception:
         return None
     return _DirectWriteSpec(
@@ -476,7 +481,7 @@ def _stamp_presence(
 
     async def _all() -> None:
         await asyncio.gather(*(
-            arr._async_array.update_attributes(
+            async_array(arr).update_attributes(
                 _zvc.field_update(arr.attrs, _NONEMPTY_CHUNKS_ATTR, present)
             )
             for _name, arr, present, _cells in stamps
@@ -541,7 +546,7 @@ def _flush_native_cells(
 
     # Every array's node in one gather, rather than one blocking lookup
     # per array from each worker.
-    resolved = sync(_resolve_nodes(zarr_group._async_group, set(by_array)))
+    resolved = sync(_resolve_nodes(async_group(zarr_group), set(by_array)))
 
     direct_jobs: list[tuple[_DirectWriteSpec, str, bytes]] = []
     stamps: list[

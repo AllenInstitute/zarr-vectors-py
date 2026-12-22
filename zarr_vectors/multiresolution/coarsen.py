@@ -1070,8 +1070,7 @@ def _copy_out(group, name: str) -> dict[str, Any]:
     half-removed pyramid leaves behind -- not on anything the build itself
     writes, so the copy does not scale with the pyramid.
     """
-    from zarr.core.buffer import default_buffer_prototype
-    from zarr.core.sync import sync
+    from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 
     store = group.zarr_group.store
     base = _store_key(group, name)
@@ -1090,8 +1089,7 @@ def _copy_out(group, name: str) -> dict[str, Any]:
 
 def _copy_out_key(group, name: str) -> dict[str, Any]:
     """One stored key (a group's ``zarr.json``), or nothing if absent."""
-    from zarr.core.buffer import default_buffer_prototype
-    from zarr.core.sync import sync
+    from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 
     store = group.zarr_group.store
     key = _store_key(group, name)
@@ -1101,7 +1099,7 @@ def _copy_out_key(group, name: str) -> dict[str, Any]:
 
 def _copy_back(group, saved: dict[str, Any], invalidate: tuple[str, ...]) -> None:
     """Write keys saved by :func:`_copy_out` back, then drop cached nodes."""
-    from zarr.core.sync import sync
+    from zarr_vectors.core._zarr_compat import sync
 
     store = group.zarr_group.store
 

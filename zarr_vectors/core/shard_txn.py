@@ -307,9 +307,8 @@ class ShardTransaction:
     def _decode_shard(self, name: str) -> dict[tuple[int, ...], bytes]:
         import warnings
 
-        from zarr.errors import UnstableSpecificationWarning
-
         from zarr_vectors.core._batch_writer import _array_on
+        from zarr_vectors.core._zarr_compat import UnstableSpecificationWarning
 
         raw = self._shard_bytes(name)
         if raw is None:
@@ -342,9 +341,8 @@ class ShardTransaction:
         staged. Touches no shared state, so arrays encode concurrently."""
         import warnings
 
-        from zarr.errors import UnstableSpecificationWarning
-
         from zarr_vectors.core._batch_writer import _array_on
+        from zarr_vectors.core._zarr_compat import UnstableSpecificationWarning
 
         owned = self._owned[name]
         cells = self._cells.get(name, {})
@@ -425,8 +423,7 @@ class ShardTransaction:
             self._publish_local(Path(store.root))
             return
         objects = self._encode()
-        from zarr.core.buffer import default_buffer_prototype
-        from zarr.core.sync import sync
+        from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 
         together = self._threads() > 1
 
@@ -570,8 +567,7 @@ def _read_object(store: Any, key: str) -> bytes | None:
                 return fh.read()
         except FileNotFoundError:
             return None
-    from zarr.core.buffer import default_buffer_prototype
-    from zarr.core.sync import sync
+    from zarr_vectors.core._zarr_compat import default_buffer_prototype, sync
 
     buf = sync(store.get(key, default_buffer_prototype()))
     return None if buf is None else bytes(buf.to_bytes())
