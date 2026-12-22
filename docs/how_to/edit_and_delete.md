@@ -87,3 +87,12 @@ These raise `EditError` and write nothing:
 - adding a vertex to a level chunked by an attribute;
 - changing rows where a link family is stored in `duplicate` mode;
 - any edit of a level with octree chunks.
+
+## Renumbering ids after deletions
+
+Deleted ids stay as empty rows. `zarr_vectors.ops.vacuum(root)` drops them
+and renumbers the rest, using one mapping for every level, the groups and
+the object attributes; `report.oid_remap` gives old to new. Ids kept in an
+object-id table (segment ids, for example) keep their values. It refuses a
+pyramid whose coarser levels do not keep object ids. If it is interrupted,
+run it again to finish before reading or editing the store.
