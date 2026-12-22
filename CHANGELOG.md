@@ -28,6 +28,8 @@ Versioning is described in
 - `exceptions.DamagedDataError`, raised when cells disagree with each other.
 - `building.consolidate()` writes consolidated metadata.
 - `abfss`, `s3a`, `adl` and other fsspec URL schemes, and `memory://`.
+- `compressor=` on `build_pyramid` and `coarsen_level`. Each level records the
+  request that built it (`coarsen_request`).
 - `py.typed`, so type checkers use the package's annotations.
 - A reader-support table in the codec pipeline docs, a performance page, a
   versioning page and a contributing guide.
@@ -64,6 +66,10 @@ Versioning is described in
 - A reversed or wrong-rank box, a negative limit or radius, or an unknown object
   id or attribute raises `SelectionError`; these returned plausible answers.
 - `near=` on lines and polylines returns whole objects.
+- Pyramid levels use level 0's codecs, and links between levels are compressed
+  with zstd by default. They were uncompressed: a pyramid over a million points
+  shrinks from 3.6 to 1.3 times the size of level 0.
+- A coarsening or sparsity factor below 1, or not finite, raises `ValueError`.
 - `vacuum` renumbers ids once for the whole store.
 - Octree-chunked levels return leaves in the order of their anchors.
 - Repacking and rebinning find cells by listing the store, keep each array's
@@ -87,6 +93,11 @@ Versioning is described in
 - A network error while opening a store no longer leads to it being overwritten.
 - Writing to a store with consolidated metadata removes the stale copy first;
   before, chunks could vanish from presence lists and new levels stay hidden.
+- Building a pyramid with small bins no longer holds every empty bin in memory
+  (542 to 26 times the raw data in one test, 251 s to 2 s).
+- A pyramid build that was killed leaves its levels marked incomplete, and
+  running it again replaces them. A registered method marks its level only once
+  it returns.
 - A write that was killed leaves its level marked incomplete. Reads raise,
   `validate` reports it, and writing again starts the level over.
 - Draco meshes keep their vertex order, so links and attributes match, and

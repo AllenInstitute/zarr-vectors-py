@@ -72,6 +72,7 @@ Level attributes:
 | `preserves_object_ids` | `true` when the level has an object index |
 | `inherited_num_objects` | Source object count when it has an object index, else `0` |
 | `shared_fragments` | `true` |
+| `coarsen_request` | What was asked for: `method`, `factor` (relative to the parent level), `sparsity_factor`, `options`, and any of `sparsity_strategy`, `sparsity_seed`, `sparsity_attribute`, `sparsity_attribute_mode`, `chunk_scale_factor` that differ from their defaults. Option values JSON cannot hold are listed in `options_dropped`. Written for registered methods too. |
 | `bin_shape` | The target bin shape |
 | `bin_ratio` | `bin_shape` over the root's effective bin shape, per axis, as a float |
 
@@ -80,7 +81,8 @@ The level gets an entry, `{"asset": "<level>"}`, in the root
 `format_capabilities` gains `shared_fragments`, and
 `preserved_object_ids` when the level has an object index.
 
-`coarsen_level` raises `CoarseningError` if the target level exists. If
+`coarsen_level` raises `CoarseningError` if the target level exists and
+is finished (see [Unfinished levels](#unfinished-levels)). If
 a step fails part way, it removes the target level, any `links/+1`
 array it added to the source level, and the root attributes it set. A
 `links/+1` array the source level already had (a half-removed pyramid
@@ -90,6 +92,35 @@ rollback.
 `build_pyramid` is all or nothing: if any step or the cross-level pass
 fails, it removes every level it created and restores the root's and the
 existing levels' attributes and cross-level links, then raises.
+
+That covers errors raised inside the process. It cannot cover a process
+that is killed.
+
+### Unfinished levels
+
+While `per_object` builds a level, the level's `zarr_vectors` object holds
+`"incomplete": "building a pyramid level"`. `build_pyramid` clears the
+marker on its levels only after the cross-level pass, coarsest first, so a
+killed build leaves its finest level marked. `check_complete` in
+`zarr_vectors.multiresolution._incomplete` raises `StoreError` for a marked
+level.
+
+Running the build again removes the first marked level (or one with no
+metadata yet), every level above it, and the links pointing at them, then
+builds anew. `coarsen_level` does the same for its target level and raises
+`StoreError` if its source level is marked.
+
+A registered method writes its own level, so `build_pyramid` can mark it
+only after the method returns: a kill inside the method can leave that
+level unmarked. Remove it with `remove_resolution_level` before rebuilding.
+
+### Compression
+
+Every array a build creates takes the codecs of the source level's
+`vertices` array. Object attributes keep their own codecs. Cross-level link
+arrays of an uncompressed store are zstd-compressed, because they are about
+ten times smaller that way. `compressor=` (`"zstd"`, `"blosc"`, `"none"` or
+a codec list) overrides all of these.
 
 ### `build_pyramid` and `coarsen_level`
 
@@ -107,6 +138,7 @@ def build_pyramid(
     options: dict | None = None,
     sparsity_attribute: str | None = None,
     sparsity_attribute_mode: str = "max",
+    compressor=None,
 ) -> dict
 
 def coarsen_level(
@@ -124,6 +156,7 @@ def coarsen_level(
     options: dict | None = None,
     sparsity_attribute: str | None = None,
     sparsity_attribute_mode: str = "max",
+    compressor=None,
 ) -> dict
 ```
 
@@ -193,8 +226,10 @@ requested and the store has at least two levels. Example:
 | `build_pyramid` | `ValueError` | `cross_level_depth < -1` |
 | `build_pyramid` | `ValueError` | `chunk_scale_factors` length differs from `factors` |
 | `build_pyramid` | `ValueError` | an entry of `factors` is not a pair |
+| `build_pyramid`, `coarsen_level` | `ValueError` | a coarsen or sparsity factor is below 1 or not finite |
 | `coarsen_level` | `CoarseningError` | a `chunk_scale_factor` tuple lacks `sid_ndim` entries, or a value is below 1 |
-| `coarsen_level` | `CoarseningError` | the target level exists |
+| `coarsen_level` | `CoarseningError` | the target level exists and is not marked incomplete |
+| `coarsen_level` | `StoreError` | the source level is marked incomplete |
 | `build_pyramid` | `OctreeError` | any level has [octree chunks](../chunking/octree_chunks.md) |
 | `coarsen_level` | `OctreeError` | the source or target level has octree chunks |
 

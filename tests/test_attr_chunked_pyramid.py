@@ -18,6 +18,7 @@ from tests.test_attr_chunked_allocation import _attr_store
 from zarr_vectors.constants import OBJECT_INDEX, XLEVEL_EXPLICIT, XLEVEL_IMPLICIT
 from zarr_vectors.core.arrays import list_link_deltas, read_link_arrays
 from zarr_vectors.core.store import (
+    clear_incomplete,
     get_resolution_level,
     open_store,
     read_level_metadata,
@@ -185,6 +186,8 @@ def test_an_empty_coarse_level_keeps_the_bins_and_chunk_shape(tmp_path):
         },
     )
 
+    # The build clears the marker once every level is written.
+    clear_incomplete(get_resolution_level(root, 1, allow_incomplete=True))
     lm1 = read_level_metadata(open_store(path), 1)
     assert tuple(lm1.chunk_shape) == (100.0, 100.0, 100.0)
     assert lm1.chunk_attribute_values == lm0.chunk_attribute_values

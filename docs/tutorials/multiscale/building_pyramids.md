@@ -10,10 +10,11 @@ on-disk result is specified in
 
 | Argument | What it sets |
 |----------|--------------|
-| `factors` | One `(coarsen, sparsity)` pair per new level. `coarsen` multiplies the bin shape of the level below. `sparsity` thins whole objects, measured against the full object set. |
+| `factors` | One `(coarsen, sparsity)` pair per new level. `coarsen` multiplies the bin shape of the level below. Both values must be finite and at least 1. `sparsity` thins whole objects, measured against the full object set. |
 | `chunk_scale_factors` | One entry per level, a scalar or per-axis tuple, multiplying the chunk shape of the level below. |
 | `sparsity_strategy`, `sparsity_seed` | Which objects survive thinning. |
 | `method`, `options` | The coarsening method and its settings. |
+| `compressor` | Codecs for the new arrays. By default they follow level 0, and links between levels are zstd-compressed. |
 | `cross_level_storage`, `cross_level_depth` | Which links between levels are written. |
 
 Coarsening replaces the vertices in each occupied bin with their centroid, a
@@ -157,6 +158,11 @@ print(zv.open("synchrotron.zarrvectors").levels)
 ```text
 (0, 1, 2)
 ```
+
+A build that fails with an error removes what it wrote. A build whose
+process is killed cannot: its levels stay marked incomplete, and running
+`build_pyramid` again replaces them (see
+[Unfinished levels](../../spec/multiscale/pyramid_construction.md#unfinished-levels)).
 
 ## See also
 

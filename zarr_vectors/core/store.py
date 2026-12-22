@@ -12,7 +12,9 @@ by the :class:`Group` abstraction in :mod:`zarr_vectors.core.group`.
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
@@ -1696,13 +1698,38 @@ def _canonical(url: str) -> str:
 # ===================================================================
 
 #: Key of a level's ``zarr_vectors`` object naming the write in progress.
-_INCOMPLETE_KEY = "incomplete"
+INCOMPLETE_KEY = "incomplete"
+
+
+#: Stores this process is building levels of, by URL, with a count each.
+_building: dict[str, int] = {}
+_building_lock = threading.Lock()
+
+
+@contextmanager
+def building_levels(root: Group) -> Iterator[None]:
+    """Let this process read ``root``'s incomplete levels inside the block.
+
+    Each level of a pyramid is built from the one below, which stays marked
+    until the whole pyramid is finished.  Counted per store and not per
+    thread, so that a coarsening method's worker threads read them too.
+    """
+    url = str(root.url)
+    with _building_lock:
+        _building[url] = _building.get(url, 0) + 1
+    try:
+        yield
+    finally:
+        with _building_lock:
+            _building[url] -= 1
+            if not _building[url]:
+                del _building[url]
 
 
 def incomplete_marker(level_group: Group) -> str | None:
     """What was writing ``level_group`` and never finished, or ``None``."""
     block = level_group.attrs.get("zarr_vectors")
-    marker = block.get(_INCOMPLETE_KEY) if isinstance(block, dict) else None
+    marker = block.get(INCOMPLETE_KEY) if isinstance(block, dict) else None
     return None if marker is None else str(marker)
 
 
@@ -1714,14 +1741,14 @@ def mark_incomplete(level_group: Group, what: str) -> None:
     than read as a finished level.
     """
     block = dict(level_group.attrs.get("zarr_vectors") or {})
-    block[_INCOMPLETE_KEY] = str(what)
+    block[INCOMPLETE_KEY] = str(what)
     level_group.attrs.update({"zarr_vectors": block})
 
 
 def clear_incomplete(level_group: Group) -> None:
     """Declare the level's write finished."""
     block = dict(level_group.attrs.get("zarr_vectors") or {})
-    if block.pop(_INCOMPLETE_KEY, None) is not None:
+    if block.pop(INCOMPLETE_KEY, None) is not None:
         level_group.attrs.update({"zarr_vectors": block})
 
 
@@ -1783,7 +1810,7 @@ def create_resolution_level(
     payload["zarr_vectors"].pop("bin_shape", None)
     payload["zarr_vectors"].pop("bin_ratio", None)
     if incomplete is not None:
-        payload["zarr_vectors"][_INCOMPLETE_KEY] = str(incomplete)
+        payload["zarr_vectors"][INCOMPLETE_KEY] = str(incomplete)
 
     from zarr_vectors.core.multiscale import (
         read_level_transform,
@@ -2034,7 +2061,7 @@ def get_resolution_level(
             f"if the store was being migrated, building.migrate_0_11 again to "
             f"finish it"
         )
-    if not allow_incomplete:
+    if not allow_incomplete and str(root.url) not in _building:
         check_complete(group)
     return group
 
@@ -2249,7 +2276,7 @@ def remove_resolution_level(root: Group, level_index: int) -> None:
     for lower in levels:
         if lower >= level_index:
             continue
-        lg = get_resolution_level(root, lower)
+        lg = get_resolution_level(root, lower, allow_incomplete=True)
         families = [LINKS]
         if lg.array_exists(LINK_ATTRIBUTES):
             families += [

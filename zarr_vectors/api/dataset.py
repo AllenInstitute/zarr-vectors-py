@@ -537,7 +537,10 @@ class Dataset:
         ``method`` selects the coarsener: ``"per_object"`` is core's, and
         anything :func:`coarsen_methods` also lists comes from an
         installed strategy package.  Pass that strategy's own knobs as
-        ``options={...}``.
+        ``options={...}``.  Factors must be finite and at least 1.  The
+        new arrays use level 0's compression unless ``compressor=`` is
+        given (see :func:`zarr_vectors.multiresolution.coarsen.build_pyramid`
+        for this and the other keywords).
         """
         from zarr_vectors.multiresolution.coarsen import build_pyramid
 
