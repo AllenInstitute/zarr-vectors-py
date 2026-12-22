@@ -107,6 +107,7 @@ Written when set; a reader uses the default when absent:
 | `manifest_layout` | string | `"vlen"` | Written only as `"dense"`; see [Object manifest](../object_model/object_manifest.md) |
 | `manifest_block_dtype` | string | `"int64"` | Written only as `"int32"` |
 | `required_capabilities` | list of strings | `[]` | Capabilities a reader must implement to read the store |
+| `auto_layout` | object | none | Present while the grid is still to be sized by the first write; `zarr_vectors.create` writes it and the first `add_*` removes it |
 | `coordinate_offset` | list of numbers | zeros | World position of the stored origin: world = stored + offset. Written by `init_skeleton_store(coordinate_offset=...)` |
 
 There is no `crs` key. A coordinate reference system is the root

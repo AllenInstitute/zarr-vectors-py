@@ -202,7 +202,9 @@ class Layout:
     What the defaults actually do:
 
     ``cells="auto"``
-        Derived from :attr:`Schema.expected` — enough cells that each one
+        Derived from :attr:`Schema.expected` (or, for a store made by
+        :func:`~zarr_vectors.api.dataset.create` without one, from the data
+        of the first ``add_*``) — enough cells that each one
         holds roughly 64 MB, the figure
         :meth:`zarr_vectors.api.grid.Grid.capacity` judges against.  With
         no hint it is **one cell per axis**: a single chunk holding
