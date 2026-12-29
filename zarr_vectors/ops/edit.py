@@ -320,18 +320,20 @@ class EditSession:
                 "is not implemented yet.  Use atomic=True (soft-delete) or "
                 "remove the whole object via remove_object()."
             )
-        # Atomic soft-delete: update manifests so propagated objects no
-        # longer point at (chunk, fragment, local).  Keep the row on disk
-        # so non-propagated OIDs still see it.
+        # Atomic soft-delete: point propagated objects at a copy of the
+        # fragment without this row.  Keep the original on disk so
+        # non-propagated OIDs still see it.
+        builder = self._builder(ref.level, ref.chunk)
+        n_rows = len(builder.vertex_groups[ref.fragment])
+        rest = np.delete(np.arange(n_rows), ref.local)
+        entries = (
+            [(tuple(ref.chunk), builder.copy_rows(ref.fragment, rest))]
+            if rest.size else []
+        )
         affected_oids = self._oids_referencing(ref.level, ref.chunk, ref.fragment)
         targets = self._select_targets(affected_oids, prop_eff)
         for oid in targets:
-            manifest = self._get_manifest(ref.level, oid)
-            new_manifest = [
-                (cc, fi) for (cc, fi) in manifest
-                if not (tuple(cc) == tuple(ref.chunk) and fi == ref.fragment)
-            ]
-            self._stage_manifest(ref.level, oid, new_manifest, atomic=True)
+            self._replace_fragment(ref, oid, entries, atomic=True)
         self._mark_edit(ref.level)
 
     def add_vertex(
@@ -663,15 +665,13 @@ class EditSession:
             )
             return
 
-        # Atomic: append a new single-row fragment, update propagated
-        # object manifests to point at it.
-        attrs_dict: dict[str, npt.NDArray] = {}
-        if new_attrs:
-            for name, val in new_attrs.items():
-                attrs_dict[name] = np.atleast_1d(np.asarray(val))
-        new_frag = builder.append_fragment(
-            new_pos[np.newaxis, :],
-            attrs=attrs_dict or None,
+        # Atomic: edit a copy of the fragment, update propagated object
+        # manifests to point at it.
+        n_rows = len(builder.vertex_groups[ref.fragment])
+        new_frag = builder.copy_rows(ref.fragment, np.arange(n_rows))
+        builder.overwrite_vertex_row(
+            new_frag, ref.local, new_pos,
+            new_attrs={k: np.asarray(v) for k, v in (new_attrs or {}).items()},
         )
 
         affected_oids = self._oids_referencing(
@@ -679,16 +679,24 @@ class EditSession:
         )
         targets = self._select_targets(affected_oids, propagate)
         for oid in targets:
-            manifest = self._get_manifest(ref.level, oid)
-            new_manifest = [
-                (tuple(ref.chunk), new_frag) if (
-                    tuple(cc) == tuple(ref.chunk) and fi == ref.fragment
-                ) else (cc, fi)
-                for (cc, fi) in manifest
-            ]
-            self._stage_manifest(
-                ref.level, oid, new_manifest, atomic=True,
+            self._replace_fragment(
+                ref, oid, [(tuple(ref.chunk), new_frag)], atomic=True,
             )
+
+    def _replace_fragment(
+        self,
+        ref: VertexRef,
+        oid: int,
+        entries: ObjectManifest,
+        *,
+        atomic: bool,
+    ) -> None:
+        """Put ``entries`` where ``oid``'s manifest names ``ref``'s fragment."""
+        old = (tuple(ref.chunk), ref.fragment)
+        new_manifest: ObjectManifest = []
+        for cc, fi in self._get_manifest(ref.level, oid):
+            new_manifest += entries if (tuple(cc), fi) == old else [(cc, fi)]
+        self._stage_manifest(ref.level, oid, new_manifest, atomic=atomic)
 
     def _overwrite_attributes_in_place(
         self,

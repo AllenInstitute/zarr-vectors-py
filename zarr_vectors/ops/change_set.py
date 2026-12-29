@@ -123,6 +123,10 @@ class ChunkChangeBuilder:
     # references into "local 0 in new fragment").
     appended_fragments: list[int] = field(default_factory=list)
 
+    # Set by ``from_disk``; lets ``append_fragment`` load the attributes
+    # it has to keep aligned.
+    root: Group | None = None
+
     @classmethod
     def from_disk(
         cls,
@@ -164,7 +168,20 @@ class ChunkChangeBuilder:
             vertex_dtype=vdtype,
             vertex_ndim=ndim,
             vertex_groups=[g.astype(vdtype, copy=True) for g in groups],
+            root=root,
         )
+
+    def _load_attributes(self) -> None:
+        """Load every per-vertex attribute stored at this level."""
+        from zarr_vectors.constants import VERTEX_ATTRIBUTES
+        from zarr_vectors.core.store import get_resolution_level
+
+        if self.root is None:
+            return
+        level_group = get_resolution_level(self.root, self.level)
+        if VERTEX_ATTRIBUTES in level_group:
+            for name in level_group[VERTEX_ATTRIBUTES].children():
+                self.require_attribute(self.root, name)
 
     def require_attribute(
         self,
@@ -179,20 +196,16 @@ class ChunkChangeBuilder:
         if name in self.attr_groups:
             return self.attr_groups[name]
 
-        from zarr_vectors.core.arrays import read_chunk_attributes
+        from zarr_vectors.core.arrays import (
+            _resolve_attribute_layout,
+            read_chunk_attributes,
+        )
         from zarr_vectors.core.store import get_resolution_level
 
         level_group = get_resolution_level(root, self.level)
-        try:
-            ameta = level_group.read_array_meta(
-                f"vertex_attributes/{name}",
-            )
-            adtype = np.dtype(ameta.get("dtype", "float32"))
-            shape = ameta.get("shape", [])
-            ncols = int(shape[-1]) if len(shape) >= 2 else 1
-        except Exception:
-            adtype = np.dtype(np.float32)
-            ncols = 1
+        adtype, ncols = _resolve_attribute_layout(
+            level_group, f"vertex_attributes/{name}", None, None,
+        )
 
         try:
             groups = read_chunk_attributes(
@@ -333,6 +346,9 @@ class ChunkChangeBuilder:
 
         Returns the new fragment's index.
         """
+        # Attribute rows align with vertex rows by position, so every
+        # stored attribute has to grow along with the vertices.
+        self._load_attributes()
         new_idx = len(self.vertex_groups)
         arr = np.atleast_2d(np.asarray(rows, dtype=self.vertex_dtype))
         if arr.shape[1] != self.vertex_ndim:
@@ -372,28 +388,27 @@ class ChunkChangeBuilder:
             self.links_dirty[cell] = True
         return new_idx
 
-    def drop_fragment_row(self, fragment: int, local: int) -> None:
-        """Delete one row from one fragment.
+    def copy_rows(self, fragment: int, rows: npt.NDArray[np.integer]) -> int:
+        """Append a new fragment holding ``rows`` of ``fragment``.
 
-        Used by chunk-cross relocation in the "delete source row" path
-        of the source-row retention rule.  Adjacent rows shift down.
+        Per-vertex attributes are copied too.  Returns the new index.
         """
-        if fragment < 0 or fragment >= len(self.vertex_groups):
-            from zarr_vectors.exceptions import EditError
-            raise EditError(
-                f"fragment index {fragment} out of range for chunk "
-                f"{self.chunk}"
-            )
-        group = self.vertex_groups[fragment]
-        if local < 0 or local >= group.shape[0]:
-            from zarr_vectors.exceptions import EditError
-            raise EditError(
-                f"local row {local} out of range in fragment {fragment}"
-            )
-        self.vertex_groups[fragment] = np.delete(group, local, axis=0)
+        self._load_attributes()
+        return self.append_fragment(
+            self.vertex_groups[fragment][rows],
+            attrs={
+                name: groups[fragment][rows]
+                for name, groups in self.attr_groups.items()
+            },
+        )
+
+    def clear_fragment(self, fragment: int) -> None:
+        """Delete every row of one fragment, keeping its index."""
+        self._load_attributes()
+        self.vertex_groups[fragment] = self.vertex_groups[fragment][:0]
         self.vertices_dirty = True
-        for name, attr_list in self.attr_groups.items():
-            attr_list[fragment] = np.delete(attr_list[fragment], local, axis=0)
+        for name, groups in self.attr_groups.items():
+            groups[fragment] = groups[fragment][:0]
             self.attrs_dirty[name] = True
 
     # ----- link mutations ----------------------------------------------

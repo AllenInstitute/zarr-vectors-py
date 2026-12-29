@@ -510,7 +510,7 @@ class Dataset:
         """
         from zarr_vectors.api.edit import EditPlan
 
-        return EditPlan(self, level=level, **kw)
+        return EditPlan(self, level=level, in_place=in_place, **kw)
 
     # ---------------- maintenance ----------------
 
