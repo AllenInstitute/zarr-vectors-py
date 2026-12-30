@@ -18,7 +18,8 @@ The source-row retention rule from the approved plan:
 
 For every propagated object, the manifest's block referencing
 ``(src_chunk, src_frag, src_local)`` is rewritten to point at
-``(dst_chunk, new_frag, 0)``.  Under ``atomic=True`` the rewritten
+``(dst_chunk, new_frag, 0)``, with the fragment's other rows kept on
+either side of it.  Under ``atomic=True`` the rewritten
 manifest is appended as a new OID; the original OID's manifest is left
 untouched so old readers keep seeing the original position.
 
@@ -34,6 +35,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 import numpy.typing as npt
 
+from zarr_vectors.constants import LINKS
+from zarr_vectors.core.store import get_resolution_level
 from zarr_vectors.ops.refs import VertexRef
 from zarr_vectors.typing import ChunkCoords
 
@@ -92,30 +95,29 @@ def relocate_vertex_in_session(
         n_targeted=len(targets),
     )
 
-    # 3. Update manifests for propagated objects.
-    for oid in targets:
-        manifest = session._get_manifest(ref.level, oid)
-        new_manifest = [
-            (tuple(new_cc), new_frag) if (
-                tuple(cc) == tuple(ref.chunk) and fi == ref.fragment
-            ) else (cc, fi)
-            for (cc, fi) in manifest
-        ]
-        session._stage_manifest(
-            ref.level, oid, new_manifest, atomic=atomic,
+    # 3. Update manifests for propagated objects.  The fragment's other
+    # rows stay in the source chunk, as one fragment on each side of the
+    # moved vertex so the object keeps its vertex order.
+    n_rows = len(source_builder.vertex_groups[ref.fragment])
+    before, after = np.arange(ref.local), np.arange(ref.local + 1, n_rows)
+    entries = [(tuple(new_cc), new_frag)]
+    if before.size:
+        entries.insert(
+            0, (tuple(ref.chunk), source_builder.copy_rows(ref.fragment, before)),
         )
+    if after.size:
+        entries.append(
+            (tuple(ref.chunk), source_builder.copy_rows(ref.fragment, after)),
+        )
+    for oid in targets:
+        session._replace_fragment(ref, oid, entries, atomic=atomic)
 
-    # 4. Optionally delete the source row.
-    if delete_source:
-        source_builder = session._builder(ref.level, ref.chunk)
-        source_builder.drop_fragment_row(ref.fragment, ref.local)
-        # Manifests for *non*-targeted objects still reference
-        # (source_chunk, source_frag, source_local).  Under "delete
-        # source", every referring object was a target by definition
-        # (single-object or all-objects-selected), so this is safe.
-        # The same row index is now stale; downstream rows have shifted
-        # but the only references to this fragment were the ones we
-        # just rewrote.
+    # 4. Optionally delete the source rows.  Every referring object was a
+    # target by definition, so no manifest names this fragment any more.
+    # Stored links address rows by chunk-local index, which a deletion
+    # would shift, so with links present the rows stay.
+    if delete_source and LINKS not in get_resolution_level(session.root, ref.level):
+        source_builder.clear_fragment(ref.fragment)
 
 
 def _carry_source_attrs(
